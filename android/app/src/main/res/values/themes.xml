@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose provides the real theme; this only styles the launch window. -->
+    <style name="Theme.AgenticInventory" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#F7F2E9</item>
+        <item name="android:statusBarColor">#F7F2E9</item>
+        <item name="android:navigationBarColor">#F7F2E9</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The inventory server is self-hosted and reached over the LAN, usually as
+  plain HTTP (no public CA will issue a cert for 192.168.x.x). Cleartext is
+  therefore permitted app-wide: the server address is user-configured, so it
+  cannot be pinned to one domain here. The Bearer token travels in cleartext
+  on the LAN — acceptable on a trusted home network, not on public Wi-Fi.
+  Prefer https:// (reverse proxy / Tailscale / VPN) whenever available.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

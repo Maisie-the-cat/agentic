@@ -1,0 +1,262 @@
+package com.agentic.inventory
+
+import com.agentic.inventory.data.api.ApiProvider
+import com.agentic.inventory.data.api.InventoryApi
+import com.agentic.inventory.data.api.ServerSettings
+import com.agentic.inventory.data.db.CategoryDao
+import com.agentic.inventory.data.db.CategoryEntity
+import com.agentic.inventory.data.db.ItemDao
+import com.agentic.inventory.data.db.ItemEntity
+import com.agentic.inventory.data.db.LocationDao
+import com.agentic.inventory.data.db.LocationEntity
+import com.agentic.inventory.data.dto.CategoryDto
+import com.agentic.inventory.data.dto.CategoryUpsertDto
+import com.agentic.inventory.data.dto.HealthDto
+import com.agentic.inventory.data.dto.ItemDto
+import com.agentic.inventory.data.dto.ItemListDto
+import com.agentic.inventory.data.dto.ItemUpsertDto
+import com.agentic.inventory.data.dto.LoanCreateDto
+import com.agentic.inventory.data.dto.LoanDto
+import com.agentic.inventory.data.dto.LocationDto
+import com.agentic.inventory.data.dto.LocationUpsertDto
+import com.agentic.inventory.data.dto.PhotoDto
+import com.agentic.inventory.data.dto.StatsDto
+import com.agentic.inventory.data.repository.InventoryRepository
+import com.agentic.inventory.data.repository.Outcome
+import com.agentic.inventory.viewmodels.LibraryFilter
+import com.agentic.inventory.viewmodels.LibraryViewModel
+import com.agentic.inventory.viewmodels.SortOrder
+import java.io.IOException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.json.Json
+import kotlinx.coroutines.test.runTest
+import okhttp3.MultipartBody
+import okhttp3.ResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+// ---------- Fakes ----------
+
+private class FakeItemDao : ItemDao {
+    val state = MutableStateFlow<List<ItemEntity>>(emptyList())
+    override fun observeAll(): Flow<List<ItemEntity>> = state
+    override fun observeById(id: Long): Flow<ItemEntity?> =
+        state.map { list -> list.firstOrNull { it.id == id } }
+    override suspend fun findByCode(code: String): ItemEntity? =
+        state.value.firstOrNull { it.barcode == code || it.isbn == code }
+    override suspend fun upsertAll(items: List<ItemEntity>) {
+        state.value = (state.value.filterNot { old -> items.any { it.id == old.id } } + items)
+    }
+    override suspend fun upsert(item: ItemEntity) = upsertAll(listOf(item))
+    override suspend fun delete(id: Long) { state.value = state.value.filterNot { it.id == id } }
+    override suspend fun clear() { state.value = emptyList() }
+    override suspend fun replaceAll(items: List<ItemEntity>) { state.value = items }
+}
+
+private class FakeCategoryDao : CategoryDao {
+    val state = MutableStateFlow<List<CategoryEntity>>(emptyList())
+    override fun observeAll(): Flow<List<CategoryEntity>> = state
+    override suspend fun upsertAll(items: List<CategoryEntity>) { state.value = items }
+    override suspend fun clear() { state.value = emptyList() }
+    override suspend fun replaceAll(items: List<CategoryEntity>) { state.value = items }
+}
+
+private class FakeLocationDao : LocationDao {
+    val state = MutableStateFlow<List<LocationEntity>>(emptyList())
+    override fun observeAll(): Flow<List<LocationEntity>> = state
+    override suspend fun upsertAll(items: List<LocationEntity>) { state.value = items }
+    override suspend fun clear() { state.value = emptyList() }
+    override suspend fun replaceAll(items: List<LocationEntity>) { state.value = items }
+}
+
+private class FakeApi(
+    var itemsPages: List<ItemListDto> = listOf(ItemListDto(emptyList(), 0)),
+    var failWith: Throwable? = null,
+) : InventoryApi {
+    private fun maybeFail() { failWith?.let { throw it } }
+    override suspend fun health() = HealthDto("ok")
+    override suspend fun items(
+        q: String?, categoryId: Long?, locationId: Long?, tag: String?,
+        loaned: Boolean?, sort: String?, limit: Int, offset: Int,
+    ): ItemListDto {
+        maybeFail()
+        val all = itemsPages.flatMap { it.items }
+        val filtered = if (q == null) all else all.filter {
+            it.title.contains(q, true) || it.barcode == q || it.isbn == q
+        }
+        return ItemListDto(filtered.drop(offset).take(limit), filtered.size.toLong())
+    }
+    override suspend fun createItem(body: ItemUpsertDto): ItemDto {
+        maybeFail()
+        return ItemDto(id = 99, title = body.title, categoryId = body.categoryId, tags = body.tags)
+    }
+    override suspend fun item(id: Long): ItemDto {
+        maybeFail()
+        return itemsPages.flatMap { it.items }.first { it.id == id }
+    }
+    override suspend fun updateItem(id: Long, body: ItemUpsertDto) =
+        ItemDto(id = id, title = body.title)
+    override suspend fun deleteItem(id: Long) { maybeFail() }
+    override suspend fun uploadPhoto(id: Long, file: MultipartBody.Part) = PhotoDto(5, id)
+    override suspend fun deletePhoto(id: Long) { maybeFail() }
+    override suspend fun categories() = listOf(CategoryDto(1, "Books", null, "#175E63"))
+    override suspend fun createCategory(body: CategoryUpsertDto) = CategoryDto(2, body.name)
+    override suspend fun updateCategory(id: Long, body: CategoryUpsertDto) =
+        CategoryDto(id, body.name)
+    override suspend fun deleteCategory(id: Long) { maybeFail() }
+    override suspend fun locations() = listOf(LocationDto(1, "Shelf"))
+    override suspend fun createLocation(body: LocationUpsertDto) = LocationDto(2, body.name)
+    override suspend fun updateLocation(id: Long, body: LocationUpsertDto) =
+        LocationDto(id, body.name)
+    override suspend fun deleteLocation(id: Long) { maybeFail() }
+    override suspend fun tagsRaw() = Json.parseToJsonElement("""[{"name":"sci-fi","count":2}]""")
+    override suspend fun loanItem(id: Long, body: LoanCreateDto) =
+        LoanDto(1, id, body.borrower, dueAt = body.dueAt)
+    override suspend fun returnLoan(id: Long) = LoanDto(id, 7, "Alex", returnedAt = "2026-12-15")
+    override suspend fun loans(active: Boolean?) = emptyList<LoanDto>()
+    override suspend fun stats() = StatsDto(totalItems = 3)
+    override suspend fun export(format: String): ResponseBody =
+        throw UnsupportedOperationException("not used in tests")
+}
+
+private fun repoWith(api: FakeApi): Triple<InventoryRepository, FakeItemDao, FakeCategoryDao> {
+    val items = FakeItemDao()
+    val cats = FakeCategoryDao()
+    val locs = FakeLocationDao()
+    val repo = InventoryRepository(
+        itemDao = items,
+        categoryDao = cats,
+        locationDao = locs,
+        apiProvider = ApiProvider { ServerSettings("http://localhost:8471", "t") },
+        apiOverride = api,
+    )
+    return Triple(repo, items, cats)
+}
+
+private fun sampleItem(id: Long, title: String) = ItemDto(
+    id = id, title = title, creator = "Creator $id",
+    categoryId = 1, categoryName = "Books", barcode = "978000000000$id",
+    purchasePriceCents = id * 100, rating = id.toInt(), tags = listOf("tag$id"),
+)
+
+class RepositoryTest {
+
+    @Test
+    fun `sync pages through items and fills cache`() = runTest {
+        val many = (1L..3L).map { sampleItem(it, "Book $it") }
+        val api = FakeApi(itemsPages = listOf(ItemListDto(many, 3)))
+        val (repo, itemDao, catDao) = repoWith(api)
+
+        val result = repo.sync()
+
+        assertTrue(result is Outcome.Ok)
+        assertEquals(3, itemDao.state.value.size)
+        assertEquals(listOf("Books"), catDao.state.value.map { it.name })
+        assertEquals(3, repo.items.first().size)
+    }
+
+    @Test
+    fun `sync failure keeps cache and flags offline`() = runTest {
+        val api = FakeApi(failWith = IOException("connection refused"))
+        val (repo, itemDao, _) = repoWith(api)
+        itemDao.state.value = listOf(ItemEntity.fromDto(sampleItem(1, "Cached")))
+
+        val result = repo.sync()
+
+        assertTrue(result is Outcome.Err)
+        assertTrue((result as Outcome.Err).offline)
+        assertTrue(repo.offline.value)
+        // Cache untouched: offline browsing still works.
+        assertEquals(listOf("Cached"), repo.items.first().map { it.title })
+    }
+
+    @Test
+    fun `create writes through to cache`() = runTest {
+        val (repo, itemDao, _) = repoWith(FakeApi())
+        val result = repo.createItem(ItemUpsertDto(title = "New Book"))
+        assertTrue(result is Outcome.Ok)
+        assertEquals("New Book", itemDao.state.value.single().title)
+    }
+
+    @Test
+    fun `findByCode hits cache then server`() = runTest {
+        val api = FakeApi(
+            itemsPages = listOf(ItemListDto(listOf(sampleItem(7, "Server Book")), 1))
+        )
+        val (repo, _, _) = repoWith(api)
+        assertEquals("Server Book", repo.findByCode("9780000000007")?.title)
+        assertEquals(null, repo.findByCode("0000000000000"))
+    }
+
+    @Test
+    fun `statsFromCache aggregates honestly`() {
+        val items = listOf(
+            sampleItem(1, "A").copy(activeLoan = LoanDto(1, 1, "Alex")),
+            sampleItem(2, "B").copy(categoryName = "Games", locationName = "Shelf"),
+            sampleItem(3, "C"),
+        )
+        val stats = InventoryRepository.statsFromCache(items)
+        assertEquals(3L, stats.totalItems)
+        assertEquals(600L, stats.totalValueCents)
+        assertEquals(1L, stats.activeLoans)
+        assertEquals("Books", stats.byCategory.first().name)
+        assertEquals(2L, stats.byCategory.first().count)
+    }
+}
+
+class LibraryFilterTest {
+
+    private val items = listOf(
+        sampleItem(1, "Dune").copy(creator = "Frank Herbert", tags = listOf("sci-fi")),
+        sampleItem(2, "Alien").copy(categoryId = 2, categoryName = "DVDs", rating = 5),
+        sampleItem(3, "Zelda").copy(
+            categoryId = 3, categoryName = "Games",
+            activeLoan = LoanDto(1, 3, "Alex"),
+        ),
+    )
+
+    @Test
+    fun `search matches title creator and tag`() {
+        assertEquals(
+            listOf("Dune"),
+            LibraryViewModel.filterAndSort(items, LibraryFilter(query = "herbert"))
+                .map { it.title },
+        )
+        assertEquals(
+            listOf("Dune"),
+            LibraryViewModel.filterAndSort(items, LibraryFilter(query = "sci-fi"))
+                .map { it.title },
+        )
+    }
+
+    @Test
+    fun `category and loaned filters`() {
+        assertEquals(
+            listOf("Alien"),
+            LibraryViewModel.filterAndSort(items, LibraryFilter(categoryId = 2))
+                .map { it.title },
+        )
+        assertEquals(
+            listOf("Zelda"),
+            LibraryViewModel.filterAndSort(items, LibraryFilter(loanedOnly = true))
+                .map { it.title },
+        )
+    }
+
+    @Test
+    fun `sorting`() {
+        assertEquals(
+            listOf("Alien", "Dune", "Zelda"),
+            LibraryViewModel.filterAndSort(items, LibraryFilter()).map { it.title },
+        )
+        assertEquals(
+            "Alien",
+            LibraryViewModel.filterAndSort(items, LibraryFilter(sort = SortOrder.RATING))
+                .first().title,
+        )
+    }
+}
