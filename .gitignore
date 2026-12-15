@@ -1,0 +1,26 @@
+# Go
+/server/agentic
+*.test
+*.out
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+keystore.properties
+*.keystore
+*.jks
+
+# Data (never commit a live inventory or token)
+/data/
+*.db
+*.db-wal
+*.db-shm
+photos/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
