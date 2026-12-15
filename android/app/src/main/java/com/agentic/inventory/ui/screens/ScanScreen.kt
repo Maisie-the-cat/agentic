@@ -1,0 +1,269 @@
+package com.agentic.inventory.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.agentic.inventory.ui.theme.Spacing
+import com.agentic.inventory.util.Barcode
+import com.agentic.inventory.viewmodels.ScanViewModel
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode as MlBarcode
+import com.google.mlkit.vision.common.InputImage
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Barcode scanning with CameraX + ML Kit (on-device; needs Google Play
+ * services for the bundled model delivery on some devices — see README).
+ * Manual entry is always available as a fallback.
+ *
+ * A scanned code that matches an existing item opens it; otherwise it
+ * pre-fills a new item (ISBN filled automatically for book barcodes).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ScanScreen(
+    viewModel: ScanViewModel,
+    onBack: () -> Unit,
+    onExistingItem: (Long) -> Unit,
+    onNewItemWithCode: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val busy by viewModel.busy.collectAsState()
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var manualCode by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf<String?>(null) }
+    val handled = remember { AtomicBoolean(false) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> hasCameraPermission = granted }
+
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    fun handleCode(raw: String) {
+        val code = Barcode.normalise(raw)
+        if (code.isEmpty() || !handled.compareAndSet(false, true)) return
+        status = "Found $code — checking your library…"
+        viewModel.lookup(code) { existing ->
+            if (existing != null) {
+                onExistingItem(existing.id)
+            } else {
+                onNewItemWithCode(code)
+            }
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Scan barcode") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = Spacing.lg)
+        ) {
+            if (hasCameraPermission) {
+                Text(
+                    "Point the camera at the barcode on the back of the book, case or box.",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(Spacing.md))
+                CameraPreview(
+                    onBarcode = { handleCode(it) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                        .clip(RoundedCornerShape(24.dp)),
+                )
+            } else {
+                Text(
+                    "Camera permission is off, so scanning is unavailable. " +
+                        "You can type the barcode below instead, or grant permission.",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(Spacing.md))
+                OutlinedButton(
+                    onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                ) { Text("Allow camera") }
+            }
+
+            if (status != null) {
+                Spacer(Modifier.height(Spacing.md))
+                Text(status!!, style = MaterialTheme.typography.bodyLarge)
+            }
+
+            Spacer(Modifier.height(Spacing.xl))
+            Text("Or type it in", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(Spacing.sm))
+            OutlinedTextField(
+                value = manualCode,
+                onValueChange = { manualCode = it },
+                label = { Text("Barcode / ISBN") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (manualCode.isNotBlank() && !Barcode.isPlausible(manualCode)) {
+                Spacer(Modifier.height(Spacing.sm))
+                Text(
+                    "That code's checksum doesn't look right — check the digits.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Spacer(Modifier.height(Spacing.md))
+            Button(
+                onClick = { handled.set(false); handleCode(manualCode) },
+                enabled = !busy && manualCode.isNotBlank(),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+            ) { Text("Look up this code") }
+        }
+    }
+}
+
+@Composable
+private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val executor = remember { Executors.newSingleThreadExecutor() }
+    val scanner = remember {
+        BarcodeScanning.getClient(
+            com.google.mlkit.vision.barcode.BarcodeScannerOptions.Builder()
+                .setBarcodeFormats(
+                    MlBarcode.FORMAT_EAN_13,
+                    MlBarcode.FORMAT_EAN_8,
+                    MlBarcode.FORMAT_UPC_A,
+                    MlBarcode.FORMAT_UPC_E,
+                    MlBarcode.FORMAT_CODE_128,
+                    MlBarcode.FORMAT_QR_CODE,
+                )
+                .build()
+        )
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            scanner.close()
+            executor.shutdown()
+        }
+    }
+
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            val previewView = PreviewView(ctx).apply {
+                scaleType = PreviewView.ScaleType.FILL_CENTER
+            }
+            val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+            cameraProviderFuture.addListener({
+                val cameraProvider = cameraProviderFuture.get()
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                    .also { analysis ->
+                        analysis.setAnalyzer(executor) { imageProxy ->
+                            analyseFrame(scanner, imageProxy, onBarcode)
+                        }
+                    }
+                runCatching {
+                    cameraProvider.unbindAll()
+                    cameraProvider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview,
+                        analysis,
+                    )
+                }
+            }, ContextCompat.getMainExecutor(ctx))
+            previewView
+        },
+    )
+}
+
+@OptIn(androidx.camera.core.ExperimentalGetImage::class)
+private fun analyseFrame(
+    scanner: com.google.mlkit.vision.barcode.BarcodeScanner,
+    imageProxy: ImageProxy,
+    onBarcode: (String) -> Unit,
+) {
+    val mediaImage = imageProxy.image
+    if (mediaImage == null) {
+        imageProxy.close()
+        return
+    }
+    val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+    scanner.process(image)
+        .addOnSuccessListener { barcodes ->
+            barcodes.firstNotNullOfOrNull { it.rawValue }?.let(onBarcode)
+        }
+        .addOnCompleteListener { imageProxy.close() }
+}
