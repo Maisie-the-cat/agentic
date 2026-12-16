@@ -64,27 +64,29 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      # There is no gradlew/gradle-wrapper.jar in the repo yet, so
-      # setup-gradle MUST be told which Gradle to install (8.9, matching
-      # gradle/wrapper/gradle-wrapper.properties and AGP 8.7.3). Without
-      # gradle-version it assumes a wrapper and `gradle` would be whatever
-      # uncontrolled version the runner image happens to preinstall.
-      # Once the wrapper jar is committed, drop gradle-version and call
-      # ./gradlew instead.
+      # The Gradle wrapper (8.9, matching AGP 8.7.3) is committed, so
+      # setup-gradle only needs to provide caching; ./gradlew pins the
+      # Gradle version.
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-        with:
-          gradle-version: "8.9"
       # ubuntu-latest ships an Android SDK (ANDROID_HOME) with licences
-      # accepted, but the exact platforms/build-tools vary by image.
-      # compileSdk/targetSdk are 35, so make sure that platform and a
-      # matching build-tools are present (no-op if already installed).
+      # accepted, but the exact platforms/build-tools vary by image, and
+      # sdkmanager is NOT on PATH (calling it bare exits 127). Resolve it
+      # from ANDROID_HOME/ANDROID_SDK_ROOT. compileSdk/targetSdk are 35,
+      # so make sure that platform and a matching build-tools are present
+      # (no-op if already installed).
       - name: Ensure Android SDK platform 35
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          sdkmanager --list_installed | grep -E 'platforms;android-35|build-tools;35' || true
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "SDK_ROOT=$SDK_ROOT"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          test -x "$SDKMANAGER"
+          "$SDKMANAGER" --list_installed | grep -E 'platforms;android-35|build-tools;35' || true
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
       # One invocation: unit tests, lint, and the debug APK. lintDebug
       # can fail the build on lint errors — that is intentional.
       - name: Test, lint and assemble debug APK
-        run: gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
