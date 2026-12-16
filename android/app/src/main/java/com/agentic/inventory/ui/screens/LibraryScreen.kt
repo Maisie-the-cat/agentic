@@ -26,7 +26,9 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Sort
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -40,7 +42,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,16 +65,17 @@ import com.agentic.inventory.viewmodels.SortOrder
 fun LibraryScreen(
     viewModel: LibraryViewModel,
     serverBaseUrl: String,
+    coverPhotos: Map<Long, Long> = emptyMap(),
     onItemClick: (Long) -> Unit,
     onAddClick: () -> Unit,
     onScanClick: () -> Unit,
 ) {
-    val items by viewModel.visibleItems.collectAsState()
-    val categories by viewModel.categories.collectAsState()
-    val filter by viewModel.filter.collectAsState()
-    val offline by viewModel.offline.collectAsState()
-    val refreshing by viewModel.refreshing.collectAsState()
-    val total by viewModel.totalCount.collectAsState()
+    val items by viewModel.visibleItems.collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val filter by viewModel.filter.collectAsStateWithLifecycle()
+    val offline by viewModel.offline.collectAsStateWithLifecycle()
+    val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
+    val total by viewModel.totalCount.collectAsStateWithLifecycle()
     var sortMenuOpen by remember { mutableStateOf(false) }
 
     val categoryColors = remember(categories) { categories.associate { it.id to it.color } }
@@ -124,13 +127,25 @@ fun LibraryScreen(
                             onValueChange = { viewModel.setQuery(it) },
                             placeholder = { Text("Search title, creator, tag, barcode…") },
                             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                            trailingIcon = if (filter.query.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { viewModel.setQuery("") }) {
+                                        Icon(
+                                            Icons.Filled.Close,
+                                            contentDescription = "Clear search",
+                                        )
+                                    }
+                                }
+                            } else {
+                                null
+                            },
                             singleLine = true,
                             shape = RoundedCornerShape(20.dp),
                             modifier = Modifier.weight(1f),
                         )
                         Box {
                             IconButton(onClick = { sortMenuOpen = true }) {
-                                Icon(Icons.Filled.Sort, contentDescription = "Sort items")
+                                Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort items")
                             }
                             DropdownMenu(
                                 expanded = sortMenuOpen,
@@ -139,6 +154,16 @@ fun LibraryScreen(
                                 SortOrder.entries.forEach { order ->
                                     DropdownMenuItem(
                                         text = { Text(order.label) },
+                                        leadingIcon = if (order == filter.sort) {
+                                            {
+                                                Icon(
+                                                    Icons.Filled.Check,
+                                                    contentDescription = "Current sort",
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
                                         onClick = {
                                             viewModel.setSort(order)
                                             sortMenuOpen = false
@@ -203,7 +228,10 @@ fun LibraryScreen(
                 } else if (filter.grid) {
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(minSize = 156.dp),
-                        contentPadding = PaddingValues(Spacing.lg),
+                        contentPadding = PaddingValues(
+                            start = Spacing.lg, end = Spacing.lg,
+                            top = Spacing.lg, bottom = 160.dp,
+                        ),
                         horizontalArrangement = Arrangement.spacedBy(Spacing.md),
                         verticalArrangement = Arrangement.spacedBy(Spacing.md),
                         modifier = Modifier.fillMaxSize(),
@@ -211,7 +239,9 @@ fun LibraryScreen(
                         items(items, key = { it.id }) { item ->
                             ItemGridCard(
                                 item = item,
-                                photoUrl = item.photoIds.firstOrNull()
+                                photoUrl = (coverPhotos[item.id]
+                                    ?.takeIf { it in item.photoIds }
+                                    ?: item.photoIds.firstOrNull())
                                     ?.let { photoUrl(serverBaseUrl, it) },
                                 categoryColorHex = categoryColors[item.categoryId],
                                 onClick = { onItemClick(item.id) },
@@ -220,14 +250,19 @@ fun LibraryScreen(
                     }
                 } else {
                     LazyColumn(
-                        contentPadding = PaddingValues(Spacing.lg),
+                        contentPadding = PaddingValues(
+                            start = Spacing.lg, end = Spacing.lg,
+                            top = Spacing.lg, bottom = 160.dp,
+                        ),
                         verticalArrangement = Arrangement.spacedBy(Spacing.md),
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         items(items, key = { it.id }) { item ->
                             ItemListCard(
                                 item = item,
-                                photoUrl = item.photoIds.firstOrNull()
+                                photoUrl = (coverPhotos[item.id]
+                                    ?.takeIf { it in item.photoIds }
+                                    ?: item.photoIds.firstOrNull())
                                     ?.let { photoUrl(serverBaseUrl, it) },
                                 categoryColorHex = categoryColors[item.categoryId],
                                 onClick = { onItemClick(item.id) },

@@ -5,6 +5,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,25 +44,35 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.agentic.inventory.data.dto.ItemUpsertDto
+import com.agentic.inventory.data.metadata.BookMetadata
+import com.agentic.inventory.data.metadata.IsbnLookup
 import com.agentic.inventory.ui.components.ItemPhoto
 import com.agentic.inventory.ui.theme.Spacing
 import com.agentic.inventory.data.api.photoUrl
 import com.agentic.inventory.util.Barcode
 import com.agentic.inventory.util.Format
 import com.agentic.inventory.viewmodels.ItemViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Create/edit form covering every item field. A photo picked before the item
@@ -74,37 +86,39 @@ fun ItemEditScreen(
     prefillBarcode: String?,
     viewModel: ItemViewModel,
     serverBaseUrl: String,
+    isbnLookupEnabled: Boolean = false,
     onBack: () -> Unit,
     onSaved: (Long) -> Unit,
 ) {
     // -1 never matches a real item, so this is null for a new item.
-    val existing by viewModel.item(itemId ?: -1L).collectAsState()
-    val categories by viewModel.categories.collectAsState()
-    val locations by viewModel.locations.collectAsState()
-    val busy by viewModel.busy.collectAsState()
-    val message by viewModel.message.collectAsState()
+    val existing by viewModel.item(itemId ?: -1L).collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val locations by viewModel.locations.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
+    val message by viewModel.message.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
-    var initialised by remember { mutableStateOf(itemId == null) }
-    var title by remember { mutableStateOf("") }
-    var creator by remember { mutableStateOf("") }
-    var categoryId by remember { mutableStateOf<Long?>(null) }
-    var locationId by remember { mutableStateOf<Long?>(null) }
-    var format by remember { mutableStateOf("") }
-    var platform by remember { mutableStateOf("") }
-    var condition by remember { mutableStateOf("") }
-    var barcode by remember { mutableStateOf(prefillBarcode ?: "") }
-    var isbn by remember {
+    var initialised by rememberSaveable(itemId) { mutableStateOf(itemId == null) }
+    var title by rememberSaveable { mutableStateOf("") }
+    var creator by rememberSaveable { mutableStateOf("") }
+    var categoryId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var locationId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var format by rememberSaveable { mutableStateOf("") }
+    var platform by rememberSaveable { mutableStateOf("") }
+    var condition by rememberSaveable { mutableStateOf("") }
+    var barcode by rememberSaveable { mutableStateOf(prefillBarcode ?: "") }
+    var isbn by rememberSaveable {
         mutableStateOf(prefillBarcode?.let { Barcode.isbnFromBarcode(it) } ?: "")
     }
-    var price by remember { mutableStateOf("") }
-    var purchaseDate by remember { mutableStateOf("") }
-    var purchaseSource by remember { mutableStateOf("") }
-    var notes by remember { mutableStateOf("") }
-    var rating by remember { mutableIntStateOf(0) }
+    var price by rememberSaveable { mutableStateOf("") }
+    var purchaseDate by rememberSaveable { mutableStateOf("") }
+    var purchaseSource by rememberSaveable { mutableStateOf("") }
+    var notes by rememberSaveable { mutableStateOf("") }
+    var rating by rememberSaveable { mutableIntStateOf(0) }
     val tags = remember { mutableStateListOf<String>() }
-    var tagInput by remember { mutableStateOf("") }
-    var pendingPhoto by remember { mutableStateOf<Uri?>(null) }
+    var tagInput by rememberSaveable { mutableStateOf("") }
+    var pendingPhoto by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(existing) {
         val e = existing
@@ -128,21 +142,83 @@ fun ItemEditScreen(
         }
     }
 
+    // Opt-in ISBN metadata suggestion (Open Library / Google Books).
+    // Only for a new item with a scanned ISBN, only if the user enabled
+    // it in Settings, and only applied on explicit confirmation to
+    // fields that are still blank.
+    var suggestion by remember { mutableStateOf<BookMetadata?>(null) }
+    var suggestionDismissed by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(prefillBarcode, isbnLookupEnabled) {
+        val code = prefillBarcode ?: return@LaunchedEffect
+        if (itemId != null || !isbnLookupEnabled) return@LaunchedEffect
+        if (!Barcode.isValidIsbn(code)) return@LaunchedEffect
+        suggestion = runCatching { IsbnLookup().lookup(code) }.getOrNull()
+    }
+
+    fun applySuggestion(meta: BookMetadata) {
+        if (title.isBlank()) meta.title?.let { title = it }
+        if (creator.isBlank()) meta.author?.let { creator = it }
+        if (purchaseSource.isBlank()) meta.publisher?.let { purchaseSource = it }
+        if (notes.isBlank()) meta.year?.let { notes = "Published $it" }
+        val cover = meta.coverUrl
+        if (cover != null && pendingPhoto == null) {
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        val bytes = java.net.URL(cover).openStream().use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buffer = ByteArray(64 * 1024)
+                            var total = 0
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                require(total <= 10 * 1024 * 1024)
+                                out.write(buffer, 0, read)
+                            }
+                            out.toByteArray()
+                        }
+                        val file = java.io.File(
+                            context.cacheDir, "isbn-cover-${System.currentTimeMillis()}.jpg",
+                        )
+                        file.writeBytes(bytes)
+                        file
+                    }
+                }.onSuccess { pendingPhoto = Uri.fromFile(it).toString() }
+            }
+        }
+        suggestionDismissed = true
+    }
+
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
             if (itemId != null) {
-                readAndUpload(context, uri) { bytes, name, mime ->
-                    viewModel.uploadPhoto(itemId, bytes, name, mime)
+                scope.launch {
+                    readPhoto(context, uri)
+                        .onSuccess { (bytes, name, mime) ->
+                            viewModel.uploadPhoto(itemId, bytes, name, mime)
+                        }
+                        .onFailure { viewModel.reportError(it.message ?: "Couldn't read that photo.") }
                 }
             } else {
-                pendingPhoto = uri
+                pendingPhoto = uri.toString()
             }
         }
     }
 
+    // Client-side validation mirroring the server's limits, so a typo is
+    // caught here instead of silently clearing a field or bouncing off 400.
+    val priceValid = price.isBlank() || Format.parsePriceToCents(price) != null
+    val dateValid = purchaseDate.isBlank() || runCatching {
+        java.time.LocalDate.parse(purchaseDate.trim())
+    }.isSuccess
+    val formValid = title.isNotBlank() && title.trim().length <= 500 &&
+        priceValid && dateValid && initialised
+
     fun save() {
+        if (!formValid) return
         val body = ItemUpsertDto(
             title = title.trim(),
             creator = creator.trim().ifBlank { null },
@@ -161,13 +237,27 @@ fun ItemEditScreen(
             tags = tags.toList(),
         )
         viewModel.save(itemId, body) { saved ->
-            val uri = pendingPhoto
-            if (uri != null) {
-                readAndUpload(context, uri) { bytes, name, mime ->
-                    viewModel.uploadPhoto(saved.id, bytes, name, mime)
+            val uriString = pendingPhoto
+            if (uriString == null) {
+                onSaved(saved.id)
+            } else {
+                // Upload first, then navigate: navigating immediately used
+                // to race the upload and hide its failure.
+                scope.launch {
+                    readPhoto(context, Uri.parse(uriString))
+                        .onSuccess { (bytes, name, mime) ->
+                            viewModel.uploadPhoto(saved.id, bytes, name, mime) {
+                                onSaved(saved.id)
+                            }
+                        }
+                        .onFailure {
+                            viewModel.reportError(
+                                it.message ?: "Item saved, but the photo couldn't be read."
+                            )
+                            onSaved(saved.id)
+                        }
                 }
             }
-            onSaved(saved.id)
         }
     }
 
@@ -192,6 +282,14 @@ fun ItemEditScreen(
         ) {
             if (message != null) {
                 Text(message!!, color = MaterialTheme.colorScheme.error)
+                Spacer(Modifier.height(Spacing.md))
+            }
+            if (!initialised) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.size(Spacing.sm))
+                    Text("Loading item…")
+                }
                 Spacer(Modifier.height(Spacing.md))
             }
 
@@ -226,6 +324,48 @@ fun ItemEditScreen(
                 )
             }
             Spacer(Modifier.height(Spacing.lg))
+
+            val meta = suggestion
+            if (meta != null && !suggestionDismissed) {
+                androidx.compose.material3.Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = androidx.compose.material3.CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    ),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = Spacing.md),
+                ) {
+                    Column(Modifier.padding(Spacing.lg)) {
+                        Text(
+                            "Found on ${meta.source}",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        meta.title?.let {
+                            Text(it, style = MaterialTheme.typography.titleMedium)
+                        }
+                        listOfNotNull(meta.author, meta.publisher, meta.year)
+                            .takeIf { it.isNotEmpty() }
+                            ?.let {
+                                Text(
+                                    it.joinToString(" · "),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                            }
+                        Text(
+                            "Applying fills only fields you haven't typed in.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Row {
+                            Button(onClick = { applySuggestion(meta) }) {
+                                Text("Use these details")
+                            }
+                            Spacer(Modifier.size(Spacing.sm))
+                            OutlinedButton(
+                                onClick = { suggestionDismissed = true }
+                            ) { Text("No thanks") }
+                        }
+                    }
+                }
+            }
 
             Field(title, { title = it }, "Title *")
             Field(creator, { creator = it }, "Creator (author / director / studio)")
@@ -278,8 +418,18 @@ fun ItemEditScreen(
                 price, { price = it },
                 "Purchase price (${Format.currencySymbol()})",
                 KeyboardType.Decimal,
+                isError = !priceValid,
+                supportingText = if (!priceValid) {
+                    "Enter an amount like 12.99"
+                } else {
+                    null
+                },
             )
-            Field(purchaseDate, { purchaseDate = it }, "Purchase date (YYYY-MM-DD)")
+            Field(
+                purchaseDate, { purchaseDate = it }, "Purchase date (YYYY-MM-DD)",
+                isError = !dateValid,
+                supportingText = if (!dateValid) "Use YYYY-MM-DD" else null,
+            )
             Field(purchaseSource, { purchaseSource = it }, "Bought from")
 
             // Rating
@@ -302,8 +452,10 @@ fun ItemEditScreen(
             // Tags
             Text("Tags", style = MaterialTheme.typography.labelLarge)
             if (tags.isNotEmpty()) {
-                Row(
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.sm),
                     modifier = Modifier.padding(vertical = Spacing.sm),
                 ) {
                     tags.forEach { tag ->
@@ -335,7 +487,14 @@ fun ItemEditScreen(
                 OutlinedButton(
                     onClick = {
                         val t = tagInput.trim().lowercase()
-                        if (t.isNotEmpty() && t !in tags) tags.add(t)
+                        when {
+                            t.isEmpty() -> Unit
+                            t.length > 100 ->
+                                viewModel.reportError("Tags can be at most 100 characters.")
+                            tags.size >= 50 ->
+                                viewModel.reportError("An item can have at most 50 tags.")
+                            tags.none { it.equals(t, ignoreCase = true) } -> tags.add(t)
+                        }
                         tagInput = ""
                     },
                     shape = RoundedCornerShape(16.dp),
@@ -355,7 +514,7 @@ fun ItemEditScreen(
 
             Button(
                 onClick = { save() },
-                enabled = !busy && title.isNotBlank(),
+                enabled = !busy && formValid,
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth().height(56.dp),
             ) {
@@ -379,12 +538,16 @@ private fun Field(
     onChange: (String) -> Unit,
     label: String,
     keyboardType: KeyboardType = KeyboardType.Text,
+    isError: Boolean = false,
+    supportingText: String? = null,
 ) {
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
         label = { Text(label) },
         singleLine = true,
+        isError = isError,
+        supportingText = supportingText?.let { { Text(it) } },
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth().padding(bottom = Spacing.md),
@@ -414,7 +577,8 @@ private fun <T> PickerField(
         Box(
             Modifier
                 .matchParentSize()
-                .clickable { open = true }
+                .semantics { contentDescription = "$label: $value. Tap to change." }
+                .clickable(role = Role.Button) { open = true }
         )
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { (id, name) ->
@@ -427,24 +591,44 @@ private fun <T> PickerField(
     }
 }
 
-private fun readAndUpload(
+internal data class PhotoData(val bytes: ByteArray, val name: String, val mime: String)
+
+/**
+ * Read a picked photo off the main thread, enforcing the server's limits
+ * (10 MB, JPEG/PNG/GIF/WebP) before uploading. Failures are reported to
+ * the user instead of being swallowed.
+ */
+internal suspend fun readPhoto(
     context: android.content.Context,
     uri: Uri,
-    upload: (ByteArray, String, String) -> Unit,
-) {
-    // Reading a picked image is quick; do it off the composition thread via
-    // the resolver on a background thread to avoid jank on large photos.
-    Thread {
-        runCatching {
-            val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return@runCatching
-            val ext = when (mime) {
-                "image/png" -> "png"
-                "image/webp" -> "webp"
-                else -> "jpg"
-            }
-            upload(bytes, "cover.$ext", mime)
+): Result<PhotoData> = withContext(Dispatchers.IO) {
+    runCatching {
+        val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+        require(mime in setOf("image/jpeg", "image/png", "image/gif", "image/webp")) {
+            "Only JPEG, PNG, GIF or WebP photos are accepted (this is $mime)."
         }
-    }.start()
+        val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+            // Read with a cap so a huge file can't OOM the app.
+            val buffer = ByteArray(64 * 1024)
+            val out = java.io.ByteArrayOutputStream()
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                require(total <= 10 * 1024 * 1024) {
+                    "That photo is over the server's 10 MB limit."
+                }
+                out.write(buffer, 0, read)
+            }
+            out.toByteArray()
+        } ?: error("Couldn't open that photo.")
+        val ext = when (mime) {
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            else -> "jpg"
+        }
+        PhotoData(bytes, "cover.$ext", mime)
+    }
 }

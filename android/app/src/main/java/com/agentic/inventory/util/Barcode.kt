@@ -80,6 +80,7 @@ object Barcode {
             s.length == 13 && s.all { it.isDigit() } -> ean13ChecksumOk(s)
             s.length == 12 && s.all { it.isDigit() } -> isValidUpcA(s)
             s.length == 8 && s.all { it.isDigit() } -> isValidEan8(s)
+            s.length == 10 && s.take(9).all { it.isDigit() } -> isValidIsbn10(s)
             else -> true
         }
     }

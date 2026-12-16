@@ -21,18 +21,21 @@ import com.agentic.inventory.data.dto.LoanDto
 import com.agentic.inventory.data.dto.LocationDto
 import com.agentic.inventory.data.dto.LocationUpsertDto
 import com.agentic.inventory.data.dto.StatsDto
+import com.agentic.inventory.data.dto.TagCreateDto
 import com.agentic.inventory.data.dto.TagDto
 import java.io.File
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.map
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.longOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -85,13 +88,19 @@ class InventoryRepository(
             val result = block(api())
             _offline.value = false
             Outcome.Ok(result)
+        } catch (t: CancellationException) {
+            throw t // never swallow coroutine cancellation as an "error"
         } catch (t: Throwable) {
             if (t.isNetworkFailure()) _offline.value = true
             Outcome.Err(t.toUserMessage(), offline = t.isNetworkFailure())
         }
 
+    private val syncMutex = Mutex()
+
     /** Full refresh: every item (paged), categories, locations. */
-    suspend fun sync(): Outcome<Unit> {
+    suspend fun sync(): Outcome<Unit> = syncMutex.withLock { syncLocked() }
+
+    private suspend fun syncLocked(): Outcome<Unit> {
         val result = call { api ->
             val all = mutableListOf<ItemDto>()
             var offset = 0
@@ -101,6 +110,11 @@ class InventoryRepository(
                 all += page.items
                 offset += page.items.size
                 if (page.items.isEmpty() || offset >= page.total) break
+            }
+            // Items created/deleted mid-sync can repeat across pages.
+            val deduped = all.distinctBy { it.id }
+            if (deduped.size != all.size) {
+                all.clear(); all += deduped
             }
             val cats = api.categories()
             val locs = api.locations()
@@ -122,14 +136,36 @@ class InventoryRepository(
         }
     }
 
+    /**
+     * Health alone is unauthenticated, so a wrong token would "pass".
+     * Also call an authenticated endpoint (stats) so Test really tests
+     * the token the user typed.
+     */
     suspend fun testConnection(settings: ServerSettings): Outcome<String> =
         try {
             val api = apiOverride ?: apiProvider.apiFor(settings)
             val health = api.health()
-            Outcome.Ok(health.status)
+            api.stats() // 401 here means the token is wrong
+            Outcome.Ok(
+                listOfNotNull(health.status, health.version?.let { "v$it" })
+                    .joinToString(" ")
+            )
+        } catch (t: CancellationException) {
+            throw t
         } catch (t: Throwable) {
             Outcome.Err(t.toUserMessage(), offline = t.isNetworkFailure())
         }
+
+    /** Best-effort cache refresh after a write; failure leaves stale cache. */
+    private suspend fun refreshCacheQuietly(api: InventoryApi, itemId: Long) {
+        try {
+            itemDao.upsert(ItemEntity.fromDto(api.item(itemId)))
+        } catch (t: CancellationException) {
+            throw t
+        } catch (_: Throwable) {
+            // The write itself succeeded; next sync will repair the cache.
+        }
+    }
 
     suspend fun refreshItem(id: Long): Outcome<ItemDto> = call { api ->
         val dto = api.item(id)
@@ -154,58 +190,94 @@ class InventoryRepository(
         itemDao.delete(id)
     }
 
-    suspend fun uploadPhoto(itemId: Long, bytes: ByteArray, fileName: String, mime: String): Outcome<Long> =
-        call { api ->
+    suspend fun uploadPhoto(itemId: Long, bytes: ByteArray, fileName: String, mime: String): Outcome<Long> {
+        if (bytes.size > MAX_PHOTO_BYTES) {
+            return Outcome.Err("That photo is over the server's 10 MB limit.")
+        }
+        if (mime !in ALLOWED_PHOTO_MIMES) {
+            return Outcome.Err(
+                "Only JPEG, PNG, GIF or WebP photos are accepted (this is $mime)."
+            )
+        }
+        return call { api ->
             val part = MultipartBody.Part.createFormData(
                 "file", fileName,
                 bytes.toRequestBody(mime.toMediaTypeOrNull()),
             )
             val photo = api.uploadPhoto(itemId, part)
             // Refresh the item so photo_ids in the cache include the new photo.
-            runCatching { itemDao.upsert(ItemEntity.fromDto(api.item(itemId))) }
+            refreshCacheQuietly(api, itemId)
             photo.id
         }
+    }
 
     suspend fun deletePhoto(photoId: Long, itemId: Long): Outcome<Unit> = call { api ->
         api.deletePhoto(photoId)
-        runCatching { itemDao.upsert(ItemEntity.fromDto(api.item(itemId))) }
+        refreshCacheQuietly(api, itemId)
     }
 
     suspend fun createCategory(body: CategoryUpsertDto): Outcome<CategoryDto> = call { api ->
         val dto = api.createCategory(body)
-        categoryDao.replaceAll(api.categories().map { CategoryEntity.fromDto(it) })
+        categoryDao.upsert(CategoryEntity.fromDto(dto))
         dto
     }
 
-    suspend fun deleteCategory(id: Long): Outcome<Unit> = call { api ->
-        api.deleteCategory(id)
-        categoryDao.replaceAll(api.categories().map { CategoryEntity.fromDto(it) })
+    suspend fun updateCategory(id: Long, body: CategoryUpsertDto): Outcome<CategoryDto> =
+        call { api ->
+            val dto = api.updateCategory(id, body)
+            categoryDao.upsert(CategoryEntity.fromDto(dto))
+            // Cached items carry the old category name; resync names.
+            syncLocked()
+            dto
+        }
+
+    suspend fun deleteCategory(id: Long, force: Boolean = false): Outcome<Unit> = call { api ->
+        api.deleteCategory(id, force = if (force) true else null)
+        categoryDao.delete(id)
+        if (force) itemDao.clearCategory(id)
     }
 
     suspend fun createLocation(body: LocationUpsertDto): Outcome<LocationDto> = call { api ->
         val dto = api.createLocation(body)
-        locationDao.replaceAll(api.locations().map { LocationEntity.fromDto(it) })
+        locationDao.upsert(LocationEntity.fromDto(dto))
         dto
     }
 
-    suspend fun deleteLocation(id: Long): Outcome<Unit> = call { api ->
-        api.deleteLocation(id)
-        locationDao.replaceAll(api.locations().map { LocationEntity.fromDto(it) })
+    suspend fun updateLocation(id: Long, body: LocationUpsertDto): Outcome<LocationDto> =
+        call { api ->
+            val dto = api.updateLocation(id, body)
+            locationDao.upsert(LocationEntity.fromDto(dto))
+            syncLocked()
+            dto
+        }
+
+    suspend fun deleteLocation(id: Long, force: Boolean = false): Outcome<Unit> = call { api ->
+        api.deleteLocation(id, force = if (force) true else null)
+        locationDao.delete(id)
+        if (force) {
+            itemDao.clearLocation(id)
+            locationDao.clearParent(id)
+        }
     }
 
-    suspend fun tags(): Outcome<List<TagDto>> = call { api -> parseTags(api.tagsRaw()) }
+    suspend fun tags(): Outcome<List<TagDto>> = call { it.tags() }
+
+    suspend fun createTag(name: String): Outcome<TagDto> =
+        call { it.createTag(TagCreateDto(name.trim())) }
+
+    suspend fun deleteTag(id: Long): Outcome<Unit> = call { it.deleteTag(id) }
 
     suspend fun loanItem(itemId: Long, borrower: String, dueAt: String?, notes: String?): Outcome<LoanDto> =
         call { api ->
             val loan = api.loanItem(itemId, LoanCreateDto(borrower, dueAt, notes))
-            runCatching { itemDao.upsert(ItemEntity.fromDto(api.item(itemId))) }
+            refreshCacheQuietly(api, itemId)
             loan
         }
 
     suspend fun returnLoan(loanId: Long, itemId: Long?): Outcome<LoanDto> = call { api ->
         val loan = api.returnLoan(loanId)
         val id = itemId ?: loan.itemId
-        runCatching { itemDao.upsert(ItemEntity.fromDto(api.item(id))) }
+        refreshCacheQuietly(api, id)
         loan
     }
 
@@ -214,54 +286,61 @@ class InventoryRepository(
     suspend fun stats(): Outcome<StatsDto> = call { it.stats() }
 
     /** Download an export to [destDir]; returns the written file. */
-    suspend fun export(format: String, destDir: File): Outcome<File> = call { api ->
-        val body = api.export(format)
-        destDir.mkdirs()
-        val ext = if (format == "csv") "csv" else "json"
-        val file = File(destDir, "inventory-export.$ext")
-        body.byteStream().use { input -> file.outputStream().use { input.copyTo(it) } }
-        file
+    suspend fun export(format: String, destDir: File): Outcome<File> {
+        if (format != "json" && format != "csv") {
+            return Outcome.Err("Export format must be json or csv.")
+        }
+        return call { api ->
+            val body = api.export(format)
+            withContext(Dispatchers.IO) {
+                destDir.mkdirs()
+                val stamp = LocalDateTime.now()
+                    .format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                val file = File(destDir, "agentic-inventory-$stamp.$format")
+                body.byteStream().use { input ->
+                    file.outputStream().use { input.copyTo(it) }
+                }
+                file
+            }
+        }
     }
 
-    suspend fun findByCode(code: String): ItemDto? {
-        itemDao.findByCode(code)?.let { return it.toDto() }
-        // Cache miss: ask the server (search matches barcode/isbn per contract q).
+    /**
+     * Look a barcode/ISBN up in cache, then server. Returns Err (not
+     * "not found") when the server can't be reached, so the scan flow
+     * never offers to create a duplicate of an item it couldn't check.
+     */
+    suspend fun findByCode(code: String): Outcome<ItemDto?> {
+        itemDao.findByCode(code)?.let { return Outcome.Ok(it.toDto()) }
         return when (val r = call { it.items(q = code, limit = 20) }) {
-            is Outcome.Ok -> r.value.items.firstOrNull {
-                it.barcode == code || it.isbn == code
-            }
-            is Outcome.Err -> null
+            is Outcome.Ok -> Outcome.Ok(
+                r.value.items.firstOrNull {
+                    it.barcode.equals(code, ignoreCase = true) ||
+                        it.isbn.equals(code, ignoreCase = true)
+                }
+            )
+            is Outcome.Err -> r
         }
     }
 
     companion object {
-        /** Accept [{"name","count"}] or ["name", ...] from GET /tags. */
-        fun parseTags(element: kotlinx.serialization.json.JsonElement): List<TagDto> {
-            val array = element as? JsonArray ?: return emptyList()
-            return array.mapNotNull { entry ->
-                when (entry) {
-                    is JsonPrimitive -> entry.contentOrNull?.let { TagDto(it) }
-                    is JsonObject -> {
-                        val name = (entry["name"] as? JsonPrimitive)?.contentOrNull
-                            ?: return@mapNotNull null
-                        val count = (entry["count"] as? JsonPrimitive)?.longOrNull ?: 0
-                        TagDto(name, count)
-                    }
-                    else -> null
-                }
-            }
-        }
+        const val MAX_PHOTO_BYTES = 10 * 1024 * 1024
+        val ALLOWED_PHOTO_MIMES = setOf(
+            "image/jpeg", "image/png", "image/gif", "image/webp",
+        )
 
         /** Local stats from cached items, for offline display (labelled in UI). */
         fun statsFromCache(items: List<ItemDto>): StatsDto = StatsDto(
             totalItems = items.size.toLong(),
-            byCategory = items.groupingBy { it.categoryName ?: "Uncategorised" }
+            byCategory = items
+                .groupingBy { it.categoryId to it.categoryName.ifBlank { "Uncategorised" } }
                 .eachCount().entries
-                .map { CountByNameDto(it.key, it.value.toLong()) }
+                .map { CountByNameDto(it.key.first, it.key.second, it.value.toLong()) }
                 .sortedByDescending { it.count },
-            byLocation = items.groupingBy { it.locationName ?: "No location" }
+            byLocation = items
+                .groupingBy { it.locationId to it.locationName.ifBlank { "No location" } }
                 .eachCount().entries
-                .map { CountByNameDto(it.key, it.value.toLong()) }
+                .map { CountByNameDto(it.key.first, it.key.second, it.value.toLong()) }
                 .sortedByDescending { it.count },
             totalValueCents = items.sumOf { it.purchasePriceCents ?: 0 },
             activeLoans = items.count { it.activeLoan != null }.toLong(),

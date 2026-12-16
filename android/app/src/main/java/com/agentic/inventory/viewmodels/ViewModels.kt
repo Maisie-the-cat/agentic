@@ -23,6 +23,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import java.util.Locale
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** Manual DI container (no Hilt — keeps the build simple and fast). */
@@ -74,47 +78,76 @@ class LibraryViewModel(private val repo: InventoryRepository) : ViewModel() {
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val totalCount: StateFlow<Int> =
-        repo.items.combine(_filter) { items, _ -> items.size }
+        repo.items.map { it.size }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
-    fun setQuery(q: String) { _filter.value = _filter.value.copy(query = q) }
-    fun setCategory(id: Long?) { _filter.value = _filter.value.copy(categoryId = id) }
-    fun setSort(s: SortOrder) { _filter.value = _filter.value.copy(sort = s) }
-    fun toggleGrid() { _filter.value = _filter.value.copy(grid = !_filter.value.grid) }
-    fun setLoanedOnly(v: Boolean) { _filter.value = _filter.value.copy(loanedOnly = v) }
+    fun setQuery(q: String) { _filter.update { it.copy(query = q) } }
+    fun setCategory(id: Long?) { _filter.update { it.copy(categoryId = id) } }
+    fun setSort(s: SortOrder) { _filter.update { it.copy(sort = s) } }
+    fun toggleGrid() { _filter.update { it.copy(grid = !it.grid) } }
+    fun setLoanedOnly(v: Boolean) { _filter.update { it.copy(loanedOnly = v) } }
 
     fun refresh() {
-        if (_refreshing.value) return
+        if (!_refreshing.compareAndSet(false, true)) return
         viewModelScope.launch {
-            _refreshing.value = true
-            repo.sync()
-            _refreshing.value = false
+            try {
+                repo.sync()
+            } finally {
+                _refreshing.value = false
+            }
         }
     }
 
     companion object {
-        /** Pure filter/sort over the cache — works identically offline. */
+        /**
+         * Pure filter/sort over the cache — works identically offline.
+         * Multi-word queries AND their terms (matching the server's FTS),
+         * and search covers notes/location/category as well as title etc.
+         */
         fun filterAndSort(items: List<ItemDto>, f: LibraryFilter): List<ItemDto> {
-            val q = f.query.trim().lowercase()
+            val terms = f.query.trim().lowercase(Locale.ROOT)
+                .split(Regex("\\s+")).filter { it.isNotEmpty() }
             val filtered = items.filter { item ->
-                (f.categoryId == null || item.categoryId == f.categoryId) &&
-                    (!f.loanedOnly || item.activeLoan != null) &&
-                    (q.isEmpty() ||
-                        item.title.lowercase().contains(q) ||
-                        (item.creator?.lowercase()?.contains(q) == true) ||
-                        (item.barcode?.contains(q) == true) ||
-                        (item.isbn?.lowercase()?.contains(q) == true) ||
-                        item.tags.any { it.lowercase().contains(q) } ||
-                        (item.platform?.lowercase()?.contains(q) == true) ||
-                        (item.format?.lowercase()?.contains(q) == true))
+                if (f.categoryId != null && item.categoryId != f.categoryId) {
+                    return@filter false
+                }
+                if (f.loanedOnly && item.activeLoan == null) return@filter false
+                if (terms.isEmpty()) return@filter true
+                val haystack = listOfNotNull(
+                    item.title, item.creator, item.barcode, item.isbn,
+                    item.platform, item.format, item.categoryName,
+                    item.locationName, item.notes,
+                ).joinToString(" ").lowercase(Locale.ROOT) +
+                    " " + item.tags.joinToString(" ").lowercase(Locale.ROOT)
+                terms.all { haystack.contains(it) }
             }
+            // Title/id tie-breakers keep ordering stable between syncs.
             return when (f.sort) {
-                SortOrder.TITLE -> filtered.sortedBy { it.title.lowercase() }
-                SortOrder.TITLE_DESC -> filtered.sortedByDescending { it.title.lowercase() }
-                SortOrder.RECENT -> filtered.sortedByDescending { it.createdAt ?: "" }
-                SortOrder.CREATOR -> filtered.sortedBy { (it.creator ?: "").lowercase() }
-                SortOrder.RATING -> filtered.sortedByDescending { it.rating ?: 0 }
-                SortOrder.VALUE -> filtered.sortedByDescending { it.purchasePriceCents ?: 0 }
+                SortOrder.TITLE -> filtered.sortedWith(
+                    compareBy({ it.title.lowercase(Locale.ROOT) }, { it.id })
+                )
+                SortOrder.TITLE_DESC -> filtered.sortedWith(
+                    compareByDescending<ItemDto> { it.title.lowercase(Locale.ROOT) }
+                        .thenBy { it.id }
+                )
+                SortOrder.RECENT -> filtered.sortedWith(
+                    compareByDescending<ItemDto> { it.createdAt ?: "" }.thenBy { it.id }
+                )
+                SortOrder.CREATOR -> filtered.sortedWith(
+                    compareBy(
+                        { (it.creator ?: "").lowercase(Locale.ROOT) },
+                        { it.title.lowercase(Locale.ROOT) },
+                        { it.id },
+                    )
+                )
+                SortOrder.RATING -> filtered.sortedWith(
+                    compareByDescending<ItemDto> { it.rating ?: 0 }
+                        .thenBy { it.title.lowercase(Locale.ROOT) }.thenBy { it.id }
+                )
+                SortOrder.VALUE -> filtered.sortedWith(
+                    compareByDescending<ItemDto> { it.purchasePriceCents ?: 0 }
+                        .thenBy { it.title.lowercase(Locale.ROOT) }.thenBy { it.id }
+                )
             }
         }
     }
@@ -131,20 +164,32 @@ class ItemViewModel(private val repo: InventoryRepository) : ViewModel() {
     val locations: StateFlow<List<LocationDto>> =
         repo.locations.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    fun item(id: Long): StateFlow<ItemDto?> =
-        repo.item(id).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    // One StateFlow per item id: creating a fresh stateIn on every
+    // recomposition (the old behaviour) leaked collectors.
+    private val itemFlows = mutableMapOf<Long, StateFlow<ItemDto?>>()
+
+    fun item(id: Long): StateFlow<ItemDto?> = synchronized(itemFlows) {
+        itemFlows.getOrPut(id) {
+            repo.item(id).stateIn(
+                viewModelScope, SharingStarted.WhileSubscribed(5_000), null,
+            )
+        }
+    }
 
     fun refreshItem(id: Long) { viewModelScope.launch { repo.refreshItem(id) } }
     fun clearMessage() { _message.value = null }
 
     private fun <T> run(onOk: (T) -> Unit = {}, block: suspend () -> Outcome<T>) {
+        if (!_busy.compareAndSet(false, true)) return // one write at a time
         viewModelScope.launch {
-            _busy.value = true
-            when (val r = block()) {
-                is Outcome.Ok -> onOk(r.value)
-                is Outcome.Err -> _message.value = r.message
+            try {
+                when (val r = block()) {
+                    is Outcome.Ok -> onOk(r.value)
+                    is Outcome.Err -> _message.value = r.message
+                }
+            } finally {
+                _busy.value = false
             }
-            _busy.value = false
         }
     }
 
@@ -154,8 +199,16 @@ class ItemViewModel(private val repo: InventoryRepository) : ViewModel() {
     fun delete(id: Long, onDeleted: () -> Unit) =
         run({ onDeleted() }) { repo.deleteItem(id) }
 
-    fun uploadPhoto(itemId: Long, bytes: ByteArray, name: String, mime: String) =
-        run { repo.uploadPhoto(itemId, bytes, name, mime) }
+    fun uploadPhoto(
+        itemId: Long,
+        bytes: ByteArray,
+        name: String,
+        mime: String,
+        onDone: () -> Unit = {},
+    ) = run({ onDone() }) { repo.uploadPhoto(itemId, bytes, name, mime) }
+
+    /** Surface a client-side error (e.g. unreadable photo) in the UI. */
+    fun reportError(message: String) { _message.value = message }
 
     fun deletePhoto(photoId: Long, itemId: Long) =
         run { repo.deletePhoto(photoId, itemId) }
@@ -179,22 +232,36 @@ class LoansViewModel(private val repo: InventoryRepository) : ViewModel() {
     val items: StateFlow<List<ItemDto>> =
         repo.items.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    private var refreshJob: Job? = null
+    private val _returning = MutableStateFlow<Set<Long>>(emptySet())
+    val returning: StateFlow<Set<Long>> = _returning.asStateFlow()
+
     fun refresh() {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             _loading.value = true
-            when (val r = repo.activeLoans()) {
-                is Outcome.Ok -> { _loans.value = r.value; _error.value = null }
-                is Outcome.Err -> _error.value = r.message
+            try {
+                when (val r = repo.activeLoans()) {
+                    is Outcome.Ok -> { _loans.value = r.value; _error.value = null }
+                    is Outcome.Err -> _error.value = r.message
+                }
+            } finally {
+                _loading.value = false
             }
-            _loading.value = false
         }
     }
 
     fun returnLoan(loan: LoanDto) {
+        if (loan.id in _returning.value) return
+        _returning.update { it + loan.id }
         viewModelScope.launch {
-            when (val r = repo.returnLoan(loan.id, loan.itemId)) {
-                is Outcome.Ok -> refresh()
-                is Outcome.Err -> _error.value = r.message
+            try {
+                when (val r = repo.returnLoan(loan.id, loan.itemId)) {
+                    is Outcome.Ok -> refresh()
+                    is Outcome.Err -> _error.value = r.message
+                }
+            } finally {
+                _returning.update { it - loan.id }
             }
         }
     }
@@ -208,8 +275,15 @@ class StatsViewModel(private val repo: InventoryRepository) : ViewModel() {
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
+    private val _loading = MutableStateFlow(false)
+    val loading: StateFlow<Boolean> = _loading.asStateFlow()
+    private var refreshJob: Job? = null
+
     fun refresh() {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            _loading.value = true
+            try {
             when (val r = repo.stats()) {
                 is Outcome.Ok -> { _stats.value = r.value; _fromCache.value = false; _error.value = null }
                 is Outcome.Err -> {
@@ -219,6 +293,9 @@ class StatsViewModel(private val repo: InventoryRepository) : ViewModel() {
                     _fromCache.value = true
                     _error.value = r.message
                 }
+            }
+            } finally {
+                _loading.value = false
             }
         }
     }
@@ -240,26 +317,45 @@ class SettingsViewModel(
     fun clearMessage() { _message.value = null }
 
     fun test(baseUrl: String, token: String, onResult: (Boolean) -> Unit = {}) {
+        if (!_busy.compareAndSet(false, true)) return
         viewModelScope.launch {
-            _busy.value = true
-            when (val r = repo.testConnection(ServerSettings(baseUrl, token))) {
-                is Outcome.Ok -> { _message.value = "Connected — server says \"${r.value}\"."; onResult(true) }
-                is Outcome.Err -> { _message.value = r.message; onResult(false) }
+            try {
+                when (val r = repo.testConnection(ServerSettings(baseUrl, token))) {
+                    is Outcome.Ok -> {
+                        _message.value = "Connected — server says \"${r.value}\"."
+                        onResult(true)
+                    }
+                    is Outcome.Err -> { _message.value = r.message; onResult(false) }
+                }
+            } finally {
+                _busy.value = false
             }
-            _busy.value = false
         }
     }
 
-    fun saveAndSync(baseUrl: String, token: String, onSaved: () -> Unit = {}) {
+    /** onSaved receives whether the sync succeeded (setup stays put if not). */
+    fun saveAndSync(
+        baseUrl: String,
+        token: String,
+        onSaved: (Boolean) -> Unit = {},
+    ) {
+        if (!_busy.compareAndSet(false, true)) return
         viewModelScope.launch {
-            _busy.value = true
-            settingsRepo.saveServer(baseUrl, token)
-            when (val r = repo.sync()) {
-                is Outcome.Ok -> _message.value = "Saved and synced."
-                is Outcome.Err -> _message.value = "Saved, but sync failed: ${r.message}"
+            var synced = false
+            try {
+                settingsRepo.saveServer(baseUrl, token)
+                when (val r = repo.sync()) {
+                    is Outcome.Ok -> {
+                        _message.value = "Saved and synced."
+                        synced = true
+                    }
+                    is Outcome.Err ->
+                        _message.value = "Saved, but sync failed: ${r.message}"
+                }
+            } finally {
+                _busy.value = false
             }
-            _busy.value = false
-            onSaved()
+            onSaved(synced)
         }
     }
 
@@ -267,14 +363,21 @@ class SettingsViewModel(
         viewModelScope.launch { settingsRepo.saveDarkTheme(dark) }
     }
 
+    fun setIsbnLookupEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.saveIsbnLookupEnabled(enabled) }
+    }
+
     fun export(format: String, onFile: (File) -> Unit) {
+        if (!_busy.compareAndSet(false, true)) return
         viewModelScope.launch {
-            _busy.value = true
-            when (val r = repo.export(format, exportDir)) {
-                is Outcome.Ok -> onFile(r.value)
-                is Outcome.Err -> _message.value = r.message
+            try {
+                when (val r = repo.export(format, exportDir)) {
+                    is Outcome.Ok -> onFile(r.value)
+                    is Outcome.Err -> _message.value = r.message
+                }
+            } finally {
+                _busy.value = false
             }
-            _busy.value = false
         }
     }
 }
@@ -287,44 +390,107 @@ class ManageViewModel(private val repo: InventoryRepository) : ViewModel() {
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
+    private val _busy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = _busy.asStateFlow()
 
     fun clearMessage() { _message.value = null }
 
-    fun addCategory(name: String, color: String?) {
+    private fun <T> run(onOk: (T) -> Unit = {}, block: suspend () -> Outcome<T>) {
+        if (!_busy.compareAndSet(false, true)) return
         viewModelScope.launch {
-            when (val r = repo.createCategory(CategoryUpsertDto(name.trim(), color = color))) {
-                is Outcome.Ok -> Unit
-                is Outcome.Err -> _message.value = r.message
+            try {
+                when (val r = block()) {
+                    is Outcome.Ok -> onOk(r.value)
+                    is Outcome.Err -> _message.value = r.message
+                }
+            } finally {
+                _busy.value = false
             }
         }
     }
 
-    fun deleteCategory(id: Long) {
-        viewModelScope.launch {
-            when (val r = repo.deleteCategory(id)) {
-                is Outcome.Ok -> Unit
-                is Outcome.Err -> _message.value = r.message
-            }
+    fun addCategory(name: String, color: String?, onAdded: () -> Unit = {}) =
+        run({ onAdded() }) {
+            repo.createCategory(
+                CategoryUpsertDto(name.trim(), color = hexColorOrNull(color))
+            )
         }
+
+    fun renameCategory(id: Long, name: String, color: String?) =
+        run {
+            repo.updateCategory(
+                id, CategoryUpsertDto(name.trim(), color = hexColorOrNull(color)),
+            )
+        }
+
+    /** Server validates colour as hex-or-empty; never send anything else
+     *  (e.g. a legacy non-hex value read back from an old database). */
+    private fun hexColorOrNull(color: String?): String? =
+        color?.trim()?.takeIf {
+            Regex("^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$").matches(it)
+        }
+
+    fun deleteCategory(id: Long, force: Boolean = false) =
+        run { repo.deleteCategory(id, force) }
+
+    fun addLocation(
+        name: String,
+        parentId: Long?,
+        notes: String?,
+        onAdded: () -> Unit = {},
+    ) = run({ onAdded() }) {
+        repo.createLocation(
+            LocationUpsertDto(name.trim(), parentId, notes?.trim()?.ifBlank { null })
+        )
     }
 
-    fun addLocation(name: String, parentId: Long?, notes: String?) {
-        viewModelScope.launch {
-            when (val r = repo.createLocation(
-                LocationUpsertDto(name.trim(), parentId, notes?.ifBlank { null })
-            )) {
-                is Outcome.Ok -> Unit
-                is Outcome.Err -> _message.value = r.message
-            }
+    fun updateLocation(id: Long, name: String, parentId: Long?, notes: String?) =
+        run {
+            repo.updateLocation(
+                id,
+                LocationUpsertDto(name.trim(), parentId, notes?.trim()?.ifBlank { null }),
+            )
         }
-    }
 
-    fun deleteLocation(id: Long) {
-        viewModelScope.launch {
-            when (val r = repo.deleteLocation(id)) {
-                is Outcome.Ok -> Unit
-                is Outcome.Err -> _message.value = r.message
+    fun deleteLocation(id: Long, force: Boolean = false) =
+        run { repo.deleteLocation(id, force) }
+
+    companion object {
+        /** All descendant ids of [id] (children, grandchildren, ...). */
+        fun descendantIds(id: Long, locations: List<LocationDto>): Set<Long> {
+            val result = mutableSetOf<Long>()
+            val queue = ArrayDeque(listOf(id))
+            while (queue.isNotEmpty()) {
+                val current = queue.removeFirst()
+                locations.filter { it.parentId == current }.forEach { child ->
+                    if (result.add(child.id)) queue.add(child.id)
+                }
             }
+            return result
+        }
+
+        /** Parents that may be chosen for [id] without creating a cycle:
+         *  everything except itself and its descendants. */
+        fun allowedParents(
+            id: Long?,
+            locations: List<LocationDto>,
+        ): List<LocationDto> {
+            if (id == null) return locations
+            val banned = descendantIds(id, locations) + id
+            return locations.filter { it.id !in banned }
+        }
+
+        /** "House / Living room / Shelf A" path for display. */
+        fun locationPath(location: LocationDto, locations: List<LocationDto>): String {
+            val byId = locations.associateBy { it.id }
+            val names = mutableListOf<String>()
+            var current: LocationDto? = location
+            val seen = mutableSetOf<Long>()
+            while (current != null && seen.add(current.id)) {
+                names += current.name
+                current = current.parentId?.let { byId[it] }
+            }
+            return names.reversed().joinToString(" / ")
         }
     }
 }
@@ -333,12 +499,18 @@ class ScanViewModel(private val repo: InventoryRepository) : ViewModel() {
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
 
-    /** Look a scanned/typed code up; callback gets the item or null. */
-    fun lookup(code: String, onResult: (ItemDto?) -> Unit) {
+    /**
+     * Look a scanned/typed code up. Err means "couldn't check" (offline /
+     * server error) and must not be treated as "not in library".
+     */
+    fun lookup(code: String, onResult: (Outcome<ItemDto?>) -> Unit) {
+        if (!_busy.compareAndSet(false, true)) return
         viewModelScope.launch {
-            _busy.value = true
-            onResult(repo.findByCode(code))
-            _busy.value = false
+            try {
+                onResult(repo.findByCode(code))
+            } finally {
+                _busy.value = false
+            }
         }
     }
 }

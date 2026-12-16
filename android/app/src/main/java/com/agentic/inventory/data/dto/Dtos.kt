@@ -17,7 +17,7 @@ val ApiJson: Json = Json {
 }
 
 @Serializable
-data class HealthDto(val status: String = "ok")
+data class HealthDto(val status: String = "ok", val version: String? = null)
 
 @Serializable
 data class ItemDto(
@@ -25,12 +25,14 @@ data class ItemDto(
     val title: String,
     val creator: String? = null,
     @SerialName("category_id") val categoryId: Long? = null,
-    @SerialName("category_name") val categoryName: String? = null,
+    /** Always present in the contract ("" when uncategorised). */
+    @SerialName("category_name") val categoryName: String = "",
     val format: String? = null,
     val platform: String? = null,
     val condition: String? = null,
     @SerialName("location_id") val locationId: Long? = null,
-    @SerialName("location_name") val locationName: String? = null,
+    /** Always present in the contract ("" when no location). */
+    @SerialName("location_name") val locationName: String = "",
     val barcode: String? = null,
     val isbn: String? = null,
     @SerialName("purchase_price_cents") val purchasePriceCents: Long? = null,
@@ -77,6 +79,7 @@ data class CategoryDto(
     val name: String,
     val icon: String? = null,
     val color: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
 )
 
 @Serializable
@@ -110,8 +113,8 @@ data class LoanDto(
     @SerialName("due_at") val dueAt: String? = null,
     @SerialName("returned_at") val returnedAt: String? = null,
     val notes: String? = null,
-    /** Present on some list responses; harmless if absent. */
-    @SerialName("item_title") val itemTitle: String? = null,
+    /** Always present in the contract ("" only if the item is gone). */
+    @SerialName("item_title") val itemTitle: String = "",
 )
 
 @Serializable
@@ -125,16 +128,28 @@ data class LoanCreateDto(
 data class PhotoDto(
     val id: Long,
     @SerialName("item_id") val itemId: Long? = null,
+    val filename: String? = null,
+    val mime: String? = null,
+    val size: Long? = null,
+    @SerialName("created_at") val createdAt: String? = null,
 )
 
 @Serializable
+/** `count` = items using the tag; present in GET /tags and in the
+ *  export document's `tags` array (import recomputes it). */
 data class TagDto(
+    val id: Long? = null,
     val name: String,
     val count: Long = 0,
 )
 
 @Serializable
+data class TagCreateDto(val name: String)
+
+@Serializable
 data class CountByNameDto(
+    /** Null for the synthetic "Uncategorised" / "No location" buckets. */
+    val id: Long? = null,
     val name: String,
     val count: Long,
 )

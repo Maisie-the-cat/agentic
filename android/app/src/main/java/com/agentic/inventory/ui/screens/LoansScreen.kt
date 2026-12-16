@@ -14,7 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardReturn
+import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -30,7 +30,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -47,10 +47,11 @@ fun LoansScreen(
     viewModel: LoansViewModel,
     onItemClick: (Long) -> Unit,
 ) {
-    val loans by viewModel.loans.collectAsState()
-    val items by viewModel.items.collectAsState()
-    val loading by viewModel.loading.collectAsState()
-    val error by viewModel.error.collectAsState()
+    val loans by viewModel.loans.collectAsStateWithLifecycle()
+    val items by viewModel.items.collectAsStateWithLifecycle()
+    val loading by viewModel.loading.collectAsStateWithLifecycle()
+    val error by viewModel.error.collectAsStateWithLifecycle()
+    val returning by viewModel.returning.collectAsStateWithLifecycle()
     val titles = remember(items) { items.associate { it.id to it.title } }
 
     LaunchedEffect(Unit) { viewModel.refresh() }
@@ -105,8 +106,9 @@ fun LoansScreen(
                             ) {
                                 Column(Modifier.padding(Spacing.lg)) {
                                     Text(
-                                        loan.itemTitle ?: titles[loan.itemId]
-                                            ?: "Item #${loan.itemId}",
+                                        loan.itemTitle.ifBlank {
+                                                titles[loan.itemId] ?: "Item #${loan.itemId}"
+                                            },
                                         style = MaterialTheme.typography.titleMedium,
                                     )
                                     Spacer(Modifier.height(Spacing.xs))
@@ -114,15 +116,27 @@ fun LoansScreen(
                                         "With ${loan.borrower}",
                                         style = MaterialTheme.typography.bodyLarge,
                                     )
+                                    val overdue = loan.dueAt?.let { due ->
+                                        runCatching {
+                                            java.time.LocalDate.parse(due.take(10))
+                                                .isBefore(java.time.LocalDate.now())
+                                        }.getOrDefault(false)
+                                    } ?: false
                                     val dates = listOfNotNull(
                                         Format.date(loan.loanedAt)?.let { "Since $it" },
-                                        Format.date(loan.dueAt)?.let { "Due $it" },
+                                        Format.date(loan.dueAt)?.let {
+                                            if (overdue) "Overdue — due $it" else "Due $it"
+                                        },
                                     ).joinToString(" · ")
                                     if (dates.isNotEmpty()) {
                                         Text(
                                             dates,
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = if (overdue) {
+                                                MaterialTheme.colorScheme.error
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
                                         )
                                     }
                                     loan.notes?.takeIf { it.isNotBlank() }?.let {
@@ -132,12 +146,13 @@ fun LoansScreen(
                                     Spacer(Modifier.height(Spacing.md))
                                     Button(
                                         onClick = { viewModel.returnLoan(loan) },
+                                        enabled = loan.id !in returning,
                                         shape = RoundedCornerShape(16.dp),
                                         modifier = Modifier.fillMaxWidth().height(52.dp),
                                     ) {
-                                        Icon(Icons.Filled.KeyboardReturn, contentDescription = null)
+                                        Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = null)
                                         Spacer(Modifier.size(Spacing.sm))
-                                        Text("Mark returned")
+                                        Text(if (loan.id in returning) "Returning…" else "Mark returned")
                                     }
                                 }
                             }

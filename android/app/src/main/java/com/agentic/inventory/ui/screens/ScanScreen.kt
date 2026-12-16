@@ -33,7 +33,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +48,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentic.inventory.ui.theme.Spacing
 import com.agentic.inventory.util.Barcode
+import com.agentic.inventory.data.repository.Outcome
 import com.agentic.inventory.viewmodels.ScanViewModel
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode as MlBarcode
@@ -72,7 +73,7 @@ fun ScanScreen(
     onNewItemWithCode: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    val busy by viewModel.busy.collectAsState()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -93,13 +94,26 @@ fun ScanScreen(
 
     fun handleCode(raw: String) {
         val code = Barcode.normalise(raw)
-        if (code.isEmpty() || !handled.compareAndSet(false, true)) return
+        if (code.isEmpty() || code.length > 100) return
+        if (!handled.compareAndSet(false, true)) return
         status = "Found $code — checking your library…"
-        viewModel.lookup(code) { existing ->
-            if (existing != null) {
-                onExistingItem(existing.id)
-            } else {
-                onNewItemWithCode(code)
+        viewModel.lookup(code) { result ->
+            when (result) {
+                is Outcome.Ok -> {
+                    val existing = result.value
+                    if (existing != null) {
+                        onExistingItem(existing.id)
+                    } else {
+                        onNewItemWithCode(code)
+                    }
+                }
+                is Outcome.Err -> {
+                    // Couldn't check (offline/server): do NOT offer to add
+                    // a duplicate. Allow retrying the same code.
+                    handled.set(false)
+                    status = "Couldn't check that code: ${result.message} " +
+                        "Try again when you're back on your network."
+                }
             }
         }
     }
@@ -164,7 +178,8 @@ fun ScanScreen(
                 onValueChange = { manualCode = it },
                 label = { Text("Barcode / ISBN") },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                // Text, not Number: ISBN-10 check character can be X.
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -207,11 +222,26 @@ private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modi
         )
     }
 
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    val cameraProviderRef = remember {
+        java.util.concurrent.atomic.AtomicReference<ProcessCameraProvider?>(null)
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            cameraProviderRef.get()?.unbindAll()
             scanner.close()
             executor.shutdown()
         }
+    }
+
+    if (cameraError != null) {
+        Text(
+            cameraError!!,
+            color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        return
     }
 
     AndroidView(
@@ -222,7 +252,13 @@ private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modi
             }
             val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
             cameraProviderFuture.addListener({
-                val cameraProvider = cameraProviderFuture.get()
+                val cameraProvider = runCatching { cameraProviderFuture.get() }
+                    .getOrElse {
+                        cameraError = "The camera couldn't be started. " +
+                            "You can type the barcode below instead."
+                        return@addListener
+                    }
+                cameraProviderRef.set(cameraProvider)
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
@@ -235,13 +271,15 @@ private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modi
                         }
                     }
                 runCatching {
-                    cameraProvider.unbindAll()
                     cameraProvider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_BACK_CAMERA,
                         preview,
                         analysis,
                     )
+                }.onFailure {
+                    cameraError = "The camera couldn't be started. " +
+                        "You can type the barcode below instead."
                 }
             }, ContextCompat.getMainExecutor(ctx))
             previewView
@@ -249,6 +287,9 @@ private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modi
     )
 }
 
+// CameraX marks ImageProxy.image @ExperimentalGetImage; the opt-in is
+// declared project-wide in app/lint.xml (Kotlin @OptIn alone does not
+// satisfy lint for this Java marker).
 @OptIn(androidx.camera.core.ExperimentalGetImage::class)
 private fun analyseFrame(
     scanner: com.google.mlkit.vision.barcode.BarcodeScanner,

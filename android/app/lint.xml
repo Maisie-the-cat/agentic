@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- CameraX ImageProxy.image is marked @ExperimentalGetImage (a Java
+         opt-in marker Kotlin's @OptIn cannot satisfy). We use it in
+         ScanScreen.analyseFrame to feed ML Kit; opt in project-wide for
+         this single marker instead of propagating the annotation. -->
+    <issue id="UnsafeOptInUsageError">
+        <option name="opt-in" value="androidx.camera.core.ExperimentalGetImage" />
+    </issue>
+</lint>
