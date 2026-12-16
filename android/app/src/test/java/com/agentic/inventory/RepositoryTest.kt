@@ -21,6 +21,8 @@ import com.agentic.inventory.data.dto.LocationDto
 import com.agentic.inventory.data.dto.LocationUpsertDto
 import com.agentic.inventory.data.dto.PhotoDto
 import com.agentic.inventory.data.dto.StatsDto
+import com.agentic.inventory.data.dto.TagCreateDto
+import com.agentic.inventory.data.dto.TagDto
 import com.agentic.inventory.data.repository.InventoryRepository
 import com.agentic.inventory.data.repository.Outcome
 import com.agentic.inventory.viewmodels.LibraryFilter
@@ -31,7 +33,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.json.Json
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.test.runTest
 import okhttp3.MultipartBody
 import okhttp3.ResponseBody
@@ -53,6 +55,16 @@ private class FakeItemDao : ItemDao {
     }
     override suspend fun upsert(item: ItemEntity) = upsertAll(listOf(item))
     override suspend fun delete(id: Long) { state.value = state.value.filterNot { it.id == id } }
+    override suspend fun clearCategory(id: Long) {
+        state.value = state.value.map {
+            if (it.categoryId == id) it.copy(categoryId = null, categoryName = "") else it
+        }
+    }
+    override suspend fun clearLocation(id: Long) {
+        state.value = state.value.map {
+            if (it.locationId == id) it.copy(locationId = null, locationName = "") else it
+        }
+    }
     override suspend fun clear() { state.value = emptyList() }
     override suspend fun replaceAll(items: List<ItemEntity>) { state.value = items }
 }
@@ -61,6 +73,12 @@ private class FakeCategoryDao : CategoryDao {
     val state = MutableStateFlow<List<CategoryEntity>>(emptyList())
     override fun observeAll(): Flow<List<CategoryEntity>> = state
     override suspend fun upsertAll(items: List<CategoryEntity>) { state.value = items }
+    override suspend fun upsert(item: CategoryEntity) {
+        state.value = state.value.filterNot { it.id == item.id } + item
+    }
+    override suspend fun delete(id: Long) {
+        state.value = state.value.filterNot { it.id == id }
+    }
     override suspend fun clear() { state.value = emptyList() }
     override suspend fun replaceAll(items: List<CategoryEntity>) { state.value = items }
 }
@@ -69,6 +87,17 @@ private class FakeLocationDao : LocationDao {
     val state = MutableStateFlow<List<LocationEntity>>(emptyList())
     override fun observeAll(): Flow<List<LocationEntity>> = state
     override suspend fun upsertAll(items: List<LocationEntity>) { state.value = items }
+    override suspend fun upsert(item: LocationEntity) {
+        state.value = state.value.filterNot { it.id == item.id } + item
+    }
+    override suspend fun delete(id: Long) {
+        state.value = state.value.filterNot { it.id == id }
+    }
+    override suspend fun clearParent(id: Long) {
+        state.value = state.value.map {
+            if (it.parentId == id) it.copy(parentId = null) else it
+        }
+    }
     override suspend fun clear() { state.value = emptyList() }
     override suspend fun replaceAll(items: List<LocationEntity>) { state.value = items }
 }
@@ -107,18 +136,20 @@ private class FakeApi(
     override suspend fun createCategory(body: CategoryUpsertDto) = CategoryDto(2, body.name)
     override suspend fun updateCategory(id: Long, body: CategoryUpsertDto) =
         CategoryDto(id, body.name)
-    override suspend fun deleteCategory(id: Long) { maybeFail() }
+    override suspend fun deleteCategory(id: Long, force: Boolean?) { maybeFail() }
     override suspend fun locations() = listOf(LocationDto(1, "Shelf"))
     override suspend fun createLocation(body: LocationUpsertDto) = LocationDto(2, body.name)
     override suspend fun updateLocation(id: Long, body: LocationUpsertDto) =
         LocationDto(id, body.name)
-    override suspend fun deleteLocation(id: Long) { maybeFail() }
-    override suspend fun tagsRaw() = Json.parseToJsonElement("""[{"name":"sci-fi","count":2}]""")
+    override suspend fun deleteLocation(id: Long, force: Boolean?) { maybeFail() }
+    override suspend fun tags() = listOf(TagDto(1, "sci-fi", 2))
+    override suspend fun createTag(body: TagCreateDto) = TagDto(2, body.name, 0)
+    override suspend fun deleteTag(id: Long) { maybeFail() }
     override suspend fun loanItem(id: Long, body: LoanCreateDto) =
         LoanDto(1, id, body.borrower, dueAt = body.dueAt)
     override suspend fun returnLoan(id: Long) = LoanDto(id, 7, "Alex", returnedAt = "2026-12-15")
     override suspend fun loans(active: Boolean?) = emptyList<LoanDto>()
-    override suspend fun stats() = StatsDto(totalItems = 3)
+    override suspend fun stats(): StatsDto { maybeFail(); return StatsDto(totalItems = 3) }
     override suspend fun export(format: String): ResponseBody =
         throw UnsupportedOperationException("not used in tests")
 }
@@ -188,8 +219,40 @@ class RepositoryTest {
             itemsPages = listOf(ItemListDto(listOf(sampleItem(7, "Server Book")), 1))
         )
         val (repo, _, _) = repoWith(api)
-        assertEquals("Server Book", repo.findByCode("9780000000007")?.title)
-        assertEquals(null, repo.findByCode("0000000000000"))
+        val found = repo.findByCode("9780000000007")
+        assertTrue(found is Outcome.Ok)
+        assertEquals("Server Book", (found as Outcome.Ok).value?.title)
+        val missing = repo.findByCode("0000000000000")
+        assertTrue(missing is Outcome.Ok)
+        assertEquals(null, (missing as Outcome.Ok).value)
+    }
+
+    @Test
+    fun `findByCode offline is Err not not-found`() = runTest {
+        val api = FakeApi(failWith = IOException("connection refused"))
+        val (repo, _, _) = repoWith(api)
+        val result = repo.findByCode("9780000000007")
+        assertTrue(result is Outcome.Err)
+        assertTrue((result as Outcome.Err).offline)
+    }
+
+    @Test
+    fun `testConnection fails when authenticated call fails`() = runTest {
+        // Health is unauthenticated and succeeds in the fake; stats fails,
+        // simulating a wrong token. Test must not report success.
+        val api = FakeApi(failWith = IOException("401"))
+        val (repo, _, _) = repoWith(api)
+        val result = repo.testConnection(ServerSettings("http://localhost:8471", "wrong"))
+        assertTrue(result is Outcome.Err)
+    }
+
+    @Test
+    fun `uploadPhoto rejects oversize and wrong type before network`() = runTest {
+        val (repo, _, _) = repoWith(FakeApi())
+        val big = repo.uploadPhoto(1, ByteArray(11 * 1024 * 1024), "x.jpg", "image/jpeg")
+        assertTrue(big is Outcome.Err)
+        val heic = repo.uploadPhoto(1, ByteArray(10), "x.heic", "image/heic")
+        assertTrue(heic is Outcome.Err)
     }
 
     @Test
@@ -229,6 +292,20 @@ class LibraryFilterTest {
         assertEquals(
             listOf("Dune"),
             LibraryViewModel.filterAndSort(items, LibraryFilter(query = "sci-fi"))
+                .map { it.title },
+        )
+    }
+
+    @Test
+    fun `multi-word search ANDs terms`() {
+        assertEquals(
+            listOf("Dune"),
+            LibraryViewModel.filterAndSort(items, LibraryFilter(query = "frank dune"))
+                .map { it.title },
+        )
+        assertEquals(
+            emptyList<String>(),
+            LibraryViewModel.filterAndSort(items, LibraryFilter(query = "frank zelda"))
                 .map { it.title },
         )
     }

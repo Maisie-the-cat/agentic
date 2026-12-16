@@ -29,6 +29,12 @@ class FormatTest {
         assertNull(Format.parsePriceToCents(""))
         assertNull(Format.parsePriceToCents("abc"))
         assertNull(Format.parsePriceToCents("-3"))
+        // Decimal comma must not become thousands.
+        assertEquals(1299L, Format.parsePriceToCents("12,99"))
+        assertEquals(129999L, Format.parsePriceToCents("1,299.99"))
+        assertEquals(129900L, Format.parsePriceToCents("1,299"))
+        assertNull(Format.parsePriceToCents("12.999"))
+        assertNull(Format.parsePriceToCents("1.2.3"))
     }
 
     @Test
@@ -88,6 +94,8 @@ class BarcodeTest {
         assertFalse(Barcode.isPlausible("9780441172718"))
         assertFalse(Barcode.isPlausible("123"))
         assertTrue(Barcode.isPlausible("SOME-GAME-CODE-42")) // Code 128 style
+        assertTrue(Barcode.isPlausible("0441172717")) // ISBN-10
+        assertFalse(Barcode.isPlausible("0441172718")) // ISBN-10 bad check
         assertEquals("9780441172719", Barcode.isbnFromBarcode("978-0-441-17271-9"))
         assertNull(Barcode.isbnFromBarcode("036000291452"))
     }

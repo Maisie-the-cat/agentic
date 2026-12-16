@@ -11,12 +11,21 @@ agentic serve --data-dir DIR      # default: ~/.local/share/agentic (Linux),
                                   # ~/Library/Application Support/agentic (macOS)
 agentic token                     # generate/rotate API token (printed once)
 agentic backup backup.tar.gz      # DB + photos (.db path = database only)
+agentic restore backup.tar.gz     # restore a backup (server stopped;
+                                  # --force replaces existing data, kept aside)
 agentic version
 ```
 
 On first start, if no token exists and `AGENTIC_TOKEN` is unset, the server
-generates one and prints it once. Only the SHA-256 hash is stored.
-`AGENTIC_TOKEN` in the environment overrides the stored token.
+generates one and prints it once (to stderr — under `brew services` that
+means the service log file, so run `agentic token` first). Only the
+SHA-256 hash is stored. `agentic token` rotates it and immediately
+invalidates the previous token. `AGENTIC_TOKEN` in the environment
+overrides the stored token while set.
+`agentic backup` refuses to overwrite an existing destination file.
+`AGENTIC_ADDR` and `AGENTIC_DATA_DIR` set the defaults that
+`--addr`/`--data-dir` override. Binding a non-loopback address or
+setting a short `AGENTIC_TOKEN` (<16 chars) logs a warning.
 
 > The token is the only authentication and traffic is plain HTTP. Only expose
 > the server on a network you trust (home LAN, Tailscale, …), never directly
@@ -38,7 +47,11 @@ Errors are JSON with a stable machine-readable code:
 
 Codes: `unauthorized` (401), `not_found` (404), `validation` / `bad_json`
 (400), `conflict` (409), `too_large` (413), `unsupported_media` (415),
+`method_not_allowed` (405, with `Allow`), `rate_limited` (429, after 30
+failed auth attempts from one IP within a minute; see `Retry-After`),
 `internal` (500). No CORS headers are sent (native client, not a browser).
+JSON/CSV responses are gzipped when the client sends
+`Accept-Encoding: gzip`. Every response carries `X-Request-Id`.
 
 Base URL below: `http://127.0.0.1:8471/api/v1`. Examples assume
 `TOKEN=...` and use `curl -H "Authorization: Bearer $TOKEN"`.
@@ -47,6 +60,7 @@ Base URL below: `http://127.0.0.1:8471/api/v1`. Examples assume
 
 ```
 GET /health            → 200 {"status":"ok","version":"dev"}   (no auth)
+                      → 503 {"status":"error",...} if the DB is unreachable
 ```
 
 ## Items
@@ -69,7 +83,10 @@ Item object:
 ```
 
 `category_id`, `location_id`, `purchase_price_cents` and `rating` are
-nullable. `active_loan` is the open loan object or `null`.
+nullable. `category_name`/`location_name` are always present (`""` when
+the item has no category/location). `active_loan` is the open loan object or
+`null`. `PUT` is a full replacement, not a merge: fields absent from the
+body become empty/null, so clearing a field in a client does clear it.
 
 ### List / search
 
@@ -85,7 +102,9 @@ GET /items?q=dune&category_id=1&location_id=3&tag=sci-fi&loaned=false
 - `tag` — exact tag name, case-insensitive.
 - `loaned` — `true` = currently on loan, `false` = not on loan.
 - `sort` — `title` (default), `created`, `updated` (newest first).
-- `limit` — default 50, max 500. `offset` — default 0.
+- `limit` — default 50, max 500. `offset` — default 0, max 1000000.
+- `q` — at most 500 characters / 32 terms; operators like `OR` are
+  treated as literal terms, not FTS syntax.
 
 ### Create / read / update / delete
 
@@ -120,8 +139,14 @@ GET    /photos/{id}         → image bytes (stored MIME type)
 DELETE /photos/{id}         → 204
 ```
 
-JPEG/PNG/GIF/WebP only (checked by content sniffing, not filename),
-10 MB max. Files live under `<data-dir>/photos/`.
+JPEG/PNG/GIF/WebP only (checked by decoding the image header, not the
+filename), 10 MB max, at most 100 photos per item, dimensions at most
+20000px per side / 60 megapixels. Files live under `<data-dir>/photos/`.
+`GET /photos/{id}` sends an `ETag` and
+`Cache-Control: private, max-age=31536000, immutable` (photo content
+never changes under an ID), so clients can cache aggressively and
+revalidate with `If-None-Match`. The 201 response is
+`{"id","item_id","filename","mime","size","created_at"}`.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -F file=@cover.jpg \
@@ -130,7 +155,9 @@ curl -H "Authorization: Bearer $TOKEN" -F file=@cover.jpg \
 
 ## Categories
 
-Seeded on first run: Books, DVDs, Games, Music, Other.
+Seeded on first run only: Books, DVDs, Games, Music, Other (deleting
+them all does not bring them back). `color` must be empty or a hex
+colour (`#rgb`, `#rrggbb` or `#aarrggbb`).
 
 ```
 GET    /categories        → 200 [{"id":1,"name":"Books","icon":"book","color":"#4e79a7","created_at":"..."}]
@@ -170,11 +197,13 @@ POST /items/{id}/loan     {"borrower":"Ada","due_at":"2027-01-01","notes":""}
 POST /loans/{id}/return   → 200 loan | 409 if already returned
 GET  /loans               → 200 [...]   (all, newest first)
 GET  /loans?active=true   → only unreturned; active=false → only returned
+GET  /loans?limit=100&offset=0 → optional pagination (limit max 1000)
 ```
 
 Loan object: `{"id","item_id","item_title","borrower","loaned_at",
-"due_at","returned_at","notes"}` (`item_title` present in list/return
-responses; `due_at`/`returned_at` nullable).
+"due_at","returned_at","notes"}` (`item_title` always present;
+`due_at`/`returned_at` nullable; an empty `due_at` is stored as null).
+At most one active loan per item, enforced by the database.
 
 ## Stats
 
@@ -208,8 +237,15 @@ JSON format (`version: 1`):
 }
 ```
 
-Import is transactional and **replaces** categories, locations, tags,
-items and loans, preserving IDs. Photo *files* are not embedded in JSON,
-so import clears photo records and ignores the `photos` field — use
-`agentic backup file.tar.gz` for a complete copy including photos.
-The API token is not part of export/import.
+Import bodies are capped at 32 MB. The whole document is validated
+before anything changes (duplicate IDs/names, dangling references,
+location cycles, more than one active loan per item, field lengths);
+an invalid import is a 400 and leaves existing data untouched. Import
+is transactional and **replaces** categories, locations, tags
+(including tags no item uses), items and loans, preserving IDs.
+Photo *files* are not embedded in JSON, so import clears photo
+records **and deletes the photo files** and ignores the `photos`
+field — use `agentic backup file.tar.gz` for a complete copy
+including photos. The API token is not part of export/import.
+CSV export prefixes cells starting with `=`, `+`, `-` or `@` with a
+single quote so spreadsheets cannot execute them as formulas.

@@ -21,14 +21,17 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,6 +41,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.layout.width
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -69,20 +73,27 @@ fun ItemPhoto(
     contentDescription: String? = "Cover photo of ${item.title}",
 ) {
     val accent = parseCategoryColor(null) ?: MaterialTheme.colorScheme.primaryContainer
+    var loadFailed by remember(photoUrl) { mutableStateOf(false) }
+    val context = LocalContext.current
+    val request = remember(photoUrl, context) {
+        photoUrl?.let {
+            ImageRequest.Builder(context).data(it).crossfade(true).build()
+        }
+    }
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
             .background(accent.copy(alpha = 0.55f)),
         contentAlignment = Alignment.Center,
     ) {
-        if (photoUrl != null) {
+        if (request != null && !loadFailed) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(photoUrl)
-                    .crossfade(true)
-                    .build(),
+                model = request,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
+                // A failed/offline photo falls back to the placeholder
+                // instead of leaving a blank box.
+                onError = { loadFailed = true },
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -95,7 +106,7 @@ fun ItemPhoto(
                 )
                 Spacer(Modifier.height(Spacing.sm))
                 Text(
-                    text = item.categoryName ?: item.format ?: "No photo yet",
+                    text = item.categoryName.ifBlank { item.format ?: "No photo yet" },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     maxLines = 1,
@@ -125,45 +136,65 @@ fun RatingStars(rating: Int?, modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * Non-interactive badge. (A disabled AssistChip was used before; screen
+ * readers announced it as a disabled button, which it isn't.)
+ */
 @Composable
 fun LoanBadge(borrower: String, modifier: Modifier = Modifier) {
-    AssistChip(
-        onClick = {},
-        enabled = false,
+    Surface(
         modifier = modifier,
-        leadingIcon = {
-            Icon(Icons.Filled.Handshake, contentDescription = null, modifier = Modifier.size(16.dp))
-        },
-        label = { Text("On loan to $borrower", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        colors = AssistChipDefaults.assistChipColors(
-            disabledContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
-            disabledLabelColor = MaterialTheme.colorScheme.onTertiaryContainer,
-            disabledLeadingIconContentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-        ),
-    )
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+    ) {
+        Row(
+            Modifier.padding(horizontal = Spacing.md, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Filled.Handshake,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                "On loan to $borrower",
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }
 
 @Composable
 fun CategoryChip(name: String?, colorHex: String?) {
     if (name.isNullOrBlank()) return
     val accent = parseCategoryColor(colorHex)
-    AssistChip(
-        onClick = {},
-        enabled = false,
-        label = { Text(name, maxLines = 1) },
-        leadingIcon = {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    ) {
+        Row(
+            Modifier.padding(horizontal = Spacing.md, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Box(
                 Modifier
                     .size(10.dp)
                     .clip(RoundedCornerShape(5.dp))
                     .background(accent ?: MaterialTheme.colorScheme.secondary)
             )
-        },
-        colors = AssistChipDefaults.assistChipColors(
-            disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-            disabledLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        ),
-    )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                name,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+            )
+        }
+    }
 }
 
 /** Grid card: cover, title, creator, category accent stripe, loan badge. */
@@ -177,11 +208,11 @@ fun ItemGridCard(
 ) {
     Card(
         onClick = onClick,
-        modifier = modifier.semantics {
+        modifier = modifier.semantics(mergeDescendants = true) {
             contentDescription = buildString {
                 append(item.title)
                 item.creator?.let { append(" by $it") }
-                item.categoryName?.let { append(", $it") }
+                item.categoryName.takeIf { it.isNotBlank() }?.let { append(", $it") }
                 item.activeLoan?.let { append(", on loan to ${it.borrower}") }
             }
         },
@@ -248,7 +279,14 @@ fun ItemListCard(
 ) {
     Card(
         onClick = onClick,
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().semantics(mergeDescendants = true) {
+            contentDescription = buildString {
+                append(item.title)
+                item.creator?.let { append(" by $it") }
+                item.categoryName.takeIf { it.isNotBlank() }?.let { append(", $it") }
+                item.activeLoan?.let { append(", on loan to ${it.borrower}") }
+            }
+        },
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
@@ -272,8 +310,8 @@ fun ItemListCard(
                 )
                 val sub = listOfNotNull(
                     item.creator?.takeIf { it.isNotBlank() },
-                    item.categoryName,
-                    item.locationName,
+                    item.categoryName.takeIf { it.isNotBlank() },
+                    item.locationName.takeIf { it.isNotBlank() },
                 ).joinToString(" · ")
                 if (sub.isNotEmpty()) {
                     Text(

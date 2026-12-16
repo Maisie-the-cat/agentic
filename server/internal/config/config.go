@@ -2,9 +2,12 @@
 package config
 
 import (
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // DefaultAddr binds loopback only; LAN access is an explicit opt-in
@@ -39,10 +42,53 @@ func DefaultDataDir() string {
 	}
 }
 
+// FromEnv applies AGENTIC_ADDR, AGENTIC_DATA_DIR and AGENTIC_TOKEN on
+// top of the defaults. Command-line flags override these in turn.
 func FromEnv() Config {
-	return Config{
+	cfg := Config{
 		Addr:     DefaultAddr,
 		DataDir:  DefaultDataDir(),
-		TokenEnv: os.Getenv("AGENTIC_TOKEN"),
+		TokenEnv: strings.TrimSpace(os.Getenv("AGENTIC_TOKEN")),
 	}
+	if v := strings.TrimSpace(os.Getenv("AGENTIC_ADDR")); v != "" {
+		cfg.Addr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENTIC_DATA_DIR")); v != "" {
+		cfg.DataDir = v
+	}
+	return cfg
+}
+
+func (c Config) ValidateAddr() error {
+	if _, err := net.ResolveTCPAddr("tcp", c.Addr); err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", c.Addr, err)
+	}
+	return nil
+}
+
+func (c Config) ValidateDataDir() error {
+	if strings.TrimSpace(c.DataDir) == "" {
+		return fmt.Errorf("data directory must not be empty")
+	}
+	return nil
+}
+
+// AddrIsLoopback reports whether Addr binds only the loopback
+// interface. An empty host (":8471") binds every interface.
+func (c Config) AddrIsLoopback() bool {
+	host, _, err := net.SplitHostPort(c.Addr)
+	if err != nil || host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// TokenEnvWeak reports whether an AGENTIC_TOKEN override is set but
+// short enough to guess. Generated tokens are 48 hex characters.
+func (c Config) TokenEnvWeak() bool {
+	return c.TokenEnv != "" && len(c.TokenEnv) < 16
 }

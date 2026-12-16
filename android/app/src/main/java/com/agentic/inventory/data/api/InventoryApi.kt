@@ -14,10 +14,12 @@ import com.agentic.inventory.data.dto.LocationDto
 import com.agentic.inventory.data.dto.LocationUpsertDto
 import com.agentic.inventory.data.dto.PhotoDto
 import com.agentic.inventory.data.dto.StatsDto
+import com.agentic.inventory.data.dto.TagCreateDto
+import com.agentic.inventory.data.dto.TagDto
 import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import kotlinx.serialization.json.JsonElement
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -68,7 +70,7 @@ interface InventoryApi {
     @DELETE("items/{id}")
     suspend fun deleteItem(@Path("id") id: Long)
 
-    /** Multipart field name is assumed to be "file" (see README assumptions). */
+    /** Multipart field name is "file" (docs/API.md). JPEG/PNG/GIF/WebP, 10 MB max. */
     @Multipart
     @POST("items/{id}/photos")
     suspend fun uploadPhoto(@Path("id") id: Long, @Part file: MultipartBody.Part): PhotoDto
@@ -85,8 +87,12 @@ interface InventoryApi {
     @PUT("categories/{id}")
     suspend fun updateCategory(@Path("id") id: Long, @Body body: CategoryUpsertDto): CategoryDto
 
+    /** Without force the server 409s if items use the category. */
     @DELETE("categories/{id}")
-    suspend fun deleteCategory(@Path("id") id: Long)
+    suspend fun deleteCategory(
+        @Path("id") id: Long,
+        @Query("force") force: Boolean? = null,
+    )
 
     @GET("locations")
     suspend fun locations(): List<LocationDto>
@@ -97,15 +103,21 @@ interface InventoryApi {
     @PUT("locations/{id}")
     suspend fun updateLocation(@Path("id") id: Long, @Body body: LocationUpsertDto): LocationDto
 
+    /** Without force the server 409s if items/child locations use it. */
     @DELETE("locations/{id}")
-    suspend fun deleteLocation(@Path("id") id: Long)
+    suspend fun deleteLocation(
+        @Path("id") id: Long,
+        @Query("force") force: Boolean? = null,
+    )
 
-    /**
-     * GET /tags shape is not pinned by the contract: the repository accepts
-     * either [{"name":..,"count":..}] or ["name", ...].
-     */
     @GET("tags")
-    suspend fun tagsRaw(): JsonElement
+    suspend fun tags(): List<TagDto>
+
+    @POST("tags")
+    suspend fun createTag(@Body body: TagCreateDto): TagDto
+
+    @DELETE("tags/{id}")
+    suspend fun deleteTag(@Path("id") id: Long)
 
     @POST("items/{id}/loan")
     suspend fun loanItem(@Path("id") id: Long, @Body body: LoanCreateDto): LoanDto
@@ -124,17 +136,29 @@ interface InventoryApi {
     suspend fun export(@Query("format") format: String): ResponseBody
 }
 
-/** Normalise a user-typed server address to a Retrofit base URL. */
+/**
+ * Normalise a user-typed server address to a Retrofit base URL, or null if
+ * it is not a usable http(s) origin. Accepts "192.168.1.10:8471",
+ * "http://host:8471/" and a pasted ".../api/v1" root. Rejects credentials,
+ * query/fragment and any other path, which would otherwise silently send
+ * the token to an unexpected place or produce a broken base URL.
+ */
 fun normaliseBaseUrl(raw: String): String? {
     var s = raw.trim()
-    if (s.isEmpty()) return null
-    if (!s.startsWith("http://") && !s.startsWith("https://")) s = "http://$s"
-    s = s.trimEnd('/')
-    // Strip a trailing /api/v1 if the user pasted the full API root.
-    if (s.endsWith("/api/v1")) s = s.removeSuffix("/api/v1")
-    val hostPart = s.substringAfter("://")
-    if (hostPart.isBlank() || hostPart.contains(' ')) return null
-    return "$s/api/v1/"
+    if (s.isEmpty() || s.any { it.isWhitespace() }) return null
+    if (!s.contains("://")) s = "http://$s"
+    val url = s.toHttpUrlOrNull() ?: return null
+    if (url.scheme != "http" && url.scheme != "https") return null
+    if (url.username.isNotEmpty() || url.password.isNotEmpty()) return null
+    if (url.query != null || url.fragment != null) return null
+    val path = url.encodedPath.trimEnd('/')
+    if (path.isNotEmpty() && path != "/api/v1") return null
+    return url.newBuilder()
+        .encodedPath("/api/v1/")
+        .query(null)
+        .fragment(null)
+        .build()
+        .toString()
 }
 
 /** Photo URL for Coil: GET /api/v1/photos/{id} (auth via Coil's OkHttp). */
@@ -158,20 +182,42 @@ class ApiProvider(
     @Volatile var currentToken: String = ""
         private set
 
+    /** Normalised API base the token belongs to (Coil must not leak it). */
+    @Volatile var currentBaseUrl: String? = null
+        private set
+
+    /**
+     * True only for photo URLs on the configured server. Coil's interceptor
+     * uses this so the Bearer token is never attached to any other host.
+     */
+    fun isOwnPhotoUrl(url: String): Boolean {
+        val base = currentBaseUrl ?: return false
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        val baseParsed = base.toHttpUrlOrNull() ?: return false
+        return parsed.scheme == baseParsed.scheme &&
+            parsed.host == baseParsed.host &&
+            parsed.port == baseParsed.port &&
+            parsed.encodedPath.startsWith("/api/v1/photos/")
+    }
+
     suspend fun api(): InventoryApi {
         val s = settings()
         return apiFor(s)
     }
 
+    @Synchronized
     fun apiFor(s: ServerSettings): InventoryApi {
         val base = normaliseBaseUrl(s.baseUrl)
             ?: throw ApiException("No server configured. Add one in Settings.")
         val key = base + "|" + s.token
         cachedApi?.let { if (cachedKey == key) return it }
         currentToken = s.token
+        currentBaseUrl = base
         val client = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS) // photo uploads on slow Wi-Fi
+            .callTimeout(120, TimeUnit.SECONDS)
             .addInterceptor { chain ->
                 val builder = chain.request().newBuilder()
                     .header("Accept", "application/json")
@@ -197,8 +243,14 @@ data class ServerSettings(
     val baseUrl: String = "",
     val token: String = "",
     val darkTheme: Boolean? = null, // null = follow system
+    /** Opt-in: send scanned ISBNs to Open Library / Google Books. */
+    val isbnLookupEnabled: Boolean = false,
 ) {
-    val isConfigured: Boolean get() = normaliseBaseUrl(baseUrl) != null
+    /** Configured only with a usable URL *and* a token. If the Keystore
+     *  key is lost the token decrypts to empty and the app returns to
+     *  setup for re-pairing instead of failing every sync with 401. */
+    val isConfigured: Boolean
+        get() = normaliseBaseUrl(baseUrl) != null && token.isNotBlank()
 }
 
 class ApiException(message: String, val code: String? = null) : Exception(message)
@@ -217,6 +269,9 @@ fun Throwable.toUserMessage(): String = when (this) {
             code() == 401 || code() == 403 ->
                 "The server rejected the token (HTTP ${code()}). Check it in Settings."
             code() == 404 -> "Not found on the server (HTTP 404)."
+            code() == 409 -> "That conflicts with what's on the server (HTTP 409)."
+            code() == 413 -> "That file is too large for the server (HTTP 413)."
+            code() == 415 -> "The server doesn't accept that file type (HTTP 415)."
             else -> "Server error (HTTP ${code()})."
         }
     }

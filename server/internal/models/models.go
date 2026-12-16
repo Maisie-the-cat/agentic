@@ -19,7 +19,7 @@ type Location struct {
 type Loan struct {
 	ID         int64   `json:"id"`
 	ItemID     int64   `json:"item_id"`
-	ItemTitle  string  `json:"item_title,omitempty"`
+	ItemTitle  string  `json:"item_title"`
 	Borrower   string  `json:"borrower"`
 	LoanedAt   string  `json:"loaned_at"`
 	DueAt      *string `json:"due_at"`
@@ -41,12 +41,12 @@ type Item struct {
 	Title              string   `json:"title"`
 	Creator            string   `json:"creator"`
 	CategoryID         *int64   `json:"category_id"`
-	CategoryName       string   `json:"category_name,omitempty"`
+	CategoryName       string   `json:"category_name"`
 	Format             string   `json:"format"`
 	Platform           string   `json:"platform"`
 	Condition          string   `json:"condition"`
 	LocationID         *int64   `json:"location_id"`
-	LocationName       string   `json:"location_name,omitempty"`
+	LocationName       string   `json:"location_name"`
 	Barcode            string   `json:"barcode"`
 	ISBN               string   `json:"isbn"`
 	PurchasePriceCents *int64   `json:"purchase_price_cents"`

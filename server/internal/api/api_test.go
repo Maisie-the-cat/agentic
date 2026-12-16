@@ -138,7 +138,7 @@ func TestItemCRUDAndFTS(t *testing.T) {
 		t.Fatalf("update: %d %s", status, data)
 	}
 	status, data = do(t, ts, "GET", "/api/v1/items?q=Darkness", testToken, nil)
-	if !strings.Contains(string(data), `"total":0`) {
+	if status != 200 || !strings.Contains(string(data), `"total":0`) {
 		t.Fatalf("FTS after update: %s", data)
 	}
 	status, _ = do(t, ts, "DELETE", "/api/v1/items/"+jsonNumber(id), testToken, nil)
@@ -336,7 +336,7 @@ func TestExportImportRoundtrip(t *testing.T) {
 		t.Fatalf("import empty: %d %s", status, data)
 	}
 	status, data = do(t, ts, "GET", "/api/v1/items", testToken, nil)
-	if !strings.Contains(string(data), `"total":0`) {
+	if status != 200 || !strings.Contains(string(data), `"total":0`) {
 		t.Fatalf("after empty import: %s", data)
 	}
 	status, data = do(t, ts, "POST", "/api/v1/import", testToken, exported)

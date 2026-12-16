@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS items (
   purchase_date TEXT NOT NULL DEFAULT '',
   purchase_source TEXT NOT NULL DEFAULT '',
   notes TEXT NOT NULL DEFAULT '',
-  rating REAL,
+  rating INTEGER,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -82,3 +82,18 @@ CREATE TRIGGER IF NOT EXISTS items_fts_au AFTER UPDATE ON items BEGIN
   INSERT INTO items_fts(rowid, title, creator, notes, barcode, isbn)
   VALUES (new.id, new.title, new.creator, new.notes, new.barcode, new.isbn);
 END;
+CREATE INDEX IF NOT EXISTS idx_items_title ON items(title COLLATE NOCASE, id);
+CREATE INDEX IF NOT EXISTS idx_items_created ON items(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id, item_id);
+CREATE INDEX IF NOT EXISTS idx_photos_item ON photos(item_id, id);
+CREATE INDEX IF NOT EXISTS idx_locations_parent ON locations(parent_id);
+CREATE INDEX IF NOT EXISTS idx_loans_active ON loans(returned_at, loaned_at DESC, id DESC);
+-- Repair any duplicate active loans created before the unique index
+-- existed (keep the newest, which is what the API reported as active),
+-- then enforce at most one active loan per item at the database level.
+UPDATE loans SET returned_at = loaned_at
+ WHERE returned_at IS NULL
+   AND id NOT IN (SELECT MAX(id) FROM loans WHERE returned_at IS NULL GROUP BY item_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_loans_one_active
+  ON loans(item_id) WHERE returned_at IS NULL;

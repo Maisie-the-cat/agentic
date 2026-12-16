@@ -1,5 +1,9 @@
 package com.agentic.inventory.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,8 +21,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.Handshake
-import androidx.compose.material.icons.filled.KeyboardReturn
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -35,12 +50,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.agentic.inventory.data.api.photoUrl
 import com.agentic.inventory.ui.components.CategoryChip
@@ -52,21 +70,62 @@ import com.agentic.inventory.ui.components.SectionTitle
 import com.agentic.inventory.ui.theme.Spacing
 import com.agentic.inventory.util.Format
 import com.agentic.inventory.viewmodels.ItemViewModel
+import java.io.File
+import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ItemDetailScreen(
     itemId: Long,
     viewModel: ItemViewModel,
     serverBaseUrl: String,
+    coverPhotoId: Long? = null,
+    onSetCover: (Long) -> Unit = {},
     onBack: () -> Unit,
     onEdit: (Long) -> Unit,
 ) {
-    val item by viewModel.item(itemId).collectAsState()
-    val categories by viewModel.categories.collectAsState()
-    val message by viewModel.message.collectAsState()
-    var showDelete by remember { mutableStateOf(false) }
-    var showLend by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    fun uploadFrom(uri: Uri) {
+        scope.launch {
+            readPhoto(context, uri)
+                .onSuccess { (bytes, name, mime) ->
+                    viewModel.uploadPhoto(itemId, bytes, name, mime)
+                }
+                .onFailure {
+                    viewModel.reportError(it.message ?: "Couldn't read that photo.")
+                }
+        }
+    }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri -> if (uri != null) uploadFrom(uri) }
+
+    var cameraUri by remember { mutableStateOf<Uri?>(null) }
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = cameraUri
+        if (success && uri != null) uploadFrom(uri)
+    }
+
+    fun launchCamera() {
+        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+        val file = File(dir, "photo-${System.currentTimeMillis()}.jpg")
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            context, context.packageName + ".fileprovider", file,
+        )
+        cameraUri = uri
+        cameraLauncher.launch(uri)
+    }
+    val item by viewModel.item(itemId).collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val message by viewModel.message.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
+    var showDelete by rememberSaveable { mutableStateOf(false) }
+    var showLend by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(itemId) { viewModel.refreshItem(itemId) }
 
@@ -108,13 +167,142 @@ fun ItemDetailScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = Spacing.lg)
         ) {
-            ItemPhoto(
-                photoUrl = current.photoIds.firstOrNull()?.let { photoUrl(serverBaseUrl, it) },
-                item = current,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1.4f),
-            )
+            // Photo gallery: swipeable pager (cover first) plus a
+            // thumbnail grid. Cover choice is device-local (the server
+            // has no cover concept).
+            val orderedPhotoIds = remember(current.photoIds, coverPhotoId) {
+                val cover = coverPhotoId?.takeIf { it in current.photoIds }
+                    ?: current.photoIds.firstOrNull()
+                listOfNotNull(cover) + current.photoIds.filter { it != cover }
+            }
+            if (orderedPhotoIds.isEmpty()) {
+                ItemPhoto(
+                    photoUrl = null,
+                    item = current,
+                    modifier = Modifier.fillMaxWidth().aspectRatio(1.4f),
+                )
+            } else {
+                val pagerState = rememberPagerState(
+                    pageCount = { orderedPhotoIds.size },
+                )
+                val page = pagerState.currentPage
+                    .coerceIn(0, orderedPhotoIds.lastIndex)
+                val currentPhotoId = orderedPhotoIds[page]
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxWidth(),
+                    pageSpacing = Spacing.md,
+                ) { index ->
+                    ItemPhoto(
+                        photoUrl = photoUrl(serverBaseUrl, orderedPhotoIds[index]),
+                        item = current,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1.15f),
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        "Photo ${page + 1} of ${orderedPhotoIds.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 14.dp),
+                    )
+                    Row {
+                        if (page == 0) {
+                            TextButton(onClick = {}, enabled = false) {
+                                Icon(
+                                    Icons.Filled.Star,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.size(Spacing.xs))
+                                Text("Cover")
+                            }
+                        } else {
+                            TextButton(
+                                onClick = { onSetCover(currentPhotoId) },
+                                enabled = !busy,
+                            ) { Text("Set as cover") }
+                        }
+                        TextButton(
+                            onClick = {
+                                viewModel.deletePhoto(currentPhotoId, current.id)
+                            },
+                            enabled = !busy,
+                        ) {
+                            Icon(
+                                Icons.Filled.Delete,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.size(Spacing.xs))
+                            Text("Delete")
+                        }
+                    }
+                }
+                if (orderedPhotoIds.size > 1) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                        modifier = Modifier.padding(bottom = Spacing.md),
+                    ) {
+                        orderedPhotoIds.forEachIndexed { index, photoId ->
+                            ItemPhoto(
+                                photoUrl = photoUrl(serverBaseUrl, photoId),
+                                item = current,
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(
+                                        width = if (index == page) 3.dp else 0.dp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                    .clickable {
+                                        scope.launch {
+                                            pagerState.animateScrollToPage(index)
+                                        }
+                                    },
+                            )
+                        }
+                    }
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        photoPicker.launch(
+                            PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageOnly
+                            )
+                        )
+                    },
+                    enabled = !busy,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.weight(1f).height(52.dp),
+                ) {
+                    Icon(Icons.Filled.AddAPhoto, contentDescription = null)
+                    Spacer(Modifier.size(Spacing.sm))
+                    Text("Add photo")
+                }
+                OutlinedButton(
+                    onClick = { launchCamera() },
+                    enabled = !busy,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.weight(1f).height(52.dp),
+                ) {
+                    Icon(Icons.Filled.PhotoCamera, contentDescription = null)
+                    Spacer(Modifier.size(Spacing.sm))
+                    Text("Take photo")
+                }
+            }
             Spacer(Modifier.height(Spacing.lg))
             Text(current.title, style = MaterialTheme.typography.headlineSmall)
             current.creator?.takeIf { it.isNotBlank() }?.let {
@@ -164,10 +352,11 @@ fun ItemDetailScreen(
                         Spacer(Modifier.height(Spacing.md))
                         Button(
                             onClick = { viewModel.returnLoan(loan.id, current.id) },
+                            enabled = !busy,
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth().height(52.dp),
                         ) {
-                            Icon(Icons.Filled.KeyboardReturn, contentDescription = null)
+                            Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = null)
                             Spacer(Modifier.size(Spacing.sm))
                             Text("Mark returned")
                         }
@@ -176,6 +365,7 @@ fun ItemDetailScreen(
             } else {
                 OutlinedButton(
                     onClick = { showLend = true },
+                    enabled = !busy,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                 ) {
@@ -231,9 +421,12 @@ fun ItemDetailScreen(
     }
 
     if (showLend) {
-        var borrower by remember { mutableStateOf("") }
-        var dueDate by remember { mutableStateOf("") }
-        var notes by remember { mutableStateOf("") }
+        var borrower by rememberSaveable { mutableStateOf("") }
+        var dueDate by rememberSaveable { mutableStateOf("") }
+        var notes by rememberSaveable { mutableStateOf("") }
+        val dueDateValid = dueDate.isBlank() || runCatching {
+            java.time.LocalDate.parse(dueDate.trim())
+        }.isSuccess
         AlertDialog(
             onDismissRequest = { showLend = false },
             title = { Text("Lend \"${item?.title}\"") },
@@ -252,6 +445,12 @@ fun ItemDetailScreen(
                         onValueChange = { dueDate = it },
                         label = { Text("Due back (YYYY-MM-DD, optional)") },
                         singleLine = true,
+                        isError = !dueDateValid,
+                        supportingText = if (!dueDateValid) {
+                            { Text("Use YYYY-MM-DD, e.g. 2027-01-31") }
+                        } else {
+                            null
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(Spacing.md))
@@ -265,7 +464,7 @@ fun ItemDetailScreen(
             },
             confirmButton = {
                 TextButton(
-                    enabled = borrower.isNotBlank(),
+                    enabled = borrower.isNotBlank() && dueDateValid && !busy,
                     onClick = {
                         showLend = false
                         viewModel.lend(

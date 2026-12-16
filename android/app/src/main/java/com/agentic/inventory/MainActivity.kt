@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-only
 package com.agentic.inventory
 
 import android.app.Application
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -22,7 +24,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -33,6 +35,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.navArgument
 import androidx.room.Room
 import coil.Coil
@@ -62,6 +65,7 @@ import com.agentic.inventory.viewmodels.ScanViewModel
 import com.agentic.inventory.viewmodels.SettingsViewModel
 import com.agentic.inventory.viewmodels.StatsViewModel
 import java.io.File
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
 class InventoryApplication : Application() {
@@ -93,7 +97,12 @@ class InventoryApplication : Application() {
                     OkHttpClient.Builder()
                         .addInterceptor { chain ->
                             val token = apiProvider.currentToken
-                            val request = if (token.isNotBlank()) {
+                            // Only ever send the token to the configured
+                            // server's photo endpoint, nowhere else.
+                            val request = if (
+                                token.isNotBlank() &&
+                                apiProvider.isOwnPhotoUrl(chain.request().url.toString())
+                            ) {
                                 chain.request().newBuilder()
                                     .header("Authorization", "Bearer $token")
                                     .build()
@@ -116,15 +125,16 @@ class MainActivity : ComponentActivity() {
         val app = application as InventoryApplication
         setContent {
             val settings by app.container.settingsRepository.settings
-                .collectAsState(initial = null)
+                .collectAsStateWithLifecycle(initialValue = null)
             val dark = settings?.darkTheme ?: isSystemInDarkTheme()
             InventoryTheme(darkTheme = dark) {
-                if (settings == null) {
+                val current = settings
+                if (current == null) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
                     }
                 } else {
-                    InventoryApp(app.container, settings!!)
+                    InventoryApp(app.container, current)
                 }
             }
         }
@@ -146,7 +156,8 @@ private object Routes {
     fun item(id: Long) = "item/$id"
     fun edit(id: Long) = "edit/$id"
     fun editNew(barcode: String? = null) =
-        if (barcode == null) "edit/-1" else "new-item?barcode=$barcode"
+        // Encode: scanned QR/Code128 text can contain &, ?, / etc.
+        if (barcode == null) "edit/-1" else "new-item?barcode=${Uri.encode(barcode)}"
 }
 
 @Composable
@@ -189,8 +200,10 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
     }
     val showBottomBar = currentRoute in
         setOf(Routes.LIBRARY, Routes.LOANS, Routes.STATS, Routes.SETTINGS)
-    val settingsMessage by settingsVm.message.collectAsState()
-    val settingsBusy by settingsVm.busy.collectAsState()
+    val coverPhotos by container.settingsRepository.coverPhotos
+        .collectAsStateWithLifecycle(initialValue = emptyMap())
+    val settingsMessage by settingsVm.message.collectAsStateWithLifecycle()
+    val settingsBusy by settingsVm.busy.collectAsStateWithLifecycle()
 
     Scaffold(
         bottomBar = {
@@ -249,6 +262,7 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                 LibraryScreen(
                     viewModel = libraryVm,
                     serverBaseUrl = settings.baseUrl,
+                    coverPhotos = coverPhotos,
                     onItemClick = { navController.navigate(Routes.item(it)) },
                     onAddClick = { navController.navigate(Routes.editNew()) },
                     onScanClick = { navController.navigate(Routes.SCAN) },
@@ -299,6 +313,15 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                     itemId = id,
                     viewModel = itemVm,
                     serverBaseUrl = settings.baseUrl,
+                    coverPhotoId = coverPhotos[id],
+                    onSetCover = { photoId ->
+                        // Device-local cover preference (server has none).
+                        kotlinx.coroutines.CoroutineScope(
+                            kotlinx.coroutines.Dispatchers.IO
+                        ).launch {
+                            container.settingsRepository.setCoverPhoto(id, photoId)
+                        }
+                    },
                     onBack = { navController.popBackStack() },
                     onEdit = { navController.navigate(Routes.edit(it)) },
                 )
@@ -313,6 +336,7 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                     prefillBarcode = null,
                     viewModel = itemVm,
                     serverBaseUrl = settings.baseUrl,
+                    isbnLookupEnabled = settings.isbnLookupEnabled,
                     onBack = { navController.popBackStack() },
                     onSaved = { savedId ->
                         navController.navigate(Routes.item(savedId)) {
@@ -336,6 +360,7 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                     prefillBarcode = entry.arguments?.getString("barcode"),
                     viewModel = itemVm,
                     serverBaseUrl = settings.baseUrl,
+                    isbnLookupEnabled = settings.isbnLookupEnabled,
                     onBack = { navController.popBackStack() },
                     onSaved = { savedId ->
                         navController.navigate(Routes.item(savedId)) {
@@ -350,7 +375,7 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
 
 private fun androidx.navigation.NavController.navigateTop(route: String) {
     navigate(route) {
-        popUpTo(Routes.LIBRARY) { saveState = true }
+        popUpTo(graph.findStartDestination().id) { saveState = true }
         launchSingleTop = true
         restoreState = true
     }

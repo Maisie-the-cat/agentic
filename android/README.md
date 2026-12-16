@@ -8,98 +8,148 @@ Compose + Material 3, minSdk 26, targetSdk 35.
 
 - **Pairing / setup** — enter your server address (e.g.
   `http://192.168.1.10:8471`) and Bearer token, test the connection
-  (`GET /api/v1/health`), then sync.
+  (health **plus** an authenticated call, so a wrong token fails the
+  test), then sync.
 - **Library** — cover grid or list, search (title/creator/tag/barcode/ISBN/
   platform/format), category filter chips, "on loan" filter, sorting
   (title, recent, creator, rating, value), pull-to-refresh.
-- **Item detail** — cover photo, all metadata, rating, tags, loan status with
-  lend / mark-returned, edit, delete (with confirmation).
+- **Item detail** — photo gallery (swipeable pager plus thumbnail grid;
+  multiple photos per item: add from gallery or camera, delete
+  individually, choose the cover shown in the library), all metadata,
+  rating, tags, loan status with lend / mark-returned, edit, delete
+  (with confirmation).
 - **Add / edit** — every field in the contract, category & location pickers,
   condition picker, star rating, tag editor, cover photo via the system photo
   picker, inline ISBN/barcode checksum warnings.
 - **Scan** — CameraX + ML Kit barcode scanning (EAN-13/8, UPC-A/E, Code 128,
-  QR). A known code opens the item; an unknown code pre-fills a new item
-  (ISBN filled automatically for book barcodes). Manual entry always works.
+  QR) with the **bundled** ML Kit model
+  (`com.google.mlkit:barcode-scanning`), so scanning works on devices
+  without Google Play services. A known code opens the item; an unknown
+  code pre-fills a new item (ISBN filled automatically for book
+  barcodes). If the library can't be checked (offline), the app says so
+  instead of offering to add a duplicate. Manual entry always works.
+- **ISBN lookup (opt-in, off by default)** — when enabled in Settings,
+  adding a book by ISBN sends the ISBN (only the ISBN) to Open Library,
+  falling back to Google Books, and offers title/author/publisher/year/
+  cover as a suggestion you confirm. It never overwrites fields you have
+  typed, and does nothing when offline.
 - **Loans** — everything currently out, who has it, due dates, one-tap return.
 - **Stats** — totals, purchase value, by-category / by-location bars.
-- **Settings** — server/token, theme (system/light/dark), category & location
-  management (add with colour / delete), JSON & CSV export via share sheet.
+- **Settings** — server/token, theme (system/light/dark), ISBN-lookup
+  opt-in, category & location management (add/rename with colour,
+  nested locations with a parent picker that prevents cycles, delete
+  with an explicit force option when in use), JSON & CSV export via
+  share sheet.
 - **Offline** — items, categories and locations are cached in Room. The
   library stays browsable and searchable offline with a visible banner;
   stats fall back to cache-computed numbers, labelled as such.
 
 ## Honest limitations (read this)
 
-- **Not yet compiled or run.** This source was written without a JDK/Android
-  SDK available; it has been syntax- and API-reviewed by hand but **not**
-  built, and no screen has been seen running. Expect the first CI/local
-  build to surface small errors (imports, a Compose API nuance). Treat
-  everything below as "implemented in source", not "verified working".
-- **No Gradle wrapper jar.** `gradle/wrapper/gradle-wrapper.properties` is
-  present (Gradle 8.9) but `gradle-wrapper.jar` cannot be generated without a
-  Gradle install. Generate it once (below) or let Android Studio do it; CI
-  should use `gradle/actions/setup-gradle` until the jar is committed.
+- **Compiled, unit-tested and linted; not yet seen on a device.** As of
+  2026-12-16 the app builds with `assembleDebug` (debug APK
+  ≈30.1 MB, both ABIs, unminified), passes its 43 JVM
+  unit tests, and passes Android lint with 0 errors / 47 warnings
+  (newer dependency versions exist, and cleartext is permitted by
+  design — see below). `assembleRelease` (R8) was not re-verified in
+  that pass. No screen has been run on a physical phone or emulator
+  yet, so visual layout, camera scanning, the photo pager and Keystore
+  behaviour on real hardware remain unverified until Samuel tries it.
 - **Writes need a connection.** Offline write queueing is a roadmap item and
   is *not* faked: add/edit/delete/lend/return/photo-upload fail with a clear
   message when the server is unreachable.
-- **Token storage** is DataStore Preferences in app-private storage, not
-  encrypted. Fine on a non-rooted phone; Keystore-backed encryption is a
-  roadmap item.
+- **Token storage is Keystore-encrypted.** The Bearer token is encrypted
+  with AES-256-GCM using a key generated in the Android Keystore
+  (hardware-backed where the device supports it); DataStore holds only
+  the ciphertext. This uses the Keystore cipher directly rather than
+  `androidx.security:security-crypto` (EncryptedSharedPreferences),
+  which Google has deprecated. A plaintext token from earlier versions
+  is migrated (encrypted, then the plaintext copy deleted) on first
+  read; there is no plaintext fallback. If the Keystore key is lost or
+  invalidated (e.g. restoring onto a new phone), the token cannot be
+  decrypted, is cleared, and the app returns to setup asking you to
+  re-pair — it does not crash. Backups/transfers exclude app data
+  entirely (`data_extraction_rules.xml`).
 - **Cleartext HTTP is allowed** (`network_security_config.xml`) because the
   server is typically on your LAN without a TLS cert. The token then travels
   in cleartext on that network. Use `https://` (reverse proxy / VPN /
-  Tailscale) if the server is reachable beyond your home.
-- **ML Kit barcode scanning** uses Google's on-device model; on devices
-  without Google Play services it may not work — manual entry is the
-  fallback. (The bundled-model variant would avoid Play services at the cost
-  of APK size; not chosen here.)
+  Tailscale) if the server is reachable beyond your home. The token is
+  only ever attached to requests to your configured server (including
+  photo loads); it is never sent to the ISBN lookup services.
+- **Bundled ML Kit model** (`com.google.mlkit:barcode-scanning`, not the
+  Play-services-delivered variant) so scanning works without Google Play
+  services. Trade-off: APK size — the bundled native library plus
+  models are ~5.9 MB uncompressed for arm64 (~9.3 MB across both ABIs
+  in the ≈30.1 MB debug APK above; a release/R8 build will be smaller).
+  The APK is built for `arm64-v8a` + `armeabi-v7a` only; remove the
+  `abiFilters` in `app/build.gradle.kts` for an x86_64 emulator.
+- **Cover choice is device-local.** The server has no cover/order
+  concept (the library cover is the first photo), so "set as cover" is
+  stored on this phone only and does not sync to other clients.
 - **Currency** is not in the API contract, so prices render in the device
   locale's currency.
-- Clearing a field in edit sends it as *absent* (nulls are omitted), so the
-  server may keep the old value depending on its PUT semantics.
+- Clearing a field in edit sends it as *absent* (nulls are omitted). The
+  server's `PUT /items/{id}` is a full replacement, so an absent field
+  becomes empty/null server-side — clearing a field does clear it. (This
+  was checked against the server code; it is not a merge/PATCH.)
 
-### Contract assumptions (server was built in parallel)
+### Contract (checked against the server)
 
-Where the contract didn't pin a shape, the client assumes:
+These were assumptions while the server was built in parallel; they have
+since been checked against `docs/API.md` and the server source:
 
-- `POST /items/{id}/photos` multipart field name is **`file`**, response is
-  `{"id": …, "item_id": …}`.
-- `GET /tags` returns `[{"name","count"}]` **or** `["name", …]` — both parse.
-- `POST /items/{id}/loan` body: `{"borrower","due_at","notes"}`; dates are
-  `YYYY-MM-DD` (date-times also display fine).
-- Category/location create/update bodies mirror their GET shapes minus `id`.
-- `GET /loans?active=true` items may include `item_title`; if absent, the
-  title is looked up from the local cache.
+- `POST /items/{id}/photos` multipart field name is **`file`** — matches.
+- `GET /tags` returns `[{"id","name","count"}]` — the client parses that
+  exact shape (typed DTO, no speculative fallbacks).
+- `POST /items/{id}/loan` body: `{"borrower","due_at","notes"}` — matches;
+  `due_at` is `YYYY-MM-DD` or RFC 3339.
+- Category/location create/update bodies mirror their GET shapes minus
+  `id`/`created_at` — matches.
+- `category_name`, `location_name` and `item_title` are always present
+  (possibly empty) — the DTOs model them as non-null strings defaulting
+  to `""`, and the UI treats blank as absent.
+- Category `color` is validated server-side as hex-or-empty
+  (`#rgb`/`#rrggbb`/`#aarrggbb`); the client only ever sends a hex
+  colour matching that shape (from its colour choices, or a valid
+  colour read back on rename) or omits it — never anything else.
+- Export `tags` entries carry `count` (items using the tag), as does
+  `GET /tags`; the client's `TagDto` parses it. There is no import UI
+  in the app (see Roadmap), so nothing here sends tags back.
+- Item list `sort` on the server is only `title|created|updated`; the
+  app's extra sort orders (creator/rating/value) are applied client-side
+  over the Room cache, not sent to the server.
 
 ## Building
 
 ### Android Studio (easiest)
 
 1. Open the `android/` folder in Android Studio (Ladybug or newer).
-2. Let it sync; if prompted about the missing wrapper, accept generating it.
+2. Let it sync (the Gradle wrapper is included).
 3. Run on a device/emulator (API 26+). A physical device on the same Wi-Fi
    as the server is the realistic test for a LAN address.
 
 ### Command line
 
 ```sh
-# One-time: generate the wrapper jar (needs any Gradle 8.9+ install,
-# or use setup-gradle in CI).
-gradle wrapper --gradle-version 8.9
-
 ./gradlew :app:assembleDebug        # APK: app/build/outputs/apk/debug/
+./gradlew :app:assembleRelease      # R8-minified, resource-shrunk
 ./gradlew :app:testDebugUnitTest    # unit tests
+./gradlew :app:lintDebug            # lint (also run in CI)
 ./gradlew :app:installDebug         # install on a connected device
 ```
 
-Requires JDK 17 and Android SDK platform 35.
+Requires JDK 17 and Android SDK platform 35 (build-tools 35.0.0). The
+Gradle wrapper (8.9) is included, so CI can use `./gradlew` directly.
 
 ### Versions
 
 AGP 8.7.3 · Gradle 8.9 · Kotlin 2.0.21 (Compose compiler plugin) ·
 Compose BOM 2024.12.01 (Material 3 1.3.x) · Room 2.6.1 · Retrofit 2.11 +
 OkHttp 4.12 + kotlinx.serialization 1.7.3 · Coil 2.7 · CameraX 1.4.1 ·
-ML Kit barcode-scanning 17.3.0. All pinned in `gradle/libs.versions.toml`.
+ML Kit barcode-scanning 17.3.0 (bundled model). All pinned in
+`gradle/libs.versions.toml`. Lint notes newer versions exist (including
+AGP 9.x); the pinned combo is the verified one — upgrading is a separate,
+deliberate change.
 
 Retrofit was chosen over Ktor: its interface style maps 1:1 onto the REST
 contract, and the kotlinx-serialization converter shares one `Json` config
@@ -135,7 +185,9 @@ app/src/main/java/com/agentic/inventory/
     api/InventoryApi.kt    Retrofit interface, ApiProvider, error mapping
     dto/Dtos.kt           Wire DTOs for the /api/v1 contract
     db/Database.kt        Room entities/DAOs (offline cache)
-    repository/           InventoryRepository (sync, writes), SettingsRepository
+    metadata/             Opt-in ISBN lookup (Open Library / Google Books)
+    repository/           InventoryRepository (sync, writes),
+                          SettingsRepository (Keystore-encrypted token)
   ui/
     theme/Theme.kt        Palette, type scale, design tokens
     components/           Cards, photo, badges, offline banner, empty states
@@ -144,7 +196,8 @@ app/src/main/java/com/agentic/inventory/
   viewmodels/             One ViewModel per area; StateFlow UI state
   util/                   Price/date formatting, ISBN/barcode checksums
 app/src/test/              DTO parsing, repository (fake API/DAOs),
-                          formatting, barcode validation, library filtering
+                          formatting, barcode validation, library filtering,
+                          token crypto, ISBN lookup parsing, location cycles
 ```
 
 Manual dependency injection (an `AppContainer`) instead of Hilt: fewer
@@ -152,8 +205,8 @@ moving parts, faster builds, easy to follow.
 
 ## Roadmap (not implemented)
 
-Offline write queue with conflict handling · encrypted token storage ·
-bundled ML Kit model for Play-services-free devices · photo gallery with
-multiple photos per item (upload/delete of individual photos is in the data
-layer; the UI manages the cover) · location parent picker in the UI ·
-barcode metadata lookup (title prefill from ISBN).
+Offline write queue with conflict handling · server-side cover photo
+(needs an API field; cover choice is device-local for now) · import UI
+(export exists; import is destructive and stays a server-side operation
+for now) · dependency upgrades (AGP 9 / Compose BOM 2026) as a verified
+separate change.

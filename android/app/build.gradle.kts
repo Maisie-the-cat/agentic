@@ -17,11 +17,18 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         vectorDrawables { useSupportLibrary = true }
+        // Bundled ML Kit ships a native barcode model per ABI; x86/x86_64
+        // (emulator-only) copies add ~12 MB to a sideloaded APK. ARM only:
+        // use an ARM emulator image or remove this filter for x86 testing.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8 + resource shrinking: the extended-icons and ML Kit
+            // dependencies make an unshrunk APK needlessly large.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -34,6 +41,11 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    lint {
+        // Fail the build on lint errors; warnings are reported, not hidden.
+        abortOnError = true
+        checkReleaseBuilds = true
+    }
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
     }
@@ -64,7 +76,6 @@ dependencies {
     // the alternative; Retrofit's interface style maps 1:1 onto the contract.)
     implementation(libs.retrofit)
     implementation(libs.okhttp)
-    implementation(libs.okhttp.logging)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.retrofit.kotlinx.serialization.converter)
 

@@ -24,17 +24,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.agentic.inventory.ui.theme.Spacing
+import com.agentic.inventory.data.api.normaliseBaseUrl
 import com.agentic.inventory.viewmodels.SettingsViewModel
 
 /**
  * First-run pairing: server address + Bearer token, with a live test
- * connection (GET /health) before saving. Also reused from Settings.
+ * connection (health + an authenticated call) before saving.
  */
 @Composable
 fun SetupScreen(
@@ -45,8 +47,9 @@ fun SetupScreen(
     busy: Boolean,
     onDone: () -> Unit,
 ) {
-    var url by remember(initialUrl) { mutableStateOf(initialUrl) }
-    var token by remember(initialToken) { mutableStateOf(initialToken) }
+    var url by rememberSaveable(initialUrl) { mutableStateOf(initialUrl) }
+    var token by rememberSaveable(initialToken) { mutableStateOf(initialToken) }
+    val urlValid = url.isBlank() || normaliseBaseUrl(url) != null
 
     Column(
         Modifier
@@ -71,6 +74,16 @@ fun SetupScreen(
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (initialUrl.isNotBlank() && initialToken.isBlank()) {
+            Spacer(Modifier.height(Spacing.md))
+            Text(
+                "Your saved token could not be decrypted on this device " +
+                    "(its encryption key is gone), so it was cleared. " +
+                    "Paste the token again to re-pair.",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         Spacer(Modifier.height(Spacing.xl))
 
         OutlinedTextField(
@@ -79,6 +92,12 @@ fun SetupScreen(
             label = { Text("Server address") },
             placeholder = { Text("http://192.168.1.10:8471") },
             singleLine = true,
+            isError = !urlValid,
+            supportingText = if (!urlValid) {
+                { Text("Enter an address like http://192.168.1.10:8471") }
+            } else {
+                null
+            },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth(),
@@ -110,7 +129,7 @@ fun SetupScreen(
         Spacer(Modifier.height(Spacing.xl))
         OutlinedButton(
             onClick = { viewModel.test(url, token) },
-            enabled = !busy && url.isNotBlank(),
+            enabled = !busy && url.isNotBlank() && urlValid && token.isNotBlank(),
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier
                 .fillMaxWidth()
@@ -118,8 +137,8 @@ fun SetupScreen(
         ) { Text("Test connection") }
         Spacer(Modifier.height(Spacing.md))
         Button(
-            onClick = { viewModel.saveAndSync(url, token, onDone) },
-            enabled = !busy && url.isNotBlank(),
+            onClick = { viewModel.saveAndSync(url, token) { synced -> if (synced) onDone() } },
+            enabled = !busy && url.isNotBlank() && urlValid && token.isNotBlank(),
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier
                 .fillMaxWidth()

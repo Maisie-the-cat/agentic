@@ -8,9 +8,7 @@ import com.agentic.inventory.data.dto.ItemDto
 import com.agentic.inventory.data.dto.ItemListDto
 import com.agentic.inventory.data.dto.ItemUpsertDto
 import com.agentic.inventory.data.dto.StatsDto
-import com.agentic.inventory.data.repository.InventoryRepository
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -99,16 +97,23 @@ class DtoTest {
     }
 
     @Test
-    fun `tags parse both shapes`() {
-        val objects = Json.parseToJsonElement(
-            """[{"name":"sci-fi","count":3},{"name":"classic","count":1}]"""
+    fun `tags parse contract shape`() {
+        val tags = ApiJson.decodeFromString<List<com.agentic.inventory.data.dto.TagDto>>(
+            """[{"id":1,"name":"sci-fi","count":3},{"id":2,"name":"classic","count":1}]"""
         )
-        assertEquals(2, InventoryRepository.parseTags(objects).size)
-        assertEquals(3L, InventoryRepository.parseTags(objects)[0].count)
+        assertEquals(2, tags.size)
+        assertEquals(1L, tags[0].id)
+        assertEquals(3L, tags[0].count)
+    }
 
-        val strings = Json.parseToJsonElement("""["sci-fi","classic"]""")
-        assertEquals(listOf("sci-fi", "classic"),
-            InventoryRepository.parseTags(strings).map { it.name })
+    @Test
+    fun `stats parse null bucket id`() {
+        val stats = ApiJson.decodeFromString<StatsDto>(
+            """{"total_items":2,"by_category":[{"id":null,"name":"Uncategorised","count":2}],
+                "by_location":[],"total_value_cents":0,"active_loans":0}"""
+        )
+        assertNull(stats.byCategory[0].id)
+        assertEquals("Uncategorised", stats.byCategory[0].name)
     }
 
     @Test
@@ -123,5 +128,43 @@ class DtoTest {
         assertNull(normaliseBaseUrl("   "))
         assertEquals("http://192.168.1.10:8471/api/v1/photos/5",
             photoUrl("192.168.1.10:8471", 5))
+        // Rejected: credentials, other paths, query, nonsense.
+        assertNull(normaliseBaseUrl("http://user:pass@192.168.1.10:8471"))
+        assertNull(normaliseBaseUrl("http://192.168.1.10:8471/some/path"))
+        assertNull(normaliseBaseUrl("http://192.168.1.10:8471/?x=1"))
+        assertNull(normaliseBaseUrl("ftp://192.168.1.10"))
+        assertNull(normaliseBaseUrl("not a url"))
+        assertEquals("https://inv.example.com/api/v1/",
+            normaliseBaseUrl("https://inv.example.com/api/v1/"))
+    }
+
+    @Test
+    fun `always-present name fields parse empty and default empty`() {
+        // Contract: category_name/location_name/item_title are always
+        // present, "" when unset -- never null/missing.
+        val item = ApiJson.decodeFromString<ItemDto>(
+            """{"id":1,"title":"A","category_id":null,"category_name":"",
+                "location_id":null,"location_name":""}"""
+        )
+        assertEquals("", item.categoryName)
+        assertEquals("", item.locationName)
+        val loan = ApiJson.decodeFromString<com.agentic.inventory.data.dto.LoanDto>(
+            """{"id":1,"item_id":1,"item_title":"Dune","borrower":"Alex"}"""
+        )
+        assertEquals("Dune", loan.itemTitle)
+        // Defensive: absent still defaults to "" rather than crashing.
+        val bare = ApiJson.decodeFromString<ItemDto>("""{"id":2,"title":"B"}""")
+        assertEquals("", bare.categoryName)
+        assertEquals("", bare.locationName)
+    }
+
+    @Test
+    fun `export tags carry count`() {
+        // Export document tags include count (import recomputes it);
+        // the DTO must round-trip it, not drop it.
+        val tag = ApiJson.decodeFromString<com.agentic.inventory.data.dto.TagDto>(
+            """{"id":4,"name":"sci-fi","count":7}"""
+        )
+        assertEquals(7L, tag.count)
     }
 }

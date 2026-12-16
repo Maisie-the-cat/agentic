@@ -17,31 +17,40 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.agentic.inventory.ui.components.SectionTitle
 import com.agentic.inventory.ui.theme.Spacing
+import com.agentic.inventory.data.api.normaliseBaseUrl
 import com.agentic.inventory.viewmodels.SettingsViewModel
 import java.io.File
 
@@ -52,13 +61,15 @@ fun SettingsScreen(
     onManageCategories: () -> Unit,
     onManageLocations: () -> Unit,
 ) {
-    val settings by viewModel.settings.collectAsState()
-    val message by viewModel.message.collectAsState()
-    val busy by viewModel.busy.collectAsState()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val message by viewModel.message.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
-    var url by remember(settings.baseUrl) { mutableStateOf(settings.baseUrl) }
-    var token by remember(settings.token) { mutableStateOf(settings.token) }
+    var url by rememberSaveable(settings.baseUrl) { mutableStateOf(settings.baseUrl) }
+    var token by rememberSaveable(settings.token) { mutableStateOf(settings.token) }
+    var tokenVisible by rememberSaveable { mutableStateOf(false) }
+    val urlValid = url.isBlank() || normaliseBaseUrl(url) != null
 
     fun shareExport(file: File) {
         val uri = FileProvider.getUriForFile(
@@ -69,6 +80,9 @@ fun SettingsScreen(
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = if (file.extension == "csv") "text/csv" else "application/json"
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = android.content.ClipData.newUri(
+                context.contentResolver, "inventory export", uri,
+            )
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "Share inventory export"))
@@ -91,6 +105,13 @@ fun SettingsScreen(
                 label = { Text("Server address") },
                 placeholder = { Text("http://192.168.1.10:8471") },
                 singleLine = true,
+                isError = !urlValid,
+                supportingText = if (!urlValid) {
+                    { Text("Enter an address like http://192.168.1.10:8471") }
+                } else {
+                    null
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -100,7 +121,28 @@ fun SettingsScreen(
                 onValueChange = { token = it },
                 label = { Text("Access token") },
                 singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
+                visualTransformation = if (tokenVisible) {
+                    VisualTransformation.None
+                } else {
+                    PasswordVisualTransformation()
+                },
+                trailingIcon = {
+                    IconButton(onClick = { tokenVisible = !tokenVisible }) {
+                        Icon(
+                            if (tokenVisible) {
+                                Icons.Filled.VisibilityOff
+                            } else {
+                                Icons.Filled.Visibility
+                            },
+                            contentDescription = if (tokenVisible) {
+                                "Hide token"
+                            } else {
+                                "Show token"
+                            },
+                        )
+                    }
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -108,14 +150,14 @@ fun SettingsScreen(
             Row(Modifier.fillMaxWidth()) {
                 OutlinedButton(
                     onClick = { viewModel.test(url, token) },
-                    enabled = !busy && url.isNotBlank(),
+                    enabled = !busy && url.isNotBlank() && urlValid && token.isNotBlank(),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(1f).height(52.dp),
                 ) { Text("Test") }
                 Spacer(Modifier.size(Spacing.md))
                 Button(
                     onClick = { viewModel.saveAndSync(url, token) },
-                    enabled = !busy && url.isNotBlank(),
+                    enabled = !busy && url.isNotBlank() && urlValid && token.isNotBlank(),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(1f).height(52.dp),
                 ) { Text("Save & sync") }
@@ -134,6 +176,31 @@ fun SettingsScreen(
             }
             ThemeOption("Dark", settings.darkTheme == true) {
                 viewModel.setDarkTheme(true)
+            }
+
+            SectionTitle("Barcode lookup")
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Look up book details by ISBN",
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        "Off by default. When on, scanning a book sends its " +
+                            "ISBN (only the ISBN) to Open Library, or Google " +
+                            "Books if Open Library has no match, to suggest " +
+                            "title/author/cover. Nothing else is sent.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = settings.isbnLookupEnabled,
+                    onCheckedChange = { viewModel.setIsbnLookupEnabled(it) },
+                )
             }
 
             SectionTitle("Organise")

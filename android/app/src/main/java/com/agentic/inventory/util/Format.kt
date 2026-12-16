@@ -2,7 +2,10 @@ package com.agentic.inventory.util
 
 import java.text.NumberFormat
 import java.time.LocalDate
+import java.math.BigDecimal
+import java.time.Instant
 import java.time.OffsetDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Currency
@@ -19,25 +22,39 @@ object Format {
     fun price(cents: Long?, locale: Locale = Locale.getDefault()): String? {
         if (cents == null) return null
         val fmt = NumberFormat.getCurrencyInstance(locale)
-        return fmt.format(cents / 100.0)
+        // BigDecimal: exact for large cent values where Double loses pennies.
+        return fmt.format(BigDecimal(cents).movePointLeft(2))
     }
 
     fun priceOrDash(cents: Long?, locale: Locale = Locale.getDefault()): String =
         price(cents, locale) ?: "—"
 
-    /** "12.99" / "£12.99" / "12" -> cents, or null if unparseable/blank. */
+    /**
+     * "12.99" / "£12.99" / "12" / "12,99" / "1,299.99" -> cents, or null if
+     * unparseable/blank/negative. A single comma followed by 1-2 digits is
+     * a decimal comma; comma groups of three are thousands separators.
+     * (Previously "12,99" silently became £1,299.00.)
+     */
     fun parsePriceToCents(text: String): Long? {
-        val cleaned = text.trim()
-            .replace(Regex("[^0-9.\\-]"), "")
-        if (cleaned.isEmpty() || cleaned == "-" || cleaned == ".") return null
-        val value = cleaned.toDoubleOrNull() ?: return null
-        if (value < 0) return null
-        return Math.round(value * 100.0)
+        var cleaned = text.trim().replace(Regex("[^0-9.,\\-]"), "")
+        if (cleaned.isEmpty() || cleaned.startsWith("-")) return null
+        cleaned = when {
+            cleaned.contains('.') -> cleaned.replace(",", "")
+            Regex("^\\d{1,3}(,\\d{3})+$").matches(cleaned) ->
+                cleaned.replace(",", "")
+            Regex("^\\d+,\\d{1,2}$").matches(cleaned) ->
+                cleaned.replace(",", ".")
+            else -> cleaned
+        }
+        if (!Regex("^\\d+(\\.\\d{1,2})?$").matches(cleaned)) return null
+        return runCatching {
+            BigDecimal(cleaned).movePointRight(2).longValueExact()
+        }.getOrNull()
     }
 
     /** Cents -> plain editable text, e.g. 1299 -> "12.99". */
     fun centsToEditable(cents: Long?): String =
-        cents?.let { String.format(Locale.US, "%.2f", it / 100.0) } ?: ""
+        cents?.let { BigDecimal(it).movePointLeft(2).toPlainString() } ?: ""
 
     /**
      * ISO date ("2026-12-15") or ISO date-time -> medium localised date.
@@ -46,8 +63,21 @@ object Format {
     fun date(iso: String?, locale: Locale = Locale.getDefault()): String? {
         if (iso.isNullOrBlank()) return null
         val formatter = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)
-        runCatching { return LocalDate.parse(iso.take(10)).format(formatter) }
-        runCatching { return OffsetDateTime.parse(iso).toLocalDate().format(formatter) }
+        if (!iso.contains('T')) {
+            runCatching { return LocalDate.parse(iso).format(formatter) }
+            return iso
+        }
+        // Date-times are instants: show the local calendar date, which can
+        // differ from the UTC date near midnight.
+        runCatching {
+            return OffsetDateTime.parse(iso)
+                .atZoneSameInstant(ZoneId.systemDefault()).toLocalDate()
+                .format(formatter)
+        }
+        runCatching {
+            return Instant.parse(iso).atZone(ZoneId.systemDefault())
+                .toLocalDate().format(formatter)
+        }
         return iso
     }
 

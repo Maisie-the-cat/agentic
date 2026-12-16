@@ -3,6 +3,7 @@ package com.agentic.inventory.data.db
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
@@ -25,7 +26,13 @@ import kotlinx.serialization.json.Json
  * README) — they require a connection.
  */
 
-@Entity(tableName = "items")
+@Entity(
+    tableName = "items",
+    indices = [
+        Index("categoryId"), Index("locationId"),
+        Index("barcode"), Index("isbn"),
+    ],
+)
 data class ItemEntity(
     @PrimaryKey val id: Long,
     val title: String,
@@ -57,9 +64,9 @@ data class ItemEntity(
 
     fun toDto(): ItemDto = ItemDto(
         id = id, title = title, creator = creator,
-        categoryId = categoryId, categoryName = categoryName,
+        categoryId = categoryId, categoryName = categoryName ?: "",
         format = format, platform = platform, condition = condition,
-        locationId = locationId, locationName = locationName,
+        locationId = locationId, locationName = locationName ?: "",
         barcode = barcode, isbn = isbn,
         purchasePriceCents = purchasePriceCents, purchaseDate = purchaseDate,
         purchaseSource = purchaseSource, notes = notes, rating = rating,
@@ -133,7 +140,7 @@ interface ItemDao {
     @Query("SELECT * FROM items WHERE id = :id")
     fun observeById(id: Long): Flow<ItemEntity?>
 
-    @Query("SELECT * FROM items WHERE barcode = :code OR isbn = :code LIMIT 1")
+    @Query("SELECT * FROM items WHERE barcode = :code COLLATE NOCASE OR isbn = :code COLLATE NOCASE LIMIT 1")
     suspend fun findByCode(code: String): ItemEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -144,6 +151,13 @@ interface ItemDao {
 
     @Query("DELETE FROM items WHERE id = :id")
     suspend fun delete(id: Long)
+
+    /** After a force category delete: mirror the server clearing the ref. */
+    @Query("UPDATE items SET categoryId = NULL, categoryName = NULL WHERE categoryId = :id")
+    suspend fun clearCategory(id: Long)
+
+    @Query("UPDATE items SET locationId = NULL, locationName = NULL WHERE locationId = :id")
+    suspend fun clearLocation(id: Long)
 
     @Query("DELETE FROM items")
     suspend fun clear()
@@ -163,6 +177,12 @@ interface CategoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<CategoryEntity>)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: CategoryEntity)
+
+    @Query("DELETE FROM categories WHERE id = :id")
+    suspend fun delete(id: Long)
+
     @Query("DELETE FROM categories")
     suspend fun clear()
 
@@ -181,6 +201,16 @@ interface LocationDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<LocationEntity>)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: LocationEntity)
+
+    @Query("DELETE FROM locations WHERE id = :id")
+    suspend fun delete(id: Long)
+
+    /** After a force location delete: children become top-level. */
+    @Query("UPDATE locations SET parentId = NULL WHERE parentId = :id")
+    suspend fun clearParent(id: Long)
+
     @Query("DELETE FROM locations")
     suspend fun clear()
 
@@ -193,7 +223,7 @@ interface LocationDao {
 
 @Database(
     entities = [ItemEntity::class, CategoryEntity::class, LocationEntity::class],
-    version = 1,
+    version = 2, // cache only; destructive fallback is safe (server is truth)
     exportSchema = false,
 )
 @TypeConverters(Converters::class)
