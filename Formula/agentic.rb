@@ -14,26 +14,19 @@
 #   sha256 "<real SHA-256 of that archive>"
 # and drop the --HEAD requirement below. Never ship a placeholder sha256.
 #
-# Install (the repository is private and is NOT named homebrew-*, so the
+# Install (the repository is public but is NOT named homebrew-*, so the
 # one-argument `brew tap Maisie-the-cat/agentic` form cannot work — it
 # would look for github.com/Maisie-the-cat/homebrew-agentic. The
-# two-argument form takes an explicit clone URL/path and has no naming
-# requirement; Formula/ at the repo root is a recognised tap layout):
+# two-argument form takes an explicit clone URL and has no naming
+# requirement; Formula/ at the repo root is a recognised tap layout.
+# No GitHub account or credentials are needed):
 #
-#   # From a local clone (tap itself needs no GitHub auth):
-#   brew tap Maisie-the-cat/agentic "$(pwd)"
-#   brew install --HEAD Maisie-the-cat/agentic/agentic
-#
-#   # Or straight from GitHub (needs git credentials for the private repo;
-#   # an SSH URL works if your key is on the account):
-#   brew tap Maisie-the-cat/agentic git@github.com:Maisie-the-cat/agentic.git
+#   brew tap Maisie-the-cat/agentic https://github.com/Maisie-the-cat/agentic.git
 #   brew install --HEAD Maisie-the-cat/agentic/agentic
 #
 # Note: `brew install ./Formula/agentic.rb` is NOT documented here because
 # current Homebrew loads formulae from taps, not arbitrary file paths.
-# Also note the `head` URL below is cloned by Homebrew at install time, so
-# even a local tap still needs GitHub access to the private repo unless
-# that URL is changed. All of this is unverified until run on a Mac.
+# All of this is unverified until run on a Mac.
 class Agentic < Formula
   desc "Self-hosted personal inventory server (books, DVDs, games, music)"
   homepage "https://github.com/Maisie-the-cat/agentic"

@@ -52,22 +52,20 @@ your data stays on hardware you own, and can be exported at any time.
 
 The formula is **HEAD-only** for now (no tagged release, so no
 `url`/`sha256` yet — there is no placeholder checksum to trip over).
-This repository is private and is not named `homebrew-*`, so the short
+This repository is not named `homebrew-*`, so the short
 `brew tap Maisie-the-cat/agentic` form cannot work (it would look for a
-`homebrew-agentic` repo). Use the two-argument tap form with an explicit
-URL/path; `Formula/` at the repo root is a recognised tap layout.
-From a clone of this repository:
+`homebrew-agentic` repo). Use the two-argument tap form with the explicit
+public URL; `Formula/` at the repo root is a recognised tap layout.
+No GitHub account or credentials are needed — the repository is public:
 
 ```sh
-brew tap Maisie-the-cat/agentic "$(pwd)"
+brew tap Maisie-the-cat/agentic https://github.com/Maisie-the-cat/agentic.git
 brew install --HEAD Maisie-the-cat/agentic/agentic
 ```
 
 (`brew install ./Formula/agentic.rb` is not used: current Homebrew loads
-formulae from taps, not arbitrary file paths. Note Homebrew still clones
-the formula's `head` URL from GitHub at install time, so git access to
-this private repo is needed either way. All of this is unverified until
-run on a real Mac.)
+formulae from taps, not arbitrary file paths. All of this is unverified
+until run on a real Mac.)
 
 Then:
 
