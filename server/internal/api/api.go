@@ -524,7 +524,7 @@ func (s *Server) enrichBatch(items []*models.Item) error {
 		return nil
 	}
 	byID := make(map[int64]*models.Item, len(items))
-	ids := make([]any, 0, len(items))
+	ids := make([]int64, 0, len(items))
 	for _, it := range items {
 		byID[it.ID] = it
 		ids = append(ids, it.ID)
@@ -535,11 +535,18 @@ func (s *Server) enrichBatch(items []*models.Item) error {
 			it.PhotoIDs = []int64{}
 		}
 	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	// Bind the ID list as one JSON parameter expanded by json_each, so
+	// the SQL text is fully static (no dynamically built placeholder
+	// list) and every ID stays a bound value.
+	idsJSON, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
 
 	rows, err := s.DB.Query(`SELECT it.item_id, t.name FROM item_tags it
-		JOIN tags t ON t.id=it.tag_id WHERE it.item_id IN (`+placeholders+`)
-		ORDER BY it.item_id, t.name COLLATE NOCASE`, ids...)
+		JOIN tags t ON t.id=it.tag_id
+		WHERE it.item_id IN (SELECT value FROM json_each(?))
+		ORDER BY it.item_id, t.name COLLATE NOCASE`, string(idsJSON))
 	if err != nil {
 		return err
 	}
@@ -560,7 +567,8 @@ func (s *Server) enrichBatch(items []*models.Item) error {
 	}
 
 	prows, err := s.DB.Query(`SELECT item_id, id FROM photos
-		WHERE item_id IN (`+placeholders+`) ORDER BY item_id, id`, ids...)
+		WHERE item_id IN (SELECT value FROM json_each(?))
+		ORDER BY item_id, id`, string(idsJSON))
 	if err != nil {
 		return err
 	}
@@ -582,8 +590,9 @@ func (s *Server) enrichBatch(items []*models.Item) error {
 	lrows, err := s.DB.Query(`SELECT loans.id,loans.item_id,items.title,loans.borrower,
 		loans.loaned_at,loans.due_at,loans.returned_at,loans.notes
 		FROM loans JOIN items ON items.id=loans.item_id
-		WHERE loans.item_id IN (`+placeholders+`) AND loans.returned_at IS NULL
-		ORDER BY loans.id`, ids...)
+		WHERE loans.item_id IN (SELECT value FROM json_each(?))
+		AND loans.returned_at IS NULL
+		ORDER BY loans.id`, string(idsJSON))
 	if err != nil {
 		return err
 	}

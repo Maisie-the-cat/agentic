@@ -116,7 +116,17 @@ func migrate(conn *sql.DB) error {
 	if err := seedCategories(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion)); err != nil {
+	// PRAGMA does not accept bound parameters, so the version is set
+	// with a literal statement selected by switch — never by formatting
+	// a value into SQL text. Add a case when SchemaVersion increases.
+	var setVersion string
+	switch SchemaVersion {
+	case 1:
+		setVersion = `PRAGMA user_version = 1`
+	default:
+		return fmt.Errorf("no literal PRAGMA statement for schema version %d", SchemaVersion)
+	}
+	if _, err := tx.Exec(setVersion); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
 	return tx.Commit()
