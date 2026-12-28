@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Maisie-the-cat/agentic/server/internal/auth"
 )
 
 // Idempotency-Key support for POST creates.
@@ -39,7 +42,15 @@ import (
 
 const (
 	idempotencyRetention = 7 * 24 * time.Hour
-	idempotencyStale     = 2 * time.Minute // in-flight placeholder takeover
+	// Legacy placeholders (no lease, from before owner tokens)
+	// may be taken over after this long.
+	idempotencyStale = 2 * time.Minute
+	// A claimed key is leased to its owner; the owner heartbeats
+	// well inside the lease, so takeover only happens for a dead
+	// owner, never for a merely slow (>2 minute) request.
+	idempotencyLease     = 30 * time.Second
+	idempotencyHeartbeat = 10 * time.Second
+	idempotencyWait      = 5 * time.Second
 	maxIdempotencyKeyLen = 200
 )
 
@@ -115,28 +126,72 @@ func multipartFileBytes(r *http.Request, body []byte) ([]byte, bool) {
 	}
 }
 
+// captureWriter buffers the handler response instead of streaming
+// it: the stored idempotency response is written to the database
+// BEFORE the client sees the response, so a client that received a
+// 2xx can always replay it. (The remaining crash window — effect
+// committed inside the handler, process dies before the response
+// row is stored — cannot be closed without enlisting every handler
+// transaction; the owner lease below bounds it: the placeholder
+// survives, waiters get 409 rather than duplicating, and takeover
+// only happens once the lease has expired with no heartbeat.)
 type captureWriter struct {
 	http.ResponseWriter
+	header http.Header
 	status int
 	body   bytes.Buffer
+}
+
+func (w *captureWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
 }
 
 func (w *captureWriter) WriteHeader(status int) {
 	if w.status == 0 {
 		w.status = status
 	}
-	w.ResponseWriter.WriteHeader(status)
 }
 
 func (w *captureWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
-	w.body.Write(b)
-	return w.ResponseWriter.Write(b)
+	return w.body.Write(b)
 }
 
 func (w *captureWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// flush sends the buffered response to the real writer.
+func (w *captureWriter) flush() {
+	dst := w.ResponseWriter.Header()
+	for k, vs := range w.Header() {
+		dst[k] = append([]string(nil), vs...)
+	}
+	status := w.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	w.ResponseWriter.WriteHeader(status)
+	_, _ = w.ResponseWriter.Write(w.body.Bytes())
+}
+
+// maybePruneIdempotency deletes expired records at most once an
+// hour per server. Previously every claim attempt — including each
+// 100ms waiter poll — issued a DELETE write transaction.
+func (s *Server) maybePruneIdempotency(ctx context.Context, nowT time.Time) {
+	s.mu.Lock()
+	if nowT.Sub(s.lastIdempotencyPrune) < time.Hour {
+		s.mu.Unlock()
+		return
+	}
+	s.lastIdempotencyPrune = nowT
+	s.mu.Unlock()
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE created_at < ? AND status <> 0`,
+		nowT.Add(-idempotencyRetention).Format(time.RFC3339))
+}
 
 func (s *Server) idempotency(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -149,8 +204,6 @@ func (s *Server) idempotency(next http.Handler) http.Handler {
 			writeErr(w, 400, "validation", "Idempotency-Key must be 1-200 printable characters without spaces")
 			return
 		}
-		// Read the body up front (bounded by the largest route
-		// limit) so it can be hashed and replayed to the handler.
 		limit := int64(maxImportBytes)
 		if strings.HasSuffix(r.URL.Path, "/photos") {
 			limit = maxPhotoBytes + (1 << 20)
@@ -163,8 +216,6 @@ func (s *Server) idempotency(next http.Handler) http.Handler {
 			return
 		}
 		if int64(len(body)) > limit {
-			// Too large to store/replay; hand the handler the full
-			// stream so it produces its usual 413.
 			r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
 			next.ServeHTTP(w, r)
 			return
@@ -172,131 +223,244 @@ func (s *Server) idempotency(next http.Handler) http.Handler {
 		r.Body.Close()
 		hash := requestHash(r, body)
 		ctx := r.Context()
+		owner, err := auth.RandomName(16)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		s.maybePruneIdempotency(ctx, time.Now().UTC())
 
 		// Claim the key, or replay/wait for the existing claim.
-		for attempt := 0; ; attempt++ {
-			claimed, replay, err := s.claimIdempotencyKey(ctx, key, r, hash)
+		// Waiters poll with plain SELECTs (no write transaction per
+		// poll) and back off; a live owner's heartbeat keeps its
+		// lease ahead of now, so it is never taken over mid-flight.
+		deadline := time.Now().Add(idempotencyWait)
+		poll := 100 * time.Millisecond
+		for {
+			claimed, replay, err := s.claimIdempotencyKey(ctx, key, r, hash, owner)
 			if err != nil {
 				s.fail(w, err)
 				return
 			}
-			if replay != nil {
-				if replay.hash != hash {
-					writeErr(w, 409, "idempotency_conflict", "Idempotency-Key was already used with a different request body")
-					return
+			if claimed {
+				break
+			}
+			if replay == nil {
+				continue // row vanished (failed create released it); re-claim
+			}
+			if replay.hash != hash {
+				writeErr(w, 409, "idempotency_conflict", "Idempotency-Key was already used with a different request body")
+				return
+			}
+			if replay.status != 0 {
+				if replay.contentType != "" {
+					w.Header().Set("Content-Type", replay.contentType)
 				}
-				if replay.status != 0 {
-					if replay.contentType != "" {
-						w.Header().Set("Content-Type", replay.contentType)
-					}
-					w.Header().Set("Idempotency-Replayed", "true")
-					w.WriteHeader(replay.status)
-					_, _ = w.Write(replay.body)
-					return
-				}
-				// In flight: wait briefly, then look again.
-				if attempt >= 50 {
+				w.Header().Set("Idempotency-Replayed", "true")
+				w.WriteHeader(replay.status)
+				_, _ = w.Write(replay.body)
+				return
+			}
+			// Poll read-only until the record completes, vanishes,
+			// or its lease expires; only then loop back to a claim
+			// attempt (a write). No DELETE/INSERT per poll.
+			for {
+				if time.Now().After(deadline) {
 					writeErr(w, 409, "idempotency_conflict", "a request with this Idempotency-Key is still in progress; retry shortly")
 					return
 				}
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(100 * time.Millisecond):
+				case <-time.After(poll):
 				}
-				continue
-			}
-			if claimed {
-				break
+				if poll < 500*time.Millisecond {
+					poll *= 2
+				}
+				rec, err := s.lookupIdempotencyKey(ctx, key, r)
+				if err != nil {
+					s.fail(w, err)
+					return
+				}
+				if rec == nil || rec.status != 0 || rec.leaseExpired(time.Now().UTC()) {
+					break
+				}
+				if rec.hash != hash {
+					writeErr(w, 409, "idempotency_conflict", "Idempotency-Key was already used with a different request body")
+					return
+				}
 			}
 		}
+
+		// Heartbeat: extend our lease while the handler runs so a
+		// long import/photo upload is never taken over. Stops when
+		// the handler returns; a crashed process stops heartbeating
+		// and its lease expires, allowing takeover.
+		stopHeartbeat := make(chan struct{})
+		heartbeatDone := make(chan struct{})
+		go func() {
+			defer close(heartbeatDone)
+			ticker := time.NewTicker(idempotencyHeartbeat)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopHeartbeat:
+					return
+				case <-ticker.C:
+					hbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					_, _ = s.DB.ExecContext(hbCtx,
+						`UPDATE idempotency_keys SET lease_expires_at=?
+						 WHERE key=? AND method=? AND path=? AND status=0 AND owner_token=?`,
+						time.Now().UTC().Add(idempotencyLease).Format(time.RFC3339),
+						key, r.Method, r.URL.Path, owner)
+					cancel()
+				}
+			}
+		}()
 
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 		cw := &captureWriter{ResponseWriter: w}
 		next.ServeHTTP(cw, r)
-		// WithoutCancel: recording/clearing the claim must finish
-		// even if the client disconnected after the handler ran
-		// (that lost-response case is exactly what idempotency is
-		// for), while keeping the request context's values.
+		close(stopHeartbeat)
+		<-heartbeatDone
+
 		storeCtx := context.WithoutCancel(ctx)
 		if cw.status >= 200 && cw.status < 300 {
-			// Upsert rather than update: import clears the table
-			// (including this placeholder) inside its transaction.
-			_, err := s.DB.ExecContext(storeCtx,
-				`INSERT INTO idempotency_keys(key,method,path,request_hash,status,content_type,response_body,created_at)
-				 VALUES(?,?,?,?,?,?,?,?)
-				 ON CONFLICT(key,method,path) DO UPDATE SET
-				   request_hash=excluded.request_hash, status=excluded.status,
-				   content_type=excluded.content_type, response_body=excluded.response_body,
-				   created_at=excluded.created_at`,
-				key, r.Method, r.URL.Path, hash, cw.status,
-				cw.Header().Get("Content-Type"), cw.body.Bytes(), now())
-			if err != nil {
+			if err := s.storeIdempotencyResponse(storeCtx, key, r, hash, owner, cw); err != nil {
+				// The effect may have committed but we could not
+				// record the response. Do not send the 2xx: keep
+				// our placeholder (lease will expire) and tell the
+				// client to retry with the same key rather than
+				// letting it believe the create is replayable.
 				s.logger().Warn("could not store idempotency response", "err", err)
+				writeErr(w, 500, "internal", "could not record idempotent response; retry with the same Idempotency-Key")
+				return
 			}
 		} else {
-			// Failed creates are not stored; the key may be reused.
+			// Failed creates are not stored; release only OUR claim.
 			_, _ = s.DB.ExecContext(storeCtx,
-				`DELETE FROM idempotency_keys WHERE key=? AND method=? AND path=? AND status=0`,
-				key, r.Method, r.URL.Path)
+				`DELETE FROM idempotency_keys WHERE key=? AND method=? AND path=? AND status=0 AND owner_token=?`,
+				key, r.Method, r.URL.Path, owner)
 		}
+		cw.flush()
 	})
 }
+
+// storeIdempotencyResponse records the completed response, but only
+// over our own placeholder. If import cleared the table mid-flight
+// (no row), insert the completed record. If another owner now holds
+// the key (our lease lapsed and it was taken over), never overwrite
+// theirs: report an error so the client retries and replays the
+// winner instead of believing two different responses.
+func (s *Server) storeIdempotencyResponse(ctx context.Context, key string, r *http.Request, hash, owner string, cw *captureWriter) error {
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE idempotency_keys SET request_hash=?, status=?, content_type=?,
+		   response_body=?, created_at=?, lease_expires_at=''
+		 WHERE key=? AND method=? AND path=? AND status=0 AND owner_token=?`,
+		hash, cw.status, cw.Header().Get("Content-Type"), cw.body.Bytes(), now(),
+		key, r.Method, r.URL.Path, owner)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	// No row of ours: either import cleared it (insert completed
+	// record) or another owner holds it (conflict insert does
+	// nothing, then we detect the foreign row).
+	res, err = s.DB.ExecContext(ctx,
+		`INSERT INTO idempotency_keys(key,method,path,request_hash,status,content_type,response_body,created_at,owner_token)
+		 VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(key,method,path) DO NOTHING`,
+		key, r.Method, r.URL.Path, hash, cw.status,
+		cw.Header().Get("Content-Type"), cw.body.Bytes(), now(), owner)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	return errIdempotencyOwnerLost
+}
+
+var errIdempotencyOwnerLost = errors.New("idempotency key ownership lost")
 
 type idempotencyRecord struct {
 	hash        string
 	status      int
 	contentType string
 	body        []byte
+	createdAt   string
+	leaseExpiry string
+	owner       string
 }
 
-// claimIdempotencyKey inserts an in-flight placeholder. It returns
-// claimed=true if this request owns the key, or the existing record
-// to replay/wait on. A stale placeholder (crashed request) is taken
-// over; expired completed records are pruned opportunistically.
-func (s *Server) claimIdempotencyKey(ctx context.Context, key string, r *http.Request, hash string) (bool, *idempotencyRecord, error) {
+// leaseExpired reports whether an in-flight placeholder may be
+// taken over: its lease (kept ahead by the owner's heartbeat) has
+// passed, or it is a legacy placeholder with no lease older than
+// the stale bound.
+func (rec *idempotencyRecord) leaseExpired(nowT time.Time) bool {
+	if rec.leaseExpiry != "" {
+		expiry, err := time.Parse(time.RFC3339, rec.leaseExpiry)
+		return err == nil && nowT.After(expiry)
+	}
+	created, err := time.Parse(time.RFC3339, rec.createdAt)
+	return err == nil && nowT.Sub(created) > idempotencyStale
+}
+
+func (s *Server) lookupIdempotencyKey(ctx context.Context, key string, r *http.Request) (*idempotencyRecord, error) {
+	var rec idempotencyRecord
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT request_hash,status,content_type,COALESCE(response_body,''),created_at,lease_expires_at,owner_token
+		 FROM idempotency_keys WHERE key=? AND method=? AND path=?`,
+		key, r.Method, r.URL.Path).Scan(&rec.hash, &rec.status, &rec.contentType, &rec.body, &rec.createdAt, &rec.leaseExpiry, &rec.owner)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// claimIdempotencyKey inserts an in-flight placeholder owned by
+// owner with a lease. claimed=true means this request owns the key;
+// otherwise the existing record is returned to replay/wait on (nil
+// record means it vanished and the caller should re-claim). A
+// placeholder is taken over only when its lease has expired — a
+// live owner heartbeats, so long-running requests are safe.
+func (s *Server) claimIdempotencyKey(ctx context.Context, key string, r *http.Request, hash, owner string) (bool, *idempotencyRecord, error) {
 	nowT := time.Now().UTC()
-	_, _ = s.DB.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE created_at < ?`,
-		nowT.Add(-idempotencyRetention).Format(time.RFC3339))
 	res, err := s.DB.ExecContext(ctx,
-		`INSERT INTO idempotency_keys(key,method,path,request_hash,status,created_at)
-		 VALUES(?,?,?,?,0,?) ON CONFLICT(key,method,path) DO NOTHING`,
-		key, r.Method, r.URL.Path, hash, nowT.Format(time.RFC3339))
+		`INSERT INTO idempotency_keys(key,method,path,request_hash,status,created_at,owner_token,lease_expires_at)
+		 VALUES(?,?,?,?,0,?,?,?) ON CONFLICT(key,method,path) DO NOTHING`,
+		key, r.Method, r.URL.Path, hash, nowT.Format(time.RFC3339), owner,
+		nowT.Add(idempotencyLease).Format(time.RFC3339))
 	if err != nil {
 		return false, nil, err
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		return true, nil, nil
 	}
-	var rec idempotencyRecord
-	var createdAt string
-	err = s.DB.QueryRowContext(ctx,
-		`SELECT request_hash,status,content_type,COALESCE(response_body,''),created_at
-		 FROM idempotency_keys WHERE key=? AND method=? AND path=?`,
-		key, r.Method, r.URL.Path).Scan(&rec.hash, &rec.status, &rec.contentType, &rec.body, &createdAt)
-	if err == sql.ErrNoRows {
-		// Deleted between insert attempt and lookup (failed create
-		// releasing its claim); retry the claim.
-		return s.claimIdempotencyKey(ctx, key, r, hash)
+	rec, err := s.lookupIdempotencyKey(ctx, key, r)
+	if err != nil || rec == nil {
+		return false, rec, err
 	}
-	if err != nil {
-		return false, nil, err
-	}
-	if rec.status == 0 {
-		if created, perr := time.Parse(time.RFC3339, createdAt); perr == nil && nowT.Sub(created) > idempotencyStale {
-			// The original request died mid-flight. Take over only
-			// if the placeholder is still the stale one we saw.
-			res, err := s.DB.ExecContext(ctx,
-				`DELETE FROM idempotency_keys WHERE key=? AND method=? AND path=? AND status=0 AND created_at=?`,
-				key, r.Method, r.URL.Path, createdAt)
-			if err != nil {
-				return false, nil, err
-			}
-			if n, _ := res.RowsAffected(); n > 0 {
-				return s.claimIdempotencyKey(ctx, key, r, hash)
-			}
+	if rec.status == 0 && rec.leaseExpired(nowT) {
+		// Take over only the exact expired placeholder we saw
+		// (same owner and lease), so a heartbeat racing us wins.
+		res, err := s.DB.ExecContext(ctx,
+			`DELETE FROM idempotency_keys WHERE key=? AND method=? AND path=? AND status=0 AND owner_token=? AND lease_expires_at=? AND created_at=?`,
+			key, r.Method, r.URL.Path, rec.owner, rec.leaseExpiry, rec.createdAt)
+		if err != nil {
+			return false, nil, err
 		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			return s.claimIdempotencyKey(ctx, key, r, hash, owner)
+		}
+		// Lost the takeover race; report current state.
+		rec, err = s.lookupIdempotencyKey(ctx, key, r)
+		return false, rec, err
 	}
-	return false, &rec, nil
+	return false, rec, nil
 }

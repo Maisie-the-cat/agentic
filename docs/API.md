@@ -59,7 +59,11 @@ multicast socket cannot be opened or announced, the server logs a
 warning and serves on. A specific IPv6-only bind publishes nothing
 (there is no IPv4 address clients could use). On shutdown a TTL-0
 goodbye is sent so clients drop the service promptly. The Android
-app discovers via NSD (`NsdManager`) on its setup screen.
+app discovers via NSD (`NsdManager`) on its setup screen. Discovery
+is unauthenticated — any LAN device can advertise a fake
+`_agentic._tcp` service — so clients must show the address they
+found and users should confirm it is their server before sending
+the token to it.
 
 > The token is the only authentication and traffic is plain HTTP. Only expose
 > the server on a network you trust (home LAN, Tailscale, …), never directly
@@ -318,7 +322,7 @@ GET /stats → 200 {
 ## Export / import
 
 ```
-GET  /export?format=json  → full dump (default)
+GET  /export?format=json  → inventory dump (default; photos metadata-only, see below)
 GET  /export?format=csv   → items as CSV (tags joined with ";")
 POST /import              → replace all inventory data from a JSON export
 ```

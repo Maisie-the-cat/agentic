@@ -39,7 +39,9 @@ your data stays on hardware you own, and can be exported at any time.
   Double-loans are rejected by the server.
 - Statistics: totals, counts by category/location, total recorded value,
   active loans.
-- Export to JSON (full fidelity) or CSV; transactional JSON import.
+- Export to JSON (categories, locations, tags, items and loans;
+  photos are metadata-only in JSON — photo files travel in the tar
+  backup, not the export) or CSV; transactional JSON import.
 - Backup command: database only, or database + photos as a tarball.
 - Android: barcode scanning (CameraX + ML Kit) to add or find items,
   offline browsing from cache, JSON/CSV export sharing.
@@ -128,6 +130,10 @@ advertising even on a LAN bind; `--mdns` forces it on, which only
 makes sense if the bind address is actually reachable from the LAN.
 Discovery reveals only that a server exists, its name, address, port
 and version — never the token, which you still paste manually.
+Discovery itself is unauthenticated, as mDNS is: any device on the
+LAN can advertise a fake `_agentic._tcp` service. Check the address
+shown is your server's before entering your token — the token is
+sent to whichever server you connect to.
 Advertising is IPv4-only and implemented on Linux/macOS; on other
 platforms (or if multicast is blocked) the server logs a warning and
 manual address entry works as before. On Android 13+ the app may ask
@@ -155,14 +161,17 @@ See [`android/README.md`](android/README.md) for design notes and details.
   Crash reports section, scrubbed again server-side, and pruned
   after 90 days / beyond the newest 500. Scrubbing cannot catch
   every possible shape of personal data in an error message, so
-  treat reports as potentially sensitive. Nothing is ever sent
-  to a third party.
-  Barcode scanning uses the bundled ML Kit model,
-  so it works on Play-services-free devices (at a cost of roughly 6 MB of
-  native libraries in the APK); manual barcode entry always works.
-  Optional ISBN metadata lookup (off by default) sends only the ISBN to
-  Open Library, falling back to Google Books, and only prefills fields
-  after you confirm.
+  treat reports as potentially sensitive. Crash reports are never
+  sent to a third party — only to your own server, and only if you
+  turn the feature on.
+- Barcode scanning uses the bundled ML Kit model, so it works on
+  Play-services-free devices (at a cost of roughly 6 MB of native
+  libraries in the APK); manual barcode entry always works.
+- The one feature that talks to a third party is optional ISBN
+  metadata lookup (off by default): when you use it, it sends only
+  the ISBN to Open Library, falling back to Google Books, and only
+  prefills fields after you confirm. Nothing else leaves your
+  network: no cloud, no telemetry, no other third-party calls.
 
 ## Data, export and backup
 
@@ -172,7 +181,10 @@ agentic backup ~/agentic.db              # database only
 ```
 
 Export in the app (Settings) or via `GET /api/v1/export?format=json|csv`.
-The database is plain SQLite — you are never locked in.
+JSON export is not a complete backup: it carries photo *metadata*
+only, not the photo files (and importing it deletes existing photo
+files — see the warning below). For a complete copy use the tar
+backup above. The database is plain SQLite — you are never locked in.
 
 > **Warning — JSON import deletes your photos.** `POST /api/v1/import`
 > replaces the whole inventory transactionally, and because photo files
@@ -215,25 +227,38 @@ cd server && go vet ./... && go test ./...
 
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, staticcheck,
 govulncheck and `go test -race` for the server; Android unit tests +
-lint + `assembleDebug`, the release/R8 build (`assembleRelease`,
-unsigned — no signing config, so it proves R8/resource shrinking, not
-a shippable APK) and instrumented-test compilation
+lint + `assembleDebug` and instrumented-test compilation
 (`compileDebugAndroidTestKotlin`; no `androidTest` sources exist yet,
-so nothing runs on an emulator); and a macOS job that runs the server
-tests on macOS, taps the checkout, `brew install --HEAD`s the formula,
-runs `brew test` and smoke-tests `brew services`. CodeQL
-(`.github/workflows/codeql.yml`, Go + Kotlin, weekly too) and
-Dependabot (`.github/dependabot.yml`: gomod, Gradle, GitHub Actions)
-cover security/dependency updates. Gradle 8.9 / JDK 17, matching
-`android/gradle/libs.versions.toml`; Go version read from
-`server/go.mod`. Actions are pinned to full commit SHAs. The macOS job
-is deliberately not `continue-on-error` and should not be a required
-branch-protection check until it has a track record — GitHub macOS
-runners have been cancelled for this account before.
+so nothing runs on an emulator) in one Gradle invocation, plus the
+release/R8 build (`assembleRelease`); and a macOS job that runs the
+server tests on macOS, taps the checkout, `brew install --HEAD`s the
+formula, runs `brew test` and smoke-tests `brew services`. On pull
+requests only the jobs whose inputs changed run, and the release
+build is **unsigned**: the signing keystore secrets are only exposed
+on pushes to `main`, version tags and manual runs, never to
+unreviewed PR code. On those trusted events the release APK is
+signed (when the secrets are configured), verified with `apksigner`
+and uploaded as a workflow artifact (30-day retention — an artifact,
+not a release channel). CodeQL (`.github/workflows/codeql.yml`,
+Go + Kotlin, weekly too) and Dependabot (`.github/dependabot.yml`:
+gomod for the server and for the CI Go tools in `.github/go-tools/`,
+Gradle, GitHub Actions) cover security/dependency updates. Gradle
+8.9 / JDK 17, matching `android/gradle/libs.versions.toml`, with the
+wrapper distribution checksum pinned in
+`gradle-wrapper.properties`; Go version read from `server/go.mod`
+(currently 1.26.12). Actions are pinned to full commit SHAs. The
+macOS job is deliberately not `continue-on-error` and should not be
+a required branch-protection check until it has a track record —
+GitHub macOS runners have been cancelled for this account before.
+Pending dependency upgrades (AGP/Kotlin/Gradle/OkHttp and friends)
+are tracked in [`docs/DEPENDENCY-UPGRADES.md`](docs/DEPENDENCY-UPGRADES.md).
 
 ## Status and honesty
 
-**Verified** (2026-12-16, in the build VM)
+**Verified** (historical snapshot: 2026-12-16, in the build VM.
+This list describes the code as it was that day; it does not cover
+anything changed since, and the current state of `main` is whatever
+CI last reported, not this section)
 - Server: `gofmt`/`go vet`/`staticcheck` clean, `go test ./...` and
   `go test -race ./...` passing, live smoke test of the built binary
   (auth, CRUD, search, loans, export, backup/restore, clean shutdown).
@@ -249,8 +274,11 @@ runners have been cancelled for this account before.
   emulator: visual layout, camera scanning, photo gallery, Keystore
   behaviour on real hardware, live ISBN lookup, and mDNS discovery
   against a real LAN/server are all unproven.
-  `assembleRelease` (R8) is now built in CI, but that proves only that
-  the unsigned release APK builds — not that it runs.
+  `assembleRelease` (R8) is built in CI — unsigned on PRs, signed
+  and uploaded as an artifact on pushes to `main`/tags when the
+  signing secrets are configured — but a green build (signed or
+  not) proves only that the APK builds, not that it runs or that
+  the signed artifact installs and upgrades cleanly on a phone.
 - **Homebrew formula on a Mac.** Written to Homebrew conventions but
   unproven on real hardware. CI now has a macOS job that installs the
   formula `--HEAD` and smoke-tests `brew services`; until that job has

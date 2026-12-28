@@ -1,7 +1,7 @@
 # Dependabot: weekly update PRs for each ecosystem in the repo.
-# Note: the staticcheck/govulncheck pins in ci.yml are `go run
-# pkg@version` invocations, which Dependabot cannot see — bump those
-# manually (see the comment in ci.yml).
+# The staticcheck/govulncheck pins CI runs live in
+# .github/go-tools/go.mod (see the gomod entry for that directory
+# below) so they get update PRs like everything else.
 version: 2
 updates:
   # Go server module (server/go.mod).
@@ -17,7 +17,26 @@ updates:
       go-minor-patch:
         update-types: [minor, patch]
 
-  # Android Gradle version catalog + wrapper (android/).
+  # CI Go tools (staticcheck, govulncheck). ci.yml reads the require
+  # versions from this go.mod, so merging a bump here changes what
+  # CI runs. Majors are not grouped: a staticcheck major can add
+  # checks that fail the build, so review those PRs on their own.
+  - package-ecosystem: gomod
+    directory: /.github/go-tools
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(ci-tools)"
+    groups:
+      go-tools-minor-patch:
+        update-types: [minor, patch]
+
+  # Android Gradle version catalog + wrapper (android/). Major
+  # bumps (AGP, Kotlin, Gradle wrapper, OkHttp) arrive as their own
+  # PRs and are a deliberate backlog, not auto-merge material: see
+  # docs/DEPENDENCY-UPGRADES.md for the order and checks.
   - package-ecosystem: gradle
     directory: /android
     schedule:

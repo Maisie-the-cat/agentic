@@ -41,6 +41,7 @@ const (
 	maxPhotoBytes   = 10 << 20
 	maxPhotosPerItm = 100
 	maxPhotoPixels  = 60_000_000 // decompression-bomb guard for clients
+	maxImportRows   = 100_000    // per-section import row cap (see export warning)
 	maxPhotoDim     = 20_000
 	maxOffset       = 1_000_000
 )
@@ -66,6 +67,57 @@ type Server struct {
 	mu           sync.Mutex
 	limiter      *authLimiter
 	crashUploads *crashUploadLimiter
+	// Throttles for opportunistic DELETEs that used to run on
+	// every read/claim (see maybePruneIdempotency/crash pruning).
+	lastIdempotencyPrune time.Time
+	lastCrashPrune       time.Time
+	// Cached unauthenticated health result (see health).
+	healthMu      sync.Mutex
+	healthAt      time.Time
+	healthErr     error
+	healthChecked bool
+	// Admission semaphores for pool-occupying work (see acquireHeavy).
+	exportSem chan struct{}
+	importSem chan struct{}
+	uploadSem chan struct{}
+}
+
+// acquireHeavy bounds concurrent pool-occupying operations so a
+// few slow exports/imports/uploads cannot take every database
+// connection (pool of 4) and starve ordinary requests. Excess
+// work waits briefly (without holding a connection) and then
+// gets a 503 + Retry-After instead of piling up indefinitely.
+// Returns a release func, or nil if admission was refused (the
+// error response has already been written).
+func (s *Server) acquireHeavy(ctx context.Context, w http.ResponseWriter, kind string) func() {
+	s.mu.Lock()
+	if s.exportSem == nil {
+		s.exportSem = make(chan struct{}, 1)
+		s.importSem = make(chan struct{}, 1)
+		s.uploadSem = make(chan struct{}, 2)
+	}
+	var sem chan struct{}
+	switch kind {
+	case "export":
+		sem = s.exportSem
+	case "import":
+		sem = s.importSem
+	default:
+		sem = s.uploadSem
+	}
+	s.mu.Unlock()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }
+	case <-ctx.Done():
+		return nil
+	case <-timer.C:
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, http.StatusServiceUnavailable, "busy", "another "+kind+" is already in progress; retry shortly")
+		return nil
+	}
 }
 
 // authLimiter throttles failed authentication attempts per source IP.
@@ -86,27 +138,55 @@ const (
 	authLimiterMaxEntries = 4096
 )
 
-func (l *authLimiter) limited(ip string, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	// Checking must not create an entry, or every distinct source
-	// address (including successful clients) would grow the map.
-	if _, ok := l.failures[ip]; !ok {
-		return false
+// Failures are tracked under two keys: the source IP alone (so
+// rotating guessed tokens cannot evade the limit) and IP+token
+// fingerprint (so a success can clear only its own token's
+// failures). Previously a success deleted the whole IP bucket: on
+// a shared NAT address, one legitimate client's success wiped an
+// attacker's accumulated failures from the same address.
+func authBucketKeys(ip, fingerprint string) []string {
+	if fingerprint == "" {
+		return []string{ip}
 	}
-	l.prune(ip, now)
-	return len(l.failures[ip]) >= authFailLimit
+	return []string{ip, ip + "|" + fingerprint}
 }
 
-func (l *authLimiter) recordFailure(ip string, now time.Time) {
+func (l *authLimiter) limited(ip string, now time.Time, fingerprint ...string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, ok := l.failures[ip]; !ok && len(l.failures) >= authLimiterMaxEntries {
-		l.evictLocked(now)
+	fp := ""
+	if len(fingerprint) > 0 {
+		fp = fingerprint[0]
 	}
-	l.prune(ip, now)
-	if len(l.failures[ip]) < authFailLimit {
-		l.failures[ip] = append(l.failures[ip], now)
+	for _, key := range authBucketKeys(ip, fp) {
+		// Checking must not create an entry, or every distinct
+		// source address would grow the map.
+		if _, ok := l.failures[key]; !ok {
+			continue
+		}
+		l.prune(key, now)
+		if len(l.failures[key]) >= authFailLimit {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *authLimiter) recordFailure(ip string, now time.Time, fingerprint ...string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fp := ""
+	if len(fingerprint) > 0 {
+		fp = fingerprint[0]
+	}
+	for _, key := range authBucketKeys(ip, fp) {
+		if _, ok := l.failures[key]; !ok && len(l.failures) >= authLimiterMaxEntries {
+			l.evictLocked(now)
+		}
+		l.prune(key, now)
+		if len(l.failures[key]) < authFailLimit {
+			l.failures[key] = append(l.failures[key], now)
+		}
 	}
 }
 
@@ -138,10 +218,14 @@ func (l *authLimiter) evictLocked(now time.Time) {
 	}
 }
 
-func (l *authLimiter) recordSuccess(ip string) {
+// recordSuccess clears only the succeeding token's bucket, never
+// the shared IP bucket (see authBucketKeys).
+func (l *authLimiter) recordSuccess(ip string, fingerprint ...string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.failures, ip)
+	if len(fingerprint) > 0 && fingerprint[0] != "" {
+		delete(l.failures, ip+"|"+fingerprint[0])
+	}
 }
 
 func (l *authLimiter) prune(ip string, now time.Time) {
@@ -458,21 +542,36 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			}
 			ip := s.clientIP(r)
 			limiter := s.authLimiter()
+			fingerprint := tokenFingerprint(r)
 			if !ok {
-				if limiter.limited(ip, time.Now()) {
+				if limiter.limited(ip, time.Now(), fingerprint) {
 					sw.Header().Set("Retry-After", "60")
 					writeErr(sw, http.StatusTooManyRequests, "rate_limited", "too many failed authentication attempts; retry later")
 					return
 				}
-				limiter.recordFailure(ip, time.Now())
+				limiter.recordFailure(ip, time.Now(), fingerprint)
 				sw.Header().Set("WWW-Authenticate", `Bearer realm="agentic"`)
 				writeErr(sw, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
 				return
 			}
-			limiter.recordSuccess(ip)
+			limiter.recordSuccess(ip, fingerprint)
 		}
 		s.idempotency(next).ServeHTTP(sw, r)
 	})
+}
+
+// tokenFingerprint identifies the presented token (by hash prefix,
+// never the token itself) for per-token auth limiting.
+func tokenFingerprint(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if len(h) < 8 || !strings.EqualFold(h[:7], "Bearer ") {
+		return ""
+	}
+	token := strings.TrimSpace(h[7:])
+	if token == "" {
+		return ""
+	}
+	return auth.Hash(token)[:16]
 }
 
 // authorized reports whether the bearer token is valid. The stored
@@ -711,6 +810,23 @@ func validateItem(in *models.ItemInput) string {
 // query against the expected schema, not merely that a connection
 // can be opened.
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	// Unauthenticated and therefore unrated by the auth limiter:
+	// cache the readiness result briefly (and coalesce concurrent
+	// checks under the mutex) so a health-check flood cannot turn
+	// into unbounded database queries. 2s staleness is immaterial
+	// for readiness.
+	s.healthMu.Lock()
+	if s.healthChecked && time.Since(s.healthAt) < 2*time.Second {
+		err := s.healthErr
+		s.healthMu.Unlock()
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+	defer s.healthMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	ready := func() error {
@@ -736,7 +852,9 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	if err := ready(); err != nil {
+	err := ready()
+	s.healthChecked, s.healthAt, s.healthErr = true, time.Now(), err
+	if err != nil {
 		s.logger().Error("health check failed", "err", err)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
 		return
@@ -1055,22 +1173,21 @@ func checkRefs(ctx context.Context, q querier, in *models.ItemInput) (string, er
 // tagWriter sets an item's tags using prepared statements, so bulk
 // import does not re-prepare (or re-scan) per tag per item.
 type tagWriter struct {
-	ctx       context.Context
-	insertTag *sql.Stmt
-	selectTag *sql.Stmt
+	ctx context.Context
+	// One upsert-with-RETURNING per distinct tag instead of an
+	// insert plus a select, and a fold->id cache so bulk import
+	// does not re-query the same tag for every item carrying it.
+	upsertTag *sql.Stmt
 	link      *sql.Stmt
+	cache     map[string]int64
 }
 
 func newTagWriter(ctx context.Context, tx *sql.Tx) (*tagWriter, error) {
-	tw := &tagWriter{ctx: ctx}
+	tw := &tagWriter{ctx: ctx, cache: map[string]int64{}}
 	var err error
-	if tw.insertTag, err = tx.PrepareContext(ctx,
-		`INSERT INTO tags(name,name_fold) VALUES(?,?) ON CONFLICT(name_fold) DO NOTHING`); err != nil {
-		return nil, err
-	}
-	if tw.selectTag, err = tx.PrepareContext(ctx,
-		`SELECT id FROM tags WHERE name_fold=?`); err != nil {
-		tw.close()
+	if tw.upsertTag, err = tx.PrepareContext(ctx,
+		`INSERT INTO tags(name,name_fold) VALUES(?,?)
+		 ON CONFLICT(name_fold) DO UPDATE SET name=name RETURNING id`); err != nil {
 		return nil, err
 	}
 	if tw.link, err = tx.PrepareContext(ctx,
@@ -1082,11 +1199,69 @@ func newTagWriter(ctx context.Context, tx *sql.Tx) (*tagWriter, error) {
 }
 
 func (tw *tagWriter) close() {
-	for _, stmt := range []*sql.Stmt{tw.insertTag, tw.selectTag, tw.link} {
+	for _, stmt := range []*sql.Stmt{tw.upsertTag, tw.link} {
 		if stmt != nil {
 			stmt.Close()
 		}
 	}
+}
+
+// preload seeds the cache from tags already in the database (import
+// inserts its tag table first), so linking known tags is query-free.
+func (tw *tagWriter) preload(tx *sql.Tx) error {
+	rows, err := tx.QueryContext(tw.ctx, `SELECT id, name_fold FROM tags`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var fold string
+		if err := rows.Scan(&id, &fold); err != nil {
+			return err
+		}
+		tw.cache[fold] = id
+	}
+	return rows.Err()
+}
+
+func (tw *tagWriter) tagID(name, fold string) (int64, error) {
+	if id, ok := tw.cache[fold]; ok {
+		return id, nil
+	}
+	var id int64
+	if err := tw.upsertTag.QueryRowContext(tw.ctx, name, fold).Scan(&id); err != nil {
+		return 0, err
+	}
+	tw.cache[fold] = id
+	return id, nil
+}
+
+func (tw *tagWriter) linkTags(itemID int64, names []string) error {
+	seen := map[string]bool{}
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		fold := db.FoldName(name)
+		if seen[fold] {
+			continue
+		}
+		seen[fold] = true
+		tagID, err := tw.tagID(name, fold)
+		if err != nil {
+			return err
+		}
+		if _, err := tw.link.ExecContext(tw.ctx, itemID, tagID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setNew links tags for a freshly inserted item (import): no old
+// links to read/delete and no orphans to collect, which previously
+// cost three redundant queries per imported item.
+func (tw *tagWriter) setNew(itemID int64, names []string) error {
+	return tw.linkTags(itemID, names)
 }
 
 // set replaces itemID's tags with names (de-duplicated under the
@@ -1102,24 +1277,8 @@ func (tw *tagWriter) set(tx *sql.Tx, itemID int64, names []string) error {
 	if _, err := tx.ExecContext(tw.ctx, `DELETE FROM item_tags WHERE item_id=?`, itemID); err != nil {
 		return err
 	}
-	seen := map[string]bool{}
-	for _, name := range names {
-		name = strings.TrimSpace(name)
-		fold := db.FoldName(name)
-		if seen[fold] {
-			continue
-		}
-		seen[fold] = true
-		if _, err := tw.insertTag.ExecContext(tw.ctx, name, fold); err != nil {
-			return err
-		}
-		var tagID int64
-		if err := tw.selectTag.QueryRowContext(tw.ctx, fold).Scan(&tagID); err != nil {
-			return err
-		}
-		if _, err := tw.link.ExecContext(tw.ctx, itemID, tagID); err != nil {
-			return err
-		}
+	if err := tw.linkTags(itemID, names); err != nil {
+		return err
 	}
 	return deleteOrphanTags(tw.ctx, tx, oldIDs)
 }
@@ -1145,14 +1304,18 @@ func itemTagIDs(ctx context.Context, q querier, itemID int64) ([]int64, error) {
 // more. Only tags that just lost a reference are considered, so
 // deliberately-created unused tags survive.
 func deleteOrphanTags(ctx context.Context, tx *sql.Tx, tagIDs []int64) error {
-	for _, id := range tagIDs {
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM tags WHERE id=? AND NOT EXISTS (SELECT 1 FROM item_tags WHERE tag_id=?)`,
-			id, id); err != nil {
-			return err
-		}
+	if len(tagIDs) == 0 {
+		return nil
 	}
-	return nil
+	idsJSON, err := json.Marshal(tagIDs)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
+		`DELETE FROM tags WHERE id IN (SELECT value FROM json_each(?))
+		 AND NOT EXISTS (SELECT 1 FROM item_tags WHERE tag_id=tags.id)`,
+		string(idsJSON))
+	return err
 }
 
 func setTags(ctx context.Context, tx *sql.Tx, itemID int64, names []string) error {
@@ -1177,23 +1340,25 @@ func nextUpdatedAt(prev string) string {
 
 // touchItem moves an item's updated_at inside tx. Loans, photos and
 // tag/category/location changes alter what a client sees for the
-// item, so they must move updated_at just like a PUT does.
+// item, so they must move updated_at just like a PUT does. One
+// UPDATE (the strictly-after rule computed in SQL), not a
+// select+update pair per item: touching a category with thousands
+// of items previously ran 2N queries inside the write transaction.
+const touchUpdatedAtExpr = `CASE WHEN updated_at >= ?
+	THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?)
+	ELSE ? END`
+
 func touchItem(ctx context.Context, tx *sql.Tx, itemID int64) error {
-	var prev string
-	err := tx.QueryRowContext(ctx, `SELECT updated_at FROM items WHERE id=?`, itemID).Scan(&prev)
-	if err == sql.ErrNoRows {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE items SET updated_at=? WHERE id=?`, nextUpdatedAt(prev), itemID)
+	ts := now()
+	_, err := tx.ExecContext(ctx,
+		`UPDATE items SET updated_at=`+touchUpdatedAtExpr+` WHERE id=?`,
+		ts, ts, ts, itemID)
 	return err
 }
 
 // touchScope selects which items touchItemsWhere touches. The
 // queries are full literals chosen by switch: no SQL text is ever
-// assembled from parts.
+// assembled from parts beyond the shared timestamp expression.
 type touchScope int
 
 const (
@@ -1203,42 +1368,23 @@ const (
 )
 
 // touchItemsWhere touches every item in the given scope
-// (category/location/tag changes). arg is bound.
+// (category/location/tag changes) in a single UPDATE. arg is bound.
 func touchItemsWhere(ctx context.Context, tx *sql.Tx, scope touchScope, arg int64) error {
 	var query string
 	switch scope {
 	case touchByCategory:
-		query = `SELECT id FROM items WHERE category_id=?`
+		query = `UPDATE items SET updated_at=` + touchUpdatedAtExpr + ` WHERE category_id=?`
 	case touchByLocation:
-		query = `SELECT id FROM items WHERE location_id=?`
+		query = `UPDATE items SET updated_at=` + touchUpdatedAtExpr + ` WHERE location_id=?`
 	case touchByTag:
-		query = `SELECT id FROM items WHERE id IN (SELECT item_id FROM item_tags WHERE tag_id=?)`
+		query = `UPDATE items SET updated_at=` + touchUpdatedAtExpr +
+			` WHERE id IN (SELECT item_id FROM item_tags WHERE tag_id=?)`
 	default:
 		return fmt.Errorf("unknown touch scope %d", scope)
 	}
-	rows, err := tx.QueryContext(ctx, query, arg)
-	if err != nil {
-		return err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if err := touchItem(ctx, tx, id); err != nil {
-			return err
-		}
-	}
-	return nil
+	ts := now()
+	_, err := tx.ExecContext(ctx, query, ts, ts, ts, arg)
+	return err
 }
 
 func nullableInt(p *int64) any {
@@ -1328,6 +1474,7 @@ func (s *Server) getItemHandler(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	w.Header().Set("ETag", `"`+it.UpdatedAt+`"`)
 	writeJSON(w, 200, it)
 }
 
@@ -1367,6 +1514,25 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		s.fail(w, err)
+		return
+	}
+	// Optional optimistic concurrency: expected_updated_at in the
+	// body or an If-Match header. Absent = unconditional (older
+	// clients). A mismatch is a 409 so a stale editor cannot
+	// silently overwrite a newer change.
+	expected := ""
+	if in.ExpectedUpdatedAt != nil {
+		expected = strings.TrimSpace(*in.ExpectedUpdatedAt)
+	}
+	if ifMatch := strings.Trim(strings.TrimSpace(r.Header.Get("If-Match")), `"`); ifMatch != "" && ifMatch != "*" {
+		if expected != "" && expected != ifMatch {
+			writeErr(w, 400, "validation", "expected_updated_at and If-Match disagree")
+			return
+		}
+		expected = ifMatch
+	}
+	if expected != "" && expected != prevUpdated {
+		writeErr(w, 409, "conflict", "item was modified since "+expected+"; current updated_at is "+prevUpdated+"; reload and retry")
 		return
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE items SET title=?,creator=?,category_id=?,format=?,platform=?,
@@ -1467,6 +1633,23 @@ func (s *Server) removePhotoFiles(filenames []string) {
 			s.logger().Warn("could not remove photo file", "file", filepath.Base(f), "err", err)
 		}
 	}
+}
+
+// syncDir fsyncs a directory so creations/renames inside it are
+// durable. Best-effort on platforms without directory fsync.
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Sync(); err != nil {
+		// Some platforms/filesystems reject directory sync; the
+		// file itself was already synced, so do not fail the
+		// operation for a durability nicety they cannot provide.
+		return nil
+	}
+	return nil
 }
 
 // --- categories & locations ---
@@ -2083,35 +2266,52 @@ func validateAndSanitizePhoto(ctx context.Context, mime string, data []byte) ([]
 	}
 }
 
+// sanitizeJPEG rebuilds the file from an allowlist of markers.
+// Everything else — APPn (EXIF/XMP/ICC/Photoshop IRB/JFXX
+// thumbnails), COM comments, unknown markers — is dropped wherever
+// it appears, including between the scans of a progressive JPEG:
+// entropy-coded scan data is parsed (FF00 stuffing, restart
+// markers, fill bytes) rather than copied verbatim to EOF, which
+// previously let segments after the first SOS through untouched.
+// Only the EXIF orientation survives, in a minimal segment.
 func sanitizeJPEG(data []byte) ([]byte, error) {
 	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
 		return nil, fmt.Errorf("not a JPEG file")
 	}
-	var out bytes.Buffer
-	out.Write(data[:2])
-	var orientation int
-	// Segments are collected first so a minimal EXIF segment with
-	// only the orientation can be inserted right after SOI.
 	var segments bytes.Buffer
+	var orientation int
+	seenSOF, seenSOS := false, false
 	pos := 2
 	for {
+		// Find next marker, skipping fill 0xFF bytes.
 		if pos+2 > len(data) || data[pos] != 0xff {
 			return nil, fmt.Errorf("malformed JPEG segment")
 		}
 		marker := data[pos+1]
-		for marker == 0xff { // padding
+		for marker == 0xff {
 			pos++
 			if pos+2 > len(data) {
 				return nil, fmt.Errorf("malformed JPEG segment")
 			}
 			marker = data[pos+1]
 		}
-		if marker == 0xda { // SOS: entropy-coded data follows verbatim
-			segments.Write(data[pos:])
+		if marker == 0x00 || marker == 0xd8 {
+			return nil, fmt.Errorf("malformed JPEG marker")
+		}
+		if marker == 0xd9 { // EOI
+			if !seenSOF || !seenSOS {
+				return nil, fmt.Errorf("JPEG has no image scan")
+			}
+			segments.Write(data[pos : pos+2])
+			pos += 2
+			if pos != len(data) {
+				return nil, fmt.Errorf("trailing data after JPEG end")
+			}
 			break
 		}
-		if marker == 0xd8 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
-			segments.Write(data[pos : pos+2])
+		if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+			// Standalone markers outside scan data: TEM/RSTn carry
+			// no payload and no meaning here; drop them.
 			pos += 2
 			continue
 		}
@@ -2123,26 +2323,76 @@ func sanitizeJPEG(data []byte) ([]byte, error) {
 			return nil, fmt.Errorf("truncated JPEG segment")
 		}
 		payload := data[pos+4 : pos+2+segLen]
-		drop := false
-		if marker == 0xe0 && bytes.HasPrefix(payload, []byte("JFXX\x00")) {
-			drop = true // JFIF extension thumbnail can embed its own metadata
-		}
-		switch marker {
-		case 0xe1: // APP1: EXIF or XMP, both can carry GPS
-			drop = true
-			if bytes.HasPrefix(payload, []byte("Exif\x00\x00")) {
-				if o := exifOrientation(payload[6:]); o >= 1 && o <= 8 {
-					orientation = o
-				}
+		keep := false
+		switch {
+		case marker == 0xe0 && bytes.HasPrefix(payload, []byte("JFIF\x00")):
+			keep = true // JFIF header only; JFXX extension dropped
+		case marker == 0xdb, // DQT
+			marker == 0xc4, // DHT
+			marker == 0xdd, // DRI
+			marker == 0xcc: // DAC (arithmetic conditioning)
+			keep = true
+		case marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc:
+			// SOFn. Validate frame dimensions here too (the
+			// header check only sees the first frame).
+			if len(payload) < 6 {
+				return nil, fmt.Errorf("truncated JPEG frame header")
 			}
-		case 0xfe: // COM comment
-			drop = true
+			h := int(binary.BigEndian.Uint16(payload[1:3]))
+			wd := int(binary.BigEndian.Uint16(payload[3:5]))
+			if wd <= 0 || h <= 0 || wd > maxPhotoDim || h > maxPhotoDim ||
+				int64(wd)*int64(h) > maxPhotoPixels {
+				return nil, fmt.Errorf("JPEG frame dimensions are too large")
+			}
+			seenSOF = true
+			keep = true
+		case marker == 0xe1 && bytes.HasPrefix(payload, []byte("Exif\x00\x00")):
+			if o := exifOrientation(payload[6:]); o >= 1 && o <= 8 {
+				orientation = o
+			}
 		}
-		if !drop {
+		if marker == 0xda { // SOS: header + entropy-coded scan
+			if !seenSOF {
+				return nil, fmt.Errorf("JPEG scan before frame header")
+			}
+			seenSOS = true
+			segments.Write(data[pos : pos+2+segLen])
+			pos += 2 + segLen
+			// Copy scan data until a real marker: FF00 is a stuffed
+			// data byte, FFD0-D7 are restart markers, FFFF is fill.
+			scanStart := pos
+			for {
+				if pos >= len(data) {
+					return nil, fmt.Errorf("truncated JPEG scan")
+				}
+				if data[pos] != 0xff {
+					pos++
+					continue
+				}
+				if pos+1 >= len(data) {
+					return nil, fmt.Errorf("truncated JPEG scan")
+				}
+				next := data[pos+1]
+				if next == 0x00 || (next >= 0xd0 && next <= 0xd7) {
+					pos += 2
+					continue
+				}
+				if next == 0xff { // fill byte before a marker
+					pos++
+					continue
+				}
+				break
+			}
+			segments.Write(data[scanStart:pos])
+			continue
+		}
+		if keep {
 			segments.Write(data[pos : pos+2+segLen])
 		}
 		pos += 2 + segLen
 	}
+	var out bytes.Buffer
+	out.Write(data[:2])
 	if orientation != 0 {
 		out.Write(minimalEXIFSegment(orientation))
 	}
@@ -2202,15 +2452,31 @@ func minimalEXIFSegment(orientation int) []byte {
 	return seg
 }
 
+// sanitizePNG keeps an allowlist of chunks and drops everything
+// else — unknown ancillary chunks, XMP/text/eXIf, iCCP profiles —
+// instead of only dropping a denylist. Unknown *critical* chunks
+// are rejected (per PNG spec a decoder must not guess at them).
+// APNG animation chunks are kept only with validated frame
+// geometry (fcTL rectangles inside the IHDR canvas, monotonic
+// sequence numbers).
 func sanitizePNG(data []byte) ([]byte, error) {
 	sig := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
 	if len(data) < len(sig) || !bytes.Equal(data[:len(sig)], sig) {
 		return nil, fmt.Errorf("not a PNG file")
 	}
+	keep := map[string]bool{
+		"IHDR": true, "PLTE": true, "IDAT": true, "IEND": true,
+		"tRNS": true, "cHRM": true, "gAMA": true, "sBIT": true,
+		"sRGB": true, "bKGD": true, "hIST": true, "pHYs": true,
+		"acTL": true, "fcTL": true, "fdAT": true,
+	}
 	var out bytes.Buffer
 	out.Write(sig)
 	pos := len(sig)
-	seenIHDR, seenIEND := false, false
+	seenIHDR, seenIEND, seenIDAT := false, false, false
+	var canvasW, canvasH int
+	var nextSeq uint32
+	seenSeq := false
 	for pos < len(data) {
 		if pos+12 > len(data) {
 			return nil, fmt.Errorf("truncated PNG chunk")
@@ -2220,6 +2486,7 @@ func sanitizePNG(data []byte) ([]byte, error) {
 		if length < 0 || pos+12+length > len(data) {
 			return nil, fmt.Errorf("truncated PNG chunk")
 		}
+		payload := data[pos+8 : pos+8+length]
 		crcStored := binary.BigEndian.Uint32(data[pos+8+length : pos+12+length])
 		if crc32.ChecksumIEEE(data[pos+4:pos+8+length]) != crcStored {
 			return nil, fmt.Errorf("PNG chunk %s has a bad CRC", chunkType)
@@ -2227,13 +2494,65 @@ func sanitizePNG(data []byte) ([]byte, error) {
 		if !seenIHDR && chunkType != "IHDR" {
 			return nil, fmt.Errorf("PNG does not start with IHDR")
 		}
-		seenIHDR = true
 		switch chunkType {
-		case "eXIf", "tEXt", "iTXt", "zTXt", "tIME":
-			// Metadata that can carry GPS/text: drop.
-		default:
-			out.Write(data[pos : pos+12+length])
+		case "IHDR":
+			if seenIHDR || length != 13 {
+				return nil, fmt.Errorf("malformed PNG IHDR")
+			}
+			canvasW = int(binary.BigEndian.Uint32(payload[0:4]))
+			canvasH = int(binary.BigEndian.Uint32(payload[4:8]))
+			if canvasW <= 0 || canvasH <= 0 || canvasW > maxPhotoDim || canvasH > maxPhotoDim ||
+				int64(canvasW)*int64(canvasH) > maxPhotoPixels {
+				return nil, fmt.Errorf("PNG dimensions are too large")
+			}
+			seenIHDR = true
+		case "IDAT":
+			seenIDAT = true
+		case "fcTL":
+			// sequence, width, height, x, y, delay num/den, dispose, blend
+			if length != 26 {
+				return nil, fmt.Errorf("malformed PNG fcTL")
+			}
+			seq := binary.BigEndian.Uint32(payload[0:4])
+			fw := int(binary.BigEndian.Uint32(payload[4:8]))
+			fh := int(binary.BigEndian.Uint32(payload[8:12]))
+			fx := int(binary.BigEndian.Uint32(payload[12:16]))
+			fy := int(binary.BigEndian.Uint32(payload[16:20]))
+			if fw <= 0 || fh <= 0 || fx < 0 || fy < 0 ||
+				fx+fw > canvasW || fy+fh > canvasH ||
+				int64(fw)*int64(fh) > maxPhotoPixels {
+				return nil, fmt.Errorf("PNG animation frame exceeds canvas")
+			}
+			if seenSeq && seq != nextSeq {
+				return nil, fmt.Errorf("PNG animation sequence out of order")
+			}
+			seenSeq, nextSeq = true, seq+1
+		case "fdAT":
+			if length < 4 {
+				return nil, fmt.Errorf("malformed PNG fdAT")
+			}
+			seq := binary.BigEndian.Uint32(payload[0:4])
+			if seenSeq && seq != nextSeq {
+				return nil, fmt.Errorf("PNG animation sequence out of order")
+			}
+			seenSeq, nextSeq = true, seq+1
+		case "acTL":
+			if length != 8 || seenIDAT {
+				return nil, fmt.Errorf("malformed PNG acTL")
+			}
+			frames := binary.BigEndian.Uint32(payload[0:4])
+			if frames == 0 || frames > 10000 {
+				return nil, fmt.Errorf("PNG animation frame count implausible")
+			}
 		}
+		if keep[chunkType] {
+			out.Write(data[pos : pos+12+length])
+		} else if chunkType[0] >= 'A' && chunkType[0] <= 'Z' {
+			// Unknown critical chunk: refuse rather than strip
+			// something essential to rendering.
+			return nil, fmt.Errorf("unsupported critical PNG chunk %s", chunkType)
+		}
+		// Unknown/metadata ancillary chunks are stripped.
 		pos += 12 + length
 		if chunkType == "IEND" {
 			seenIEND = true
@@ -2246,14 +2565,26 @@ func sanitizePNG(data []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// sanitizeGIF keeps only graphic-control extensions, the
+// NETSCAPE2.0 looping application extension, and image data.
+// Comment, plain-text, XMP/ICC application and unknown extensions
+// are stripped. Every frame rectangle is validated against the
+// logical screen (animated frames previously went unchecked, so a
+// small header could declare huge later frames).
 func sanitizeGIF(data []byte) ([]byte, error) {
 	if len(data) < 13 || (string(data[:6]) != "GIF87a" && string(data[:6]) != "GIF89a") {
 		return nil, fmt.Errorf("not a GIF file")
 	}
+	screenW := int(binary.LittleEndian.Uint16(data[6:8]))
+	screenH := int(binary.LittleEndian.Uint16(data[8:10]))
+	if screenW <= 0 || screenH <= 0 || screenW > maxPhotoDim || screenH > maxPhotoDim ||
+		int64(screenW)*int64(screenH) > maxPhotoPixels {
+		return nil, fmt.Errorf("GIF dimensions are too large")
+	}
 	var out bytes.Buffer
 	out.Write(data[:13])
 	pos := 13
-	if data[10]&0x80 != 0 { // global colour table
+	if data[10]&0x80 != 0 {
 		size := 3 << ((data[10] & 0x07) + 1)
 		if pos+size > len(data) {
 			return nil, fmt.Errorf("truncated GIF colour table")
@@ -2261,59 +2592,103 @@ func sanitizeGIF(data []byte) ([]byte, error) {
 		out.Write(data[pos : pos+size])
 		pos += size
 	}
-	copySubBlocks := func(dst *bytes.Buffer) error {
+	// readSubBlocks consumes sub-blocks, optionally copying them,
+	// and returns their concatenated payload for inspection.
+	readSubBlocks := func(dst *bytes.Buffer) ([]byte, error) {
+		var payload []byte
 		for {
 			if pos >= len(data) {
-				return fmt.Errorf("truncated GIF sub-blocks")
+				return nil, fmt.Errorf("truncated GIF sub-blocks")
 			}
 			n := int(data[pos])
 			if pos+1+n > len(data) {
-				return fmt.Errorf("truncated GIF sub-blocks")
+				return nil, fmt.Errorf("truncated GIF sub-blocks")
 			}
 			if dst != nil {
 				dst.Write(data[pos : pos+1+n])
 			}
+			payload = append(payload, data[pos+1:pos+1+n]...)
 			pos += 1 + n
 			if n == 0 {
-				return nil
+				return payload, nil
 			}
 		}
 	}
+	frames := 0
 	for {
 		if pos >= len(data) {
 			return nil, fmt.Errorf("GIF has no trailer")
 		}
 		switch data[pos] {
-		case 0x3b: // trailer
+		case 0x3b:
+			if frames == 0 {
+				return nil, fmt.Errorf("GIF has no image frame")
+			}
 			out.WriteByte(0x3b)
 			pos++
 			if pos != len(data) {
 				return nil, fmt.Errorf("trailing data after GIF trailer")
 			}
 			return out.Bytes(), nil
-		case 0x21: // extension
+		case 0x21:
 			if pos+2 > len(data) {
 				return nil, fmt.Errorf("truncated GIF extension")
 			}
 			label := data[pos+1]
-			drop := label == 0xfe || label == 0x01 // comment / plain text
-			var dst *bytes.Buffer
-			if !drop {
-				out.Write(data[pos : pos+2])
-				dst = &out
-			}
+			start := pos
 			pos += 2
-			if err := copySubBlocks(dst); err != nil {
-				return nil, err
+			switch label {
+			case 0xf9: // graphic control: keep verbatim
+				var buf bytes.Buffer
+				if _, err := readSubBlocks(&buf); err != nil {
+					return nil, err
+				}
+				out.Write(data[start : start+2])
+				out.Write(buf.Bytes())
+			case 0xff: // application: keep only NETSCAPE2.0 looping
+				payload, err := readSubBlocks(nil)
+				if err != nil {
+					return nil, err
+				}
+				if len(payload) >= 11 && string(payload[:11]) == "NETSCAPE2.0" {
+					// Re-emit canonically: app id block + the
+					// looping sub-block only.
+					out.Write([]byte{0x21, 0xff, 11})
+					out.WriteString("NETSCAPE2.0")
+					rest := payload[11:]
+					if len(rest) == 3 && rest[0] == 1 {
+						out.Write([]byte{3, 1, rest[1], rest[2], 0})
+					} else {
+						out.WriteByte(0)
+					}
+				}
+				// XMP/ICC/other application extensions stripped.
+			default:
+				// Comment, plain-text and unknown extensions stripped.
+				if _, err := readSubBlocks(nil); err != nil {
+					return nil, err
+				}
 			}
-		case 0x2c: // image descriptor
+		case 0x2c:
 			if pos+10 > len(data) {
 				return nil, fmt.Errorf("truncated GIF image descriptor")
+			}
+			left := int(binary.LittleEndian.Uint16(data[pos+1 : pos+3]))
+			top := int(binary.LittleEndian.Uint16(data[pos+3 : pos+5]))
+			fw := int(binary.LittleEndian.Uint16(data[pos+5 : pos+7]))
+			fh := int(binary.LittleEndian.Uint16(data[pos+7 : pos+9]))
+			if fw <= 0 || fh <= 0 || left+fw > screenW || top+fh > screenH ||
+				int64(fw)*int64(fh) > maxPhotoPixels {
+				return nil, fmt.Errorf("GIF frame exceeds logical screen")
+			}
+			frames++
+			if frames > 10000 {
+				return nil, fmt.Errorf("GIF has too many frames")
 			}
 			packed := data[pos+9]
 			out.Write(data[pos : pos+10])
 			pos += 10
-			if packed&0x80 != 0 { // local colour table
+			if packed&0x80 != 0 {
 				size := 3 << ((packed & 0x07) + 1)
 				if pos+size > len(data) {
 					return nil, fmt.Errorf("truncated GIF colour table")
@@ -2324,9 +2699,9 @@ func sanitizeGIF(data []byte) ([]byte, error) {
 			if pos >= len(data) {
 				return nil, fmt.Errorf("truncated GIF image data")
 			}
-			out.WriteByte(data[pos]) // LZW minimum code size
+			out.WriteByte(data[pos])
 			pos++
-			if err := copySubBlocks(&out); err != nil {
+			if _, err := readSubBlocks(&out); err != nil {
 				return nil, err
 			}
 		default:
@@ -2335,6 +2710,31 @@ func sanitizeGIF(data []byte) ([]byte, error) {
 	}
 }
 
+// webpChunkDims extracts VP8/VP8L frame dimensions from a chunk
+// payload (used for ANMF sub-chunks).
+func webpChunkDims(fourCC string, payload []byte) (int, int, error) {
+	switch fourCC {
+	case "VP8L":
+		if len(payload) < 5 || payload[0] != 0x2f {
+			return 0, 0, fmt.Errorf("truncated WebP VP8L")
+		}
+		bits := binary.LittleEndian.Uint32(payload[1:5])
+		return int(bits&0x3fff) + 1, int((bits>>14)&0x3fff) + 1, nil
+	case "VP8 ":
+		if len(payload) < 10 || payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a {
+			return 0, 0, fmt.Errorf("truncated WebP VP8")
+		}
+		return int(binary.LittleEndian.Uint16(payload[6:8]) & 0x3fff),
+			int(binary.LittleEndian.Uint16(payload[8:10]) & 0x3fff), nil
+	}
+	return 0, 0, fmt.Errorf("unsupported WebP chunk %q", fourCC)
+}
+
+// sanitizeWebP keeps an allowlist of chunks (image, alpha,
+// animation) and strips EXIF, XMP, ICCP and unknown chunks.
+// Animated frames (ANMF) are validated: rectangle inside the VP8X
+// canvas, sub-chunks allowlisted, embedded frame dimensions
+// matching the ANMF header.
 func sanitizeWebP(data []byte) ([]byte, error) {
 	if len(data) < 20 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
 		return nil, fmt.Errorf("not a WebP file")
@@ -2344,9 +2744,19 @@ func sanitizeWebP(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("WebP RIFF size does not match file size")
 	}
 	end := riffSize + 8
+	canvasW, canvasH, err := webpDimensions(data)
+	if err != nil {
+		return nil, err
+	}
+	if canvasW <= 0 || canvasH <= 0 || canvasW > maxPhotoDim || canvasH > maxPhotoDim ||
+		int64(canvasW)*int64(canvasH) > maxPhotoPixels {
+		return nil, fmt.Errorf("WebP dimensions are too large")
+	}
 	var chunks bytes.Buffer
 	pos := 12
 	first := true
+	seenImage, seenAnim, seenANMF := false, false, false
+	frames := 0
 	for pos < end {
 		if pos+8 > end {
 			return nil, fmt.Errorf("truncated WebP chunk")
@@ -2362,21 +2772,126 @@ func sanitizeWebP(data []byte) ([]byte, error) {
 		first = false
 		padded := size + (size & 1)
 		if pos+8+padded > end {
-			padded = size // tolerate a missing final pad byte
+			padded = size
 		}
-		if fourCC == "EXIF" || fourCC == "XMP " {
-			// Metadata that can carry GPS: drop.
-		} else {
-			chunk := make([]byte, pos+8+padded-pos)
-			copy(chunk, data[pos:pos+8+padded])
-			if fourCC == "VP8X" && size >= 1 {
-				chunk[8] &^= 0x08 | 0x04 // clear EXIF/XMP feature flags
-			}
+		payload := data[pos+8 : pos+8+size]
+		emit := func(chunk []byte) {
 			chunks.Write(chunk)
+			if len(chunk)%2 == 1 {
+				chunks.WriteByte(0)
+			}
+		}
+		switch fourCC {
+		case "VP8 ", "VP8L":
+			if seenImage {
+				return nil, fmt.Errorf("WebP has multiple image chunks")
+			}
+			fw, fh, err := webpChunkDims(fourCC, payload)
+			if err != nil {
+				return nil, err
+			}
+			if fw != canvasW || fh != canvasH {
+				return nil, fmt.Errorf("WebP frame dimensions do not match canvas")
+			}
+			seenImage = true
+			emit(data[pos : pos+8+size])
+		case "VP8X":
+			if size < 10 {
+				return nil, fmt.Errorf("truncated WebP VP8X")
+			}
+			chunk := make([]byte, 8+size)
+			copy(chunk, data[pos:pos+8+size])
+			// Clear ICC/EXIF/XMP flags: those chunks are stripped.
+			chunk[8] &^= 0x20 | 0x08 | 0x04
+			emit(chunk)
+		case "ANIM":
+			if size != 6 {
+				return nil, fmt.Errorf("malformed WebP ANIM")
+			}
+			seenAnim = true
+			emit(data[pos : pos+8+size])
+		case "ANMF":
+			if !seenAnim {
+				return nil, fmt.Errorf("WebP ANMF without ANIM")
+			}
+			if size < 16 {
+				return nil, fmt.Errorf("truncated WebP ANMF")
+			}
+			// x,y stored /2; width-1,height-1; duration; flags.
+			fx := int(uint32(payload[0])|uint32(payload[1])<<8|uint32(payload[2])<<16) * 2
+			fy := int(uint32(payload[3])|uint32(payload[4])<<8|uint32(payload[5])<<16) * 2
+			fw := int(uint32(payload[6])|uint32(payload[7])<<8|uint32(payload[8])<<16) + 1
+			fh := int(uint32(payload[9])|uint32(payload[10])<<8|uint32(payload[11])<<16) + 1
+			if fw <= 0 || fh <= 0 || fx+fw > canvasW || fy+fh > canvasH ||
+				int64(fw)*int64(fh) > maxPhotoPixels {
+				return nil, fmt.Errorf("WebP animation frame exceeds canvas")
+			}
+			frames++
+			if frames > 10000 {
+				return nil, fmt.Errorf("WebP has too many frames")
+			}
+			// Rebuild ANMF from allowlisted sub-chunks only.
+			var sub bytes.Buffer
+			sub.Write(payload[:16])
+			sp := 16
+			subImage := false
+			for sp < len(payload) {
+				if sp+8 > len(payload) {
+					return nil, fmt.Errorf("truncated WebP frame sub-chunk")
+				}
+				subCC := string(payload[sp : sp+4])
+				subSize := int(binary.LittleEndian.Uint32(payload[sp+4 : sp+8]))
+				if subSize < 0 || sp+8+subSize > len(payload) {
+					return nil, fmt.Errorf("truncated WebP frame sub-chunk")
+				}
+				subPayload := payload[sp+8 : sp+8+subSize]
+				switch subCC {
+				case "VP8 ", "VP8L":
+					if subImage {
+						return nil, fmt.Errorf("WebP frame has multiple image chunks")
+					}
+					dw, dh, err := webpChunkDims(subCC, subPayload)
+					if err != nil {
+						return nil, err
+					}
+					if dw != fw || dh != fh {
+						return nil, fmt.Errorf("WebP frame dimensions do not match ANMF header")
+					}
+					subImage = true
+					sub.Write(payload[sp : sp+8+subSize])
+					if subSize%2 == 1 {
+						sub.WriteByte(0)
+					}
+				case "ALPH":
+					sub.Write(payload[sp : sp+8+subSize])
+					if subSize%2 == 1 {
+						sub.WriteByte(0)
+					}
+				default:
+					// Unknown/EXIF/XMP sub-chunks stripped.
+				}
+				sp += 8 + subSize + (subSize & 1)
+				if sp > len(payload) {
+					sp = len(payload) // tolerate missing final pad
+				}
+			}
+			if !subImage {
+				return nil, fmt.Errorf("WebP animation frame has no image")
+			}
+			seenANMF = true
+			var hdr [8]byte
+			copy(hdr[:4], "ANMF")
+			binary.LittleEndian.PutUint32(hdr[4:], uint32(sub.Len()))
+			chunks.Write(hdr[:])
+			emit(sub.Bytes())
+		case "ALPH":
+			emit(data[pos : pos+8+size])
+		default:
+			// EXIF, XMP , ICCP and unknown chunks stripped.
 		}
 		pos += 8 + padded
 	}
-	if first {
+	if first || (!seenImage && !seenANMF) {
 		return nil, fmt.Errorf("WebP has no image chunk")
 	}
 	var out bytes.Buffer
@@ -2392,6 +2907,11 @@ func sanitizeWebP(data []byte) ([]byte, error) {
 var errPhotoCap = errors.New("photo cap reached")
 
 func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
+	release := s.acquireHeavy(r.Context(), w, "upload")
+	if release == nil {
+		return
+	}
+	defer release()
 	itemID, ok := pathID(r)
 	if !ok {
 		writeErr(w, 404, "not_found", "resource not found")
@@ -2478,6 +2998,14 @@ func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := out.Close(); err != nil {
+		_ = os.Remove(path)
+		s.fail(w, err)
+		return
+	}
+	// fsync the directory too: syncing only the file does not make
+	// the directory entry durable, so a crash could lose the photo
+	// while its database row (committed below) survives.
+	if err := syncDir(filepath.Dir(path)); err != nil {
 		_ = os.Remove(path)
 		s.fail(w, err)
 		return
@@ -3007,15 +3535,26 @@ type ExportDoc struct {
 	Photos     []models.Photo    `json:"photos"`
 }
 
-// exportItemCols adds tags/photo_ids as JSON arrays computed in SQL
-// so export can stream items one at a time instead of loading the
-// whole inventory (and its enrichment) into memory.
+// exportItemCols adds tags/photo_ids as JSON arrays so export can
+// stream items one at a time. They come from two aggregated
+// derived tables joined once, not correlated subqueries re-run for
+// every item row. The ordered inner selects feed json_group_array
+// in tag-fold / photo-id order.
 const exportItemCols = itemCols + `,
-	COALESCE((SELECT json_group_array(name) FROM (
-		SELECT t.name AS name FROM item_tags it JOIN tags t ON t.id=it.tag_id
-		WHERE it.item_id=items.id ORDER BY t.name_fold)), '[]'),
-	COALESCE((SELECT json_group_array(id) FROM (
-		SELECT id FROM photos WHERE item_id=items.id ORDER BY id)), '[]')`
+	COALESCE(export_tags.tags_json, '[]'),
+	COALESCE(export_photos.photo_ids_json, '[]')`
+
+const exportItemFrom = itemFrom + `
+	LEFT JOIN (
+		SELECT item_id, json_group_array(name) AS tags_json FROM (
+			SELECT it.item_id AS item_id, t.name AS name
+			FROM item_tags it JOIN tags t ON t.id=it.tag_id
+			ORDER BY it.item_id, t.name_fold)
+		GROUP BY item_id) export_tags ON export_tags.item_id = items.id
+	LEFT JOIN (
+		SELECT item_id, json_group_array(id) AS photo_ids_json FROM (
+			SELECT item_id, id FROM photos ORDER BY item_id, id)
+		GROUP BY item_id) export_photos ON export_photos.item_id = items.id`
 
 func scanExportItem(rows *sql.Rows) (*models.Item, error) {
 	var it models.Item
@@ -3076,6 +3615,11 @@ func csvCell(v string) string {
 }
 
 func (s *Server) export(w http.ResponseWriter, r *http.Request) {
+	release := s.acquireHeavy(r.Context(), w, "export")
+	if release == nil {
+		return
+	}
+	defer release()
 	format := r.URL.Query().Get("format")
 	if format == "" {
 		format = "json"
@@ -3114,7 +3658,7 @@ func (s *Server) streamExport(ctx context.Context, q querier, w http.ResponseWri
 		}
 	}
 	if format == "csv" {
-		rows, err := q.QueryContext(ctx, `SELECT `+exportItemCols+itemFrom+` ORDER BY items.id`)
+		rows, err := q.QueryContext(ctx, `SELECT `+exportItemCols+exportItemFrom+` ORDER BY items.id`)
 		if err != nil {
 			return false, err
 		}
@@ -3166,9 +3710,38 @@ func (s *Server) streamExport(ctx context.Context, q querier, w http.ResponseWri
 
 	// Surface database errors (and establish the snapshot) before
 	// committing to a 200 response.
-	var probe int
-	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM categories`).Scan(&probe); err != nil {
+	// Import caps (32 MiB / 100k rows per section) are lower than
+	// what an unbounded export can produce. Rather than truncating
+	// the user's only copy, export everything and say plainly in
+	// headers when this document will not re-import as-is, so the
+	// client can warn before relying on it as a backup.
+	var catN, locN, tagN, itemN, loanN, photoN int
+	var approxBytes int64
+	if err := q.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM categories), (SELECT COUNT(*) FROM locations),
+		(SELECT COUNT(*) FROM tags), (SELECT COUNT(*) FROM items),
+		(SELECT COUNT(*) FROM loans), (SELECT COUNT(*) FROM photos),
+		COALESCE((SELECT SUM(length(title)+length(creator)+length(format)+
+			length(platform)+length(condition)+length(barcode)+length(isbn)+
+			length(purchase_date)+length(purchase_source)+length(notes)+300)
+			FROM items),0) +
+		COALESCE((SELECT SUM(length(name)+length(icon)+length(color)+120) FROM categories),0) +
+		COALESCE((SELECT SUM(length(name)+length(notes)+120) FROM locations),0) +
+		COALESCE((SELECT SUM(length(name)+80) FROM tags),0) +
+		COALESCE((SELECT SUM(length(borrower)+length(notes)+160) FROM loans),0) +
+		COALESCE((SELECT SUM(length(filename)+length(mime)+160) FROM photos),0) +
+		COALESCE((SELECT SUM(length(t.name)+8) FROM item_tags it JOIN tags t ON t.id=it.tag_id),0)`).Scan(&catN, &locN, &tagN, &itemN, &loanN, &photoN, &approxBytes); err != nil {
 		return false, err
+	}
+	reimportable := approxBytes <= maxImportBytes &&
+		catN <= maxImportRows && locN <= maxImportRows && tagN <= maxImportRows &&
+		itemN <= maxImportRows && loanN <= maxImportRows && photoN <= maxImportRows
+	if reimportable {
+		w.Header().Set("X-Agentic-Reimportable", "true")
+	} else {
+		w.Header().Set("X-Agentic-Reimportable", "false")
+		w.Header().Set("X-Agentic-Export-Warning",
+			"this export exceeds the JSON import limits (32 MiB / 100000 rows per section) and cannot be re-imported as-is; use agentic backup for a restorable copy")
 	}
 	// JSON: write the ExportDoc shape incrementally, one row at a
 	// time. Section queries run sequentially on the snapshot.
@@ -3256,7 +3829,7 @@ func (s *Server) streamExport(ctx context.Context, q querier, w http.ResponseWri
 		return true, err
 	}
 	if err := section("items",
-		`SELECT `+exportItemCols+itemFrom+` ORDER BY items.id`,
+		`SELECT `+exportItemCols+exportItemFrom+` ORDER BY items.id`,
 		func(rows *sql.Rows) (any, error) { return scanExportItem(rows) }); err != nil {
 		return true, err
 	}
@@ -3319,7 +3892,7 @@ func validateImport(doc *ExportDoc) string {
 	if doc.ExportedAt != "" && !validDate(doc.ExportedAt) {
 		return "exported_at is not a valid date"
 	}
-	const maxRows = 100_000
+	const maxRows = maxImportRows
 	for _, c := range []struct {
 		name string
 		n    int
@@ -3601,6 +4174,11 @@ func validateImport(doc *ExportDoc) string {
 }
 
 func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
+	release := s.acquireHeavy(r.Context(), w, "import")
+	if release == nil {
+		return
+	}
+	defer release()
 	// Imports can be larger than ordinary requests.
 	var doc ExportDoc
 	if !decodeJSONLimit(w, r, &doc, maxImportBytes) {
@@ -3756,6 +4334,10 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tw.close()
+	if err := tw.preload(tx); err != nil {
+		s.fail(w, err)
+		return
+	}
 	for _, it := range doc.Items {
 		created, updated := it.CreatedAt, it.UpdatedAt
 		if created == "" {
@@ -3772,7 +4354,7 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 			failImport("item", err)
 			return
 		}
-		if err := tw.set(tx, it.ID, it.Tags); err != nil {
+		if err := tw.setNew(it.ID, it.Tags); err != nil {
 			failImport("item tags", err)
 			return
 		}

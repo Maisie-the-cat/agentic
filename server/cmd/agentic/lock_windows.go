@@ -28,6 +28,13 @@ func acquireDataDirLock(lockPath string) (*dataDirLock, error) {
 	return &dataDirLock{path: lockPath, f: f}, nil
 }
 
+// acquireDataDirSharedLock is a no-op on Windows (no flock): the
+// exclusive lock-file guard for serve/restore still applies, but
+// token/backup/doctor cannot exclude a concurrent restore there.
+func acquireDataDirSharedLock(lockPath string) (*dataDirLock, error) {
+	return &dataDirLock{path: lockPath}, nil
+}
+
 func (l *dataDirLock) release() {
 	if l == nil || l.f == nil {
 		return
