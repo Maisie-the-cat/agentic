@@ -6,7 +6,8 @@ on:
   pull_request:
 
 # Least privilege: CI only reads the repo. (setup-gradle's cache and
-# setup-go's cache use the Actions cache service, not GITHUB_TOKEN write.)
+# setup-go's cache use the Actions cache service, not GITHUB_TOKEN write.
+# CodeQL lives in codeql.yml because it needs security-events: write.)
 permissions:
   contents: read
 
@@ -43,9 +44,79 @@ jobs:
             echo "Unformatted Go files:"; echo "$unformatted"; exit 1
           fi
       - run: go vet ./...
+      # staticcheck/govulncheck are pinned to exact versions compatible
+      # with the module's Go 1.23 (newer staticcheck needs newer Go;
+      # govulncheck v1.1.4 is known to crash under much newer Go, which
+      # CI does not use). Dependabot cannot see `go run pkg@version`
+      # pins, so bump these deliberately, together with go.mod's Go
+      # version. govulncheck queries the Go vulnerability database, so
+      # this step needs network access to vuln.go.dev.
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
       # -race needs cgo/gcc, present on ubuntu-latest. -count=1 defeats
       # the test-result cache so CI always really runs the suite.
       - run: go test -race -count=1 ./...
+
+  # macOS + Homebrew formula. GitHub macOS runners have been cancelled
+  # before for this account, so: this job is deliberately NOT
+  # continue-on-error (a failure or cancellation must stay visible, not
+  # silently green), and it should NOT be added to branch protection as
+  # a required check until it has a track record of actually running.
+  # Whether to keep it if macOS runners keep cancelling is Samuel's call.
+  macos:
+    name: macOS + Homebrew formula
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      # The PR's server code, tested on macOS itself (the formula install
+      # below builds the formula's HEAD, i.e. main on GitHub — see note).
+      - name: Server tests (macOS)
+        working-directory: server
+        run: go vet ./... && go test -count=1 ./...
+      - name: Formula syntax
+        run: ruby -c Formula/agentic.rb
+      # Tap this checkout (two-argument form; the repo is not named
+      # homebrew-*) so the formula under test is the one in this commit.
+      # Caveat, stated plainly: the formula is HEAD-only and its `head`
+      # URL points at GitHub, so `brew install --HEAD` builds main's
+      # server code with this commit's formula. On a push to main those
+      # are the same code; on a PR the formula mechanics are tested but
+      # PR server changes are only covered by the macOS go test above.
+      - name: Tap this checkout and install --HEAD
+        run: |
+          brew tap maisie-the-cat/agentic "$GITHUB_WORKSPACE"
+          brew install --HEAD maisie-the-cat/agentic/agentic
+      - name: brew test + version smoke
+        run: |
+          brew test maisie-the-cat/agentic/agentic
+          agentic version
+      # Exercise the service stanza (launchd plist, log paths, bind):
+      # generate a token first (as the caveats instruct), start, poll the
+      # unauthenticated health endpoint, then always stop the service.
+      - name: brew services smoke test
+        run: |
+          agentic token > /dev/null
+          brew services start agentic
+          trap 'brew services stop agentic || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8471/api/v1/health; then
+              echo; echo "service healthy"; exit 0
+            fi
+            sleep 1
+          done
+          echo "service did not become healthy; logs:"
+          tail -n 50 "$(brew --prefix)/var/log/agentic.log" \
+                     "$(brew --prefix)/var/log/agentic-error.log" || true
+          exit 1
 
   android:
     name: Android
@@ -90,3 +161,15 @@ jobs:
       # can fail the build on lint errors — that is intentional.
       - name: Test, lint and assemble debug APK
         run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
+      # Release/R8 build. There is no signing config, so this produces
+      # an unsigned APK: it proves R8 minification + resource shrinking
+      # (and lintVitalRelease) succeed, not that a shippable signed APK
+      # exists. Nothing is uploaded.
+      - name: Assemble release APK (R8, unsigned)
+        run: ./gradlew --no-daemon assembleRelease
+      # Instrumented tests: there is no androidTest source set yet, so
+      # this currently only proves the androidTest compile classpath
+      # resolves; it starts compiling real tests the moment any are
+      # added. It does not run them (no emulator in CI).
+      - name: Compile instrumented tests
+        run: ./gradlew --no-daemon compileDebugAndroidTestKotlin

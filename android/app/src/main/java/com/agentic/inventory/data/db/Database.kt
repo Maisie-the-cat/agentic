@@ -143,6 +143,12 @@ interface ItemDao {
     @Query("SELECT * FROM items WHERE barcode = :code COLLATE NOCASE OR isbn = :code COLLATE NOCASE LIMIT 1")
     suspend fun findByCode(code: String): ItemEntity?
 
+    @Query("SELECT * FROM items")
+    suspend fun allOnce(): List<ItemEntity>
+
+    @Query("DELETE FROM items WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<ItemEntity>)
 
@@ -162,10 +168,21 @@ interface ItemDao {
     @Query("DELETE FROM items")
     suspend fun clear()
 
+    /**
+     * Replace the cache contents with [items] in one transaction,
+     * writing only rows that actually changed (no clear+reinsert of an
+     * unchanged library on every sync: fewer writes, no UI flicker from
+     * rows briefly disappearing).
+     */
     @Transaction
     suspend fun replaceAll(items: List<ItemEntity>) {
-        clear()
-        upsertAll(items)
+        val existing = allOnce().associateBy { it.id }
+        val incomingIds = items.mapTo(HashSet()) { it.id }
+        val removed = existing.keys.filter { it !in incomingIds }
+        // Chunk IN (...) lists well under SQLite's variable limit.
+        removed.chunked(400).forEach { deleteByIds(it) }
+        val changed = items.filter { existing[it.id] != it }
+        if (changed.isNotEmpty()) upsertAll(changed)
     }
 }
 
@@ -173,6 +190,12 @@ interface ItemDao {
 interface CategoryDao {
     @Query("SELECT * FROM categories ORDER BY name COLLATE NOCASE ASC")
     fun observeAll(): Flow<List<CategoryEntity>>
+
+    @Query("SELECT * FROM categories")
+    suspend fun allOnce(): List<CategoryEntity>
+
+    @Query("DELETE FROM categories WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<CategoryEntity>)
@@ -186,10 +209,21 @@ interface CategoryDao {
     @Query("DELETE FROM categories")
     suspend fun clear()
 
+    /**
+     * Replace the cache contents with [items] in one transaction,
+     * writing only rows that actually changed (no clear+reinsert of an
+     * unchanged library on every sync: fewer writes, no UI flicker from
+     * rows briefly disappearing).
+     */
     @Transaction
     suspend fun replaceAll(items: List<CategoryEntity>) {
-        clear()
-        upsertAll(items)
+        val existing = allOnce().associateBy { it.id }
+        val incomingIds = items.mapTo(HashSet()) { it.id }
+        val removed = existing.keys.filter { it !in incomingIds }
+        // Chunk IN (...) lists well under SQLite's variable limit.
+        removed.chunked(400).forEach { deleteByIds(it) }
+        val changed = items.filter { existing[it.id] != it }
+        if (changed.isNotEmpty()) upsertAll(changed)
     }
 }
 
@@ -197,6 +231,12 @@ interface CategoryDao {
 interface LocationDao {
     @Query("SELECT * FROM locations ORDER BY name COLLATE NOCASE ASC")
     fun observeAll(): Flow<List<LocationEntity>>
+
+    @Query("SELECT * FROM locations")
+    suspend fun allOnce(): List<LocationEntity>
+
+    @Query("DELETE FROM locations WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<LocationEntity>)
@@ -214,10 +254,21 @@ interface LocationDao {
     @Query("DELETE FROM locations")
     suspend fun clear()
 
+    /**
+     * Replace the cache contents with [items] in one transaction,
+     * writing only rows that actually changed (no clear+reinsert of an
+     * unchanged library on every sync: fewer writes, no UI flicker from
+     * rows briefly disappearing).
+     */
     @Transaction
     suspend fun replaceAll(items: List<LocationEntity>) {
-        clear()
-        upsertAll(items)
+        val existing = allOnce().associateBy { it.id }
+        val incomingIds = items.mapTo(HashSet()) { it.id }
+        val removed = existing.keys.filter { it !in incomingIds }
+        // Chunk IN (...) lists well under SQLite's variable limit.
+        removed.chunked(400).forEach { deleteByIds(it) }
+        val changed = items.filter { existing[it.id] != it }
+        if (changed.isNotEmpty()) upsertAll(changed)
     }
 }
 

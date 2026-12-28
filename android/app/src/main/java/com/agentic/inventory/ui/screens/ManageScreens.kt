@@ -2,7 +2,6 @@ package com.agentic.inventory.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -73,6 +72,7 @@ fun CategoriesScreen(viewModel: ManageViewModel, onBack: () -> Unit) {
     var pendingDelete by remember { mutableStateOf<Pair<Long, String>?>(null) }
     var renaming by remember { mutableStateOf<Pair<Long, String>?>(null) }
     val busy by viewModel.busy.collectAsStateWithLifecycle()
+    androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.clearMessage() }
 
     Scaffold(
         topBar = {
@@ -249,8 +249,11 @@ fun CategoriesScreen(viewModel: ManageViewModel, onBack: () -> Unit) {
                 TextButton(
                     enabled = name.isNotBlank() && !busy,
                     onClick = {
-                        val color = categories.firstOrNull { it.id == id }?.color
-                        viewModel.renameCategory(id, name, color)
+                        val existing = categories.firstOrNull { it.id == id }
+                        // Preserve icon + colour: rename replaces the row.
+                        viewModel.renameCategory(
+                            id, name, existing?.color, existing?.icon,
+                        )
                         renaming = null
                     },
                 ) { Text("Save") }

@@ -1,5 +1,7 @@
 package com.agentic.inventory.ui.screens
 
+import com.agentic.inventory.ui.icons.AppIcons
+
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -11,8 +13,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -43,12 +44,16 @@ fun SetupScreen(
     viewModel: SettingsViewModel,
     initialUrl: String,
     initialToken: String,
-    message: String?,
-    busy: Boolean,
     onDone: () -> Unit,
 ) {
     var url by rememberSaveable(initialUrl) { mutableStateOf(initialUrl) }
-    var token by rememberSaveable(initialToken) { mutableStateOf(initialToken) }
+    // The token is deliberately NOT rememberSaveable: saved instance
+    // state is written to disk by the system, and a plaintext token
+    // must not land there. Rotation loses a typed-but-unsaved token;
+    // that is the right trade.
+    var token by remember(initialToken) { mutableStateOf(initialToken) }
+    val message by viewModel.message.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
     val urlValid = url.isBlank() || normaliseBaseUrl(url) != null
 
     Column(
@@ -59,7 +64,7 @@ fun SetupScreen(
     ) {
         Spacer(Modifier.height(Spacing.xxl))
         Icon(
-            Icons.AutoMirrored.Filled.MenuBook,
+            AppIcons.MenuBook,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(56.dp),

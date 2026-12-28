@@ -96,9 +96,16 @@ func TestAuthRateLimitAndHeaders(t *testing.T) {
 	for i := 0; i < authFailLimit; i++ {
 		do(t, ts, "GET", "/api/v1/items", "wrong", nil)
 	}
-	status, hdr, data := doHeaders(t, ts, "GET", "/api/v1/items", authHeaders(), nil)
+	// Further failures are rate limited, but a valid token from the
+	// same IP is never locked out by somebody else's failures.
+	status, hdr, data := doHeaders(t, ts, "GET", "/api/v1/items",
+		map[string]string{"Authorization": "Bearer wrong"}, nil)
 	if status != 429 || hdr.Get("Retry-After") == "" || !strings.Contains(string(data), "rate_limited") {
 		t.Fatalf("expected 429 after %d failures: %d %s", authFailLimit, status, data)
+	}
+	status, _, _ = doHeaders(t, ts, "GET", "/api/v1/items", authHeaders(), nil)
+	if status != 200 {
+		t.Fatalf("valid token locked out by limiter: %d", status)
 	}
 }
 

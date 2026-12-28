@@ -18,8 +18,11 @@ import com.agentic.inventory.data.dto.TagCreateDto
 import com.agentic.inventory.data.dto.TagDto
 import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -29,6 +32,7 @@ import retrofit2.Retrofit
 import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
+import retrofit2.http.Header
 import retrofit2.http.Multipart
 import retrofit2.http.POST
 import retrofit2.http.PUT
@@ -59,7 +63,10 @@ interface InventoryApi {
     ): ItemListDto
 
     @POST("items")
-    suspend fun createItem(@Body body: ItemUpsertDto): ItemDto
+    suspend fun createItem(
+        @Body body: ItemUpsertDto,
+        @Header("Idempotency-Key") idempotencyKey: String? = null,
+    ): ItemDto
 
     @GET("items/{id}")
     suspend fun item(@Path("id") id: Long): ItemDto
@@ -73,7 +80,11 @@ interface InventoryApi {
     /** Multipart field name is "file" (docs/API.md). JPEG/PNG/GIF/WebP, 10 MB max. */
     @Multipart
     @POST("items/{id}/photos")
-    suspend fun uploadPhoto(@Path("id") id: Long, @Part file: MultipartBody.Part): PhotoDto
+    suspend fun uploadPhoto(
+        @Path("id") id: Long,
+        @Part file: MultipartBody.Part,
+        @Header("Idempotency-Key") idempotencyKey: String? = null,
+    ): PhotoDto
 
     @DELETE("photos/{id}")
     suspend fun deletePhoto(@Path("id") id: Long)
@@ -82,7 +93,10 @@ interface InventoryApi {
     suspend fun categories(): List<CategoryDto>
 
     @POST("categories")
-    suspend fun createCategory(@Body body: CategoryUpsertDto): CategoryDto
+    suspend fun createCategory(
+        @Body body: CategoryUpsertDto,
+        @Header("Idempotency-Key") idempotencyKey: String? = null,
+    ): CategoryDto
 
     @PUT("categories/{id}")
     suspend fun updateCategory(@Path("id") id: Long, @Body body: CategoryUpsertDto): CategoryDto
@@ -98,7 +112,10 @@ interface InventoryApi {
     suspend fun locations(): List<LocationDto>
 
     @POST("locations")
-    suspend fun createLocation(@Body body: LocationUpsertDto): LocationDto
+    suspend fun createLocation(
+        @Body body: LocationUpsertDto,
+        @Header("Idempotency-Key") idempotencyKey: String? = null,
+    ): LocationDto
 
     @PUT("locations/{id}")
     suspend fun updateLocation(@Path("id") id: Long, @Body body: LocationUpsertDto): LocationDto
@@ -114,19 +131,30 @@ interface InventoryApi {
     suspend fun tags(): List<TagDto>
 
     @POST("tags")
-    suspend fun createTag(@Body body: TagCreateDto): TagDto
+    suspend fun createTag(
+        @Body body: TagCreateDto,
+        @Header("Idempotency-Key") idempotencyKey: String? = null,
+    ): TagDto
 
     @DELETE("tags/{id}")
     suspend fun deleteTag(@Path("id") id: Long)
 
     @POST("items/{id}/loan")
-    suspend fun loanItem(@Path("id") id: Long, @Body body: LoanCreateDto): LoanDto
+    suspend fun loanItem(
+        @Path("id") id: Long,
+        @Body body: LoanCreateDto,
+        @Header("Idempotency-Key") idempotencyKey: String? = null,
+    ): LoanDto
 
     @POST("loans/{id}/return")
     suspend fun returnLoan(@Path("id") id: Long): LoanDto
 
     @GET("loans")
-    suspend fun loans(@Query("active") active: Boolean? = null): List<LoanDto>
+    suspend fun loans(
+        @Query("active") active: Boolean? = null,
+        @Query("limit") limit: Int? = null,
+        @Query("offset") offset: Int? = null,
+    ): List<LoanDto>
 
     @GET("stats")
     suspend fun stats(): StatsDto
@@ -143,7 +171,20 @@ interface InventoryApi {
  * query/fragment and any other path, which would otherwise silently send
  * the token to an unexpected place or produce a broken base URL.
  */
+// Parsing is on hot paths (every photo URL, every recomposition that
+// checks isConfigured); cache results, bounded so typed garbage in the
+// settings field cannot grow it without limit. "" caches a null result.
+private val baseUrlCache = ConcurrentHashMap<String, String>()
+
 fun normaliseBaseUrl(raw: String): String? {
+    baseUrlCache[raw]?.let { return it.ifEmpty { null } }
+    val result = normaliseBaseUrlUncached(raw)
+    if (baseUrlCache.size > 64) baseUrlCache.clear()
+    baseUrlCache[raw] = result ?: ""
+    return result
+}
+
+private fun normaliseBaseUrlUncached(raw: String): String? {
     var s = raw.trim()
     if (s.isEmpty() || s.any { it.isWhitespace() }) return null
     if (!s.contains("://")) s = "http://$s"
@@ -168,6 +209,57 @@ fun photoUrl(serverBaseUrl: String, photoId: Long): String? {
 }
 
 /**
+ * One shared OkHttp base: every client in the app (API, Coil photos,
+ * ISBN lookup) is a newBuilder() of this, so they share the connection
+ * pool and dispatcher instead of each spinning up their own.
+ */
+val SharedHttpClient: OkHttpClient = OkHttpClient.Builder()
+    .connectTimeout(10, TimeUnit.SECONDS)
+    .readTimeout(30, TimeUnit.SECONDS)
+    .writeTimeout(60, TimeUnit.SECONDS) // photo uploads on slow Wi-Fi
+    .callTimeout(120, TimeUnit.SECONDS)
+    .build()
+
+/** "scheme://host:port" for [url]. */
+fun originOf(url: HttpUrl): String = "${url.scheme}://${url.host}:${url.port}"
+
+private data class OriginTag(val scheme: String, val host: String)
+
+/**
+ * Network interceptor enforcing two rules on *every* hop, redirects
+ * included (an application interceptor only sees the first request):
+ *
+ * 1. Cleartext HTTP is allowed only to [allowedHttpOrigin] — the exact
+ *    user-configured server origin — never app-wide. The platform
+ *    network-security config must permit cleartext in general because
+ *    the LAN address is user-typed and cannot be pinned in XML, so this
+ *    is where the scoping actually happens.
+ * 2. The Authorization header is stripped if a redirect leaves the
+ *    original host or downgrades https -> http, so the token can never
+ *    be forwarded somewhere weaker than where it was first sent.
+ *    (OkHttp already strips on cross-host redirects; the downgrade
+ *    case is the gap this closes.)
+ */
+fun guardedNetworkInterceptor(allowedHttpOrigin: () -> String?): Interceptor =
+    Interceptor { chain ->
+        var request = chain.request()
+        val url = request.url
+        if (url.scheme == "http" && originOf(url) != allowedHttpOrigin()) {
+            throw IOException(
+                "Blocked a cleartext HTTP request to ${url.host}: plain HTTP " +
+                    "is only allowed to your configured server."
+            )
+        }
+        val tag = request.tag(OriginTag::class.java)
+        if (tag != null && request.header("Authorization") != null &&
+            (url.host != tag.host || (tag.scheme == "https" && url.scheme == "http"))
+        ) {
+            request = request.newBuilder().removeHeader("Authorization").build()
+        }
+        chain.proceed(request)
+    }
+
+/**
  * Builds (and caches) a Retrofit instance for the currently configured
  * server + token. The server is user-configured, so the client must be
  * rebuildable at runtime when settings change.
@@ -175,57 +267,103 @@ fun photoUrl(serverBaseUrl: String, photoId: Long): String? {
 class ApiProvider(
     private val settings: suspend () -> ServerSettings,
 ) {
+    /** Base URL + token as one atomic snapshot: readers (Coil) must never
+     *  observe a new host paired with the previous server's token. */
+    data class Credentials(val baseUrl: String, val token: String)
+
+    @Volatile private var live: Credentials? = null
     @Volatile private var cachedKey: String? = null
     @Volatile private var cachedApi: InventoryApi? = null
 
     /** Latest token, also read by Coil's image loader interceptor. */
-    @Volatile var currentToken: String = ""
-        private set
+    val currentToken: String get() = live?.token ?: ""
 
     /** Normalised API base the token belongs to (Coil must not leak it). */
-    @Volatile var currentBaseUrl: String? = null
-        private set
+    val currentBaseUrl: String? get() = live?.baseUrl
 
-    /**
-     * True only for photo URLs on the configured server. Coil's interceptor
-     * uses this so the Bearer token is never attached to any other host.
-     */
-    fun isOwnPhotoUrl(url: String): Boolean {
-        val base = currentBaseUrl ?: return false
+    fun credentialsSnapshot(): Credentials? = live
+
+    /** Forget the live credentials (server changed): Coil immediately
+     *  stops attaching the old token anywhere. */
+    @Synchronized
+    fun invalidate() {
+        live = null
+        cachedKey = null
+        cachedApi = null
+    }
+
+    private fun isOwnPhotoUrl(creds: Credentials, url: String): Boolean {
         val parsed = url.toHttpUrlOrNull() ?: return false
-        val baseParsed = base.toHttpUrlOrNull() ?: return false
+        val baseParsed = creds.baseUrl.toHttpUrlOrNull() ?: return false
         return parsed.scheme == baseParsed.scheme &&
             parsed.host == baseParsed.host &&
             parsed.port == baseParsed.port &&
             parsed.encodedPath.startsWith("/api/v1/photos/")
     }
 
-    suspend fun api(): InventoryApi {
-        val s = settings()
-        return apiFor(s)
+    /**
+     * True only for photo URLs on the configured server. Coil's interceptor
+     * uses this so the Bearer token is never attached to any other host.
+     */
+    fun isOwnPhotoUrl(url: String): Boolean =
+        live?.let { isOwnPhotoUrl(it, url) } ?: false
+
+    /**
+     * "Bearer ..." for [url] if it is a photo on the configured server,
+     * else null. Host check and token come from the same snapshot.
+     */
+    fun photoAuthHeader(url: String): String? {
+        val creds = live ?: return null
+        if (creds.token.isBlank() || !isOwnPhotoUrl(creds, url)) return null
+        return "Bearer ${creds.token}"
     }
 
+    /** The cleartext origin Coil may use: the configured server, if http. */
+    fun allowedHttpOrigin(): String? =
+        live?.baseUrl?.toHttpUrlOrNull()
+            ?.takeIf { it.scheme == "http" }?.let { originOf(it) }
+
+    suspend fun api(): InventoryApi = apiFor(settings())
+
+    /** Live API for [s]: becomes the credentials Coil uses. */
     @Synchronized
-    fun apiFor(s: ServerSettings): InventoryApi {
+    fun apiFor(s: ServerSettings): InventoryApi = build(s, updateLive = true)
+
+    /**
+     * Isolated API for testing candidate settings: does NOT touch the
+     * live credentials or cache, so testing a different server/token
+     * cannot pollute the running app's auth (photos, sync) if the user
+     * then cancels out of Settings.
+     */
+    fun isolatedApiFor(s: ServerSettings): InventoryApi =
+        build(s, updateLive = false)
+
+    private fun build(s: ServerSettings, updateLive: Boolean): InventoryApi {
         val base = normaliseBaseUrl(s.baseUrl)
             ?: throw ApiException("No server configured. Add one in Settings.")
         val key = base + "|" + s.token
-        cachedApi?.let { if (cachedKey == key) return it }
-        currentToken = s.token
-        currentBaseUrl = base
-        val client = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS) // photo uploads on slow Wi-Fi
-            .callTimeout(120, TimeUnit.SECONDS)
+        if (updateLive) {
+            cachedApi?.let { if (cachedKey == key) return it }
+            live = Credentials(base, s.token)
+        }
+        val baseUrl = base.toHttpUrlOrNull()
+        val allowedHttp = baseUrl?.takeIf { it.scheme == "http" }
+            ?.let { originOf(it) }
+        val client = SharedHttpClient.newBuilder()
             .addInterceptor { chain ->
-                val builder = chain.request().newBuilder()
+                val original = chain.request()
+                val builder = original.newBuilder()
                     .header("Accept", "application/json")
+                    .tag(
+                        OriginTag::class.java,
+                        OriginTag(original.url.scheme, original.url.host),
+                    )
                 if (s.token.isNotBlank()) {
                     builder.header("Authorization", "Bearer ${s.token}")
                 }
                 chain.proceed(builder.build())
             }
+            .addNetworkInterceptor(guardedNetworkInterceptor { allowedHttp })
             .build()
         val api = Retrofit.Builder()
             .baseUrl(base)
@@ -233,8 +371,10 @@ class ApiProvider(
             .addConverterFactory(ApiJson.asConverterFactory("application/json".toMediaType()))
             .build()
             .create(InventoryApi::class.java)
-        cachedKey = key
-        cachedApi = api
+        if (updateLive) {
+            cachedKey = key
+            cachedApi = api
+        }
         return api
     }
 }

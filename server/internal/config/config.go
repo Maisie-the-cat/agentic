@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,6 +19,10 @@ type Config struct {
 	Addr     string
 	DataDir  string
 	TokenEnv string // AGENTIC_TOKEN override; empty means use stored hash
+	// TrustedProxies is the raw AGENTIC_TRUSTED_PROXIES / --trusted-proxies
+	// value: comma-separated IPs/CIDRs whose X-Forwarded-For may be
+	// believed for auth rate limiting. Empty trusts nobody.
+	TrustedProxies string
 }
 
 // DefaultDataDir returns the per-OS data directory.
@@ -42,7 +47,8 @@ func DefaultDataDir() string {
 	}
 }
 
-// FromEnv applies AGENTIC_ADDR, AGENTIC_DATA_DIR and AGENTIC_TOKEN on
+// FromEnv applies AGENTIC_ADDR, AGENTIC_DATA_DIR, AGENTIC_TOKEN and
+// AGENTIC_TRUSTED_PROXIES on
 // top of the defaults. Command-line flags override these in turn.
 func FromEnv() Config {
 	cfg := Config{
@@ -56,6 +62,7 @@ func FromEnv() Config {
 	if v := strings.TrimSpace(os.Getenv("AGENTIC_DATA_DIR")); v != "" {
 		cfg.DataDir = v
 	}
+	cfg.TrustedProxies = strings.TrimSpace(os.Getenv("AGENTIC_TRUSTED_PROXIES"))
 	return cfg
 }
 
@@ -91,4 +98,32 @@ func (c Config) AddrIsLoopback() bool {
 // short enough to guess. Generated tokens are 48 hex characters.
 func (c Config) TokenEnvWeak() bool {
 	return c.TokenEnv != "" && len(c.TokenEnv) < 16
+}
+
+// ParseTrustedProxies parses a comma-separated list of proxy IPs or
+// CIDRs (e.g. "127.0.0.1,10.0.0.0/8,::1"). Only when the immediate
+// peer is in this list may X-Forwarded-For be believed; see the API
+// package's clientIP. Empty input means no trusted proxies.
+func ParseTrustedProxies(s string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if strings.Contains(part, "/") {
+			p, err := netip.ParsePrefix(part)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy %q: %w", part, err)
+			}
+			out = append(out, p.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy %q: %w", part, err)
+		}
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
 }

@@ -1,5 +1,7 @@
 package com.agentic.inventory.ui.screens
 
+import com.agentic.inventory.ui.icons.AppIcons
+
 import android.content.Intent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,11 +16,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Category
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -65,10 +63,13 @@ fun SettingsScreen(
     val message by viewModel.message.collectAsStateWithLifecycle()
     val busy by viewModel.busy.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.clearMessage() }
 
     var url by rememberSaveable(settings.baseUrl) { mutableStateOf(settings.baseUrl) }
-    var token by rememberSaveable(settings.token) { mutableStateOf(settings.token) }
-    var tokenVisible by rememberSaveable { mutableStateOf(false) }
+    // Not rememberSaveable: saved instance state hits disk, and the
+    // plaintext token must not. (URL is not secret and stays saveable.)
+    var token by remember(settings.token) { mutableStateOf(settings.token) }
+    var tokenVisible by remember { mutableStateOf(false) }
     val urlValid = url.isBlank() || normaliseBaseUrl(url) != null
 
     fun shareExport(file: File) {
@@ -130,9 +131,9 @@ fun SettingsScreen(
                     IconButton(onClick = { tokenVisible = !tokenVisible }) {
                         Icon(
                             if (tokenVisible) {
-                                Icons.Filled.VisibilityOff
+                                AppIcons.VisibilityOff
                             } else {
-                                Icons.Filled.Visibility
+                                AppIcons.Visibility
                             },
                             contentDescription = if (tokenVisible) {
                                 "Hide token"
@@ -209,7 +210,7 @@ fun SettingsScreen(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth().height(56.dp),
             ) {
-                Icon(Icons.Filled.Category, contentDescription = null)
+                Icon(AppIcons.Category, contentDescription = null)
                 Spacer(Modifier.size(Spacing.sm))
                 Text("Categories")
             }
@@ -238,7 +239,7 @@ fun SettingsScreen(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(1f).height(52.dp),
                 ) {
-                    Icon(Icons.Filled.Download, contentDescription = null)
+                    Icon(AppIcons.Download, contentDescription = null)
                     Spacer(Modifier.size(Spacing.sm))
                     Text("JSON")
                 }
@@ -249,7 +250,7 @@ fun SettingsScreen(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(1f).height(52.dp),
                 ) {
-                    Icon(Icons.Filled.Download, contentDescription = null)
+                    Icon(AppIcons.Download, contentDescription = null)
                     Spacer(Modifier.size(Spacing.sm))
                     Text("CSV")
                 }

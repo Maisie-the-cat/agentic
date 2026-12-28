@@ -6,7 +6,9 @@ import com.agentic.inventory.data.dto.ApiJson
 import com.agentic.inventory.data.dto.ErrorEnvelopeDto
 import com.agentic.inventory.data.dto.ItemDto
 import com.agentic.inventory.data.dto.ItemListDto
+import com.agentic.inventory.data.dto.HealthDto
 import com.agentic.inventory.data.dto.ItemUpsertDto
+import com.agentic.inventory.data.dto.LoanCreateDto
 import com.agentic.inventory.data.dto.StatsDto
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
@@ -72,6 +74,24 @@ class DtoTest {
         assertTrue(encoded.contains("\"category_id\":1"))
         assertTrue(encoded.contains("\"purchase_price_cents\":899"))
         assertTrue(!encoded.contains("creator"))
+    }
+
+    @Test
+    fun `strict json bodies carry no unknown fields`() {
+        // Server rejects unknown fields: item PUT must not send id,
+        // loan create must not send item_id.
+        val item = ApiJson.encodeToString(ItemUpsertDto(title = "Dune"))
+        assertTrue(!item.contains("\"id\""))
+        val loan = ApiJson.encodeToString(LoanCreateDto(borrower = "Alex"))
+        assertTrue(!loan.contains("item_id"))
+        assertTrue(loan.contains("\"borrower\":\"Alex\""))
+    }
+
+    @Test
+    fun `health parses without version`() {
+        val health = ApiJson.decodeFromString<HealthDto>("""{"status":"ok"}""")
+        assertEquals("ok", health.status)
+        assertNull(health.version)
     }
 
     @Test

@@ -73,14 +73,24 @@ fun StatsScreen(viewModel: StatsViewModel) {
         ) {
             if (fromCache) {
                 Text(
-                    "Server unreachable — these numbers come from the last synced " +
-                        "library on this phone.",
+                    "Server unreachable" +
+                        (error?.let { " ($it)" } ?: "") +
+                        " — these numbers come from the last synced " +
+                        "library on this phone and may be out of date.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(Spacing.md))
-            } else if (error != null && stats == null) {
-                Text(error!!, color = MaterialTheme.colorScheme.error)
+            } else if (error != null) {
+                Text(
+                    if (stats == null) {
+                        "Couldn't load stats: ${error!!}"
+                    } else {
+                        "Couldn't refresh stats (${error!!}) — showing " +
+                            "the last loaded numbers."
+                    },
+                    color = MaterialTheme.colorScheme.error,
+                )
                 Spacer(Modifier.height(Spacing.md))
             }
 

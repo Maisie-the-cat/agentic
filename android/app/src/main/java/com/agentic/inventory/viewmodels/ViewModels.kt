@@ -24,7 +24,16 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -41,6 +50,34 @@ class AppContainer(
             override fun <VM : ViewModel> create(modelClass: Class<VM>): VM =
                 create(this@AppContainer) as VM
         }
+}
+
+/**
+ * Serial action queue: actions submitted while one is running are
+ * queued in order, never silently dropped (the old busy-guard dropped
+ * the action *and* its callback, e.g. a save tapped during an upload
+ * simply never happened). [busy] is true while anything is queued or
+ * running.
+ */
+class ActionQueue(private val scope: CoroutineScope) {
+    private val mutex = Mutex()
+    private val pending = AtomicInteger(0)
+    private val _busy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+
+    fun enqueue(block: suspend () -> Unit) {
+        pending.incrementAndGet()
+        _busy.value = true
+        scope.launch {
+            mutex.withLock {
+                try {
+                    block()
+                } finally {
+                    if (pending.decrementAndGet() == 0) _busy.value = false
+                }
+            }
+        }
+    }
 }
 
 enum class SortOrder(val label: String) {
@@ -73,25 +110,46 @@ class LibraryViewModel(private val repo: InventoryRepository) : ViewModel() {
     val locations: StateFlow<List<LocationDto>> =
         repo.locations.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    // Search text is debounced (typing shouldn't refilter the whole
+    // library per keystroke) and filtering runs off the main thread.
+    private val _query = MutableStateFlow("")
+    @OptIn(FlowPreview::class)
+    private val debouncedQuery = _query.debounce(250).distinctUntilChanged()
+
     val visibleItems: StateFlow<List<ItemDto>> =
-        combine(repo.items, _filter) { items, f -> filterAndSort(items, f) }
+        combine(repo.items, _filter, debouncedQuery) { items, f, q ->
+            filterAndSort(items, f.copy(query = q))
+        }.flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val totalCount: StateFlow<Int> =
         repo.items.map { it.size }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
-    fun setQuery(q: String) { _filter.update { it.copy(query = q) } }
+    fun setQuery(q: String) {
+        _filter.update { it.copy(query = q) }
+        _query.value = q
+    }
     fun setCategory(id: Long?) { _filter.update { it.copy(categoryId = id) } }
     fun setSort(s: SortOrder) { _filter.update { it.copy(sort = s) } }
     fun toggleGrid() { _filter.update { it.copy(grid = !it.grid) } }
     fun setLoanedOnly(v: Boolean) { _filter.update { it.copy(loanedOnly = v) } }
 
+    private var refreshQueued = false
+
     fun refresh() {
-        if (!_refreshing.compareAndSet(false, true)) return
+        // A refresh requested mid-sync queues one follow-up instead of
+        // being dropped (e.g. server settings changed during a sync).
+        if (!_refreshing.compareAndSet(false, true)) {
+            synchronized(this) { refreshQueued = true }
+            return
+        }
         viewModelScope.launch {
             try {
-                repo.sync()
+                do {
+                    synchronized(this@LibraryViewModel) { refreshQueued = false }
+                    repo.sync()
+                } while (synchronized(this@LibraryViewModel) { refreshQueued })
             } finally {
                 _refreshing.value = false
             }
@@ -156,8 +214,8 @@ class LibraryViewModel(private val repo: InventoryRepository) : ViewModel() {
 class ItemViewModel(private val repo: InventoryRepository) : ViewModel() {
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
-    private val _busy = MutableStateFlow(false)
-    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+    private val queue = ActionQueue(viewModelScope)
+    val busy: StateFlow<Boolean> = queue.busy
 
     val categories: StateFlow<List<CategoryDto>> =
         repo.categories.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -176,19 +234,18 @@ class ItemViewModel(private val repo: InventoryRepository) : ViewModel() {
         }
     }
 
-    fun refreshItem(id: Long) { viewModelScope.launch { repo.refreshItem(id) } }
+    fun refreshItem(id: Long, onResult: (Outcome<ItemDto>) -> Unit = {}) {
+        viewModelScope.launch { onResult(repo.refreshItem(id)) }
+    }
     fun clearMessage() { _message.value = null }
 
     private fun <T> run(onOk: (T) -> Unit = {}, block: suspend () -> Outcome<T>) {
-        if (!_busy.compareAndSet(false, true)) return // one write at a time
-        viewModelScope.launch {
-            try {
-                when (val r = block()) {
-                    is Outcome.Ok -> onOk(r.value)
-                    is Outcome.Err -> _message.value = r.message
-                }
-            } finally {
-                _busy.value = false
+        // Queued, not dropped, if another write is in flight; the
+        // callback always runs.
+        queue.enqueue {
+            when (val r = block()) {
+                is Outcome.Ok -> onOk(r.value)
+                is Outcome.Err -> _message.value = r.message
             }
         }
     }
@@ -311,24 +368,19 @@ class SettingsViewModel(
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
-    private val _busy = MutableStateFlow(false)
-    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+    private val queue = ActionQueue(viewModelScope)
+    val busy: StateFlow<Boolean> = queue.busy
 
     fun clearMessage() { _message.value = null }
 
     fun test(baseUrl: String, token: String, onResult: (Boolean) -> Unit = {}) {
-        if (!_busy.compareAndSet(false, true)) return
-        viewModelScope.launch {
-            try {
-                when (val r = repo.testConnection(ServerSettings(baseUrl, token))) {
-                    is Outcome.Ok -> {
-                        _message.value = "Connected — server says \"${r.value}\"."
-                        onResult(true)
-                    }
-                    is Outcome.Err -> { _message.value = r.message; onResult(false) }
+        queue.enqueue {
+            when (val r = repo.testConnection(ServerSettings(baseUrl, token))) {
+                is Outcome.Ok -> {
+                    _message.value = "Connected — server says \"${r.value}\"."
+                    onResult(true)
                 }
-            } finally {
-                _busy.value = false
+                is Outcome.Err -> { _message.value = r.message; onResult(false) }
             }
         }
     }
@@ -339,21 +391,21 @@ class SettingsViewModel(
         token: String,
         onSaved: (Boolean) -> Unit = {},
     ) {
-        if (!_busy.compareAndSet(false, true)) return
-        viewModelScope.launch {
+        queue.enqueue {
             var synced = false
-            try {
-                settingsRepo.saveServer(baseUrl, token)
-                when (val r = repo.sync()) {
-                    is Outcome.Ok -> {
-                        _message.value = "Saved and synced."
-                        synced = true
-                    }
-                    is Outcome.Err ->
-                        _message.value = "Saved, but sync failed: ${r.message}"
+            val changed = settingsRepo.saveServer(baseUrl, token)
+            if (changed) {
+                // Different server/account: the old library, cover
+                // choices and image caches must not show under it.
+                repo.onServerChanged()
+            }
+            when (val r = repo.sync()) {
+                is Outcome.Ok -> {
+                    _message.value = "Saved and synced."
+                    synced = true
                 }
-            } finally {
-                _busy.value = false
+                is Outcome.Err ->
+                    _message.value = "Saved, but sync failed: ${r.message}"
             }
             onSaved(synced)
         }
@@ -368,15 +420,10 @@ class SettingsViewModel(
     }
 
     fun export(format: String, onFile: (File) -> Unit) {
-        if (!_busy.compareAndSet(false, true)) return
-        viewModelScope.launch {
-            try {
-                when (val r = repo.export(format, exportDir)) {
-                    is Outcome.Ok -> onFile(r.value)
-                    is Outcome.Err -> _message.value = r.message
-                }
-            } finally {
-                _busy.value = false
+        queue.enqueue {
+            when (val r = repo.export(format, exportDir)) {
+                is Outcome.Ok -> onFile(r.value)
+                is Outcome.Err -> _message.value = r.message
             }
         }
     }
@@ -390,21 +437,16 @@ class ManageViewModel(private val repo: InventoryRepository) : ViewModel() {
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
-    private val _busy = MutableStateFlow(false)
-    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+    private val queue = ActionQueue(viewModelScope)
+    val busy: StateFlow<Boolean> = queue.busy
 
     fun clearMessage() { _message.value = null }
 
     private fun <T> run(onOk: (T) -> Unit = {}, block: suspend () -> Outcome<T>) {
-        if (!_busy.compareAndSet(false, true)) return
-        viewModelScope.launch {
-            try {
-                when (val r = block()) {
-                    is Outcome.Ok -> onOk(r.value)
-                    is Outcome.Err -> _message.value = r.message
-                }
-            } finally {
-                _busy.value = false
+        queue.enqueue {
+            when (val r = block()) {
+                is Outcome.Ok -> onOk(r.value)
+                is Outcome.Err -> _message.value = r.message
             }
         }
     }
@@ -416,10 +458,15 @@ class ManageViewModel(private val repo: InventoryRepository) : ViewModel() {
             )
         }
 
-    fun renameCategory(id: Long, name: String, color: String?) =
+    /** Rename preserves the existing icon (and colour): the upsert
+     *  replaces the whole row, so omitting icon would clear it. */
+    fun renameCategory(id: Long, name: String, color: String?, icon: String? = null) =
         run {
             repo.updateCategory(
-                id, CategoryUpsertDto(name.trim(), color = hexColorOrNull(color)),
+                id,
+                CategoryUpsertDto(
+                    name.trim(), icon = icon, color = hexColorOrNull(color),
+                ),
             )
         }
 
@@ -496,20 +543,29 @@ class ManageViewModel(private val repo: InventoryRepository) : ViewModel() {
 }
 
 class ScanViewModel(private val repo: InventoryRepository) : ViewModel() {
-    private val _busy = MutableStateFlow(false)
-    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+    private val queue = ActionQueue(viewModelScope)
+    val busy: StateFlow<Boolean> = queue.busy
+    private val inFlight = mutableSetOf<String>()
 
     /**
      * Look a scanned/typed code up. Err means "couldn't check" (offline /
      * server error) and must not be treated as "not in library".
+     * A repeat scan of a code already being checked is de-duplicated;
+     * a different code is queued, not dropped.
      */
-    fun lookup(code: String, onResult: (Outcome<ItemDto?>) -> Unit) {
-        if (!_busy.compareAndSet(false, true)) return
-        viewModelScope.launch {
+    fun lookup(
+        code: String,
+        format: String? = null,
+        onResult: (Outcome<ItemDto?>) -> Unit,
+    ) {
+        synchronized(inFlight) {
+            if (!inFlight.add(code)) return
+        }
+        queue.enqueue {
             try {
-                onResult(repo.findByCode(code))
+                onResult(repo.findByCode(code, format))
             } finally {
-                _busy.value = false
+                synchronized(inFlight) { inFlight.remove(code) }
             }
         }
     }

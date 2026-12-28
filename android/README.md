@@ -51,8 +51,12 @@ Compose + Material 3, minSdk 26, targetSdk 35.
   ≈30.1 MB, both ABIs, unminified), passes its 43 JVM
   unit tests, and passes Android lint with 0 errors / 47 warnings
   (newer dependency versions exist, and cleartext is permitted by
-  design — see below). `assembleRelease` (R8) was not re-verified in
-  that pass. No screen has been run on a physical phone or emulator
+  design — see below). CI now also builds `assembleRelease` (R8,
+  unsigned — no signing config) and compiles the instrumented-test
+  source set (`compileDebugAndroidTestKotlin`; there are no
+  `androidTest` sources yet, so nothing runs on an emulator). Until
+  those CI jobs have run green, the release build is still unverified,
+  and even then CI proves only that it builds, not that it runs. No screen has been run on a physical phone or emulator
   yet, so visual layout, camera scanning, the photo pager and Keystore
   behaviour on real hardware remain unverified until Samuel tries it.
 - **Writes need a connection.** Offline write queueing is a roadmap item and
@@ -132,7 +136,7 @@ since been checked against `docs/API.md` and the server source:
 
 ```sh
 ./gradlew :app:assembleDebug        # APK: app/build/outputs/apk/debug/
-./gradlew :app:assembleRelease      # R8-minified, resource-shrunk
+./gradlew :app:assembleRelease      # R8-minified, resource-shrunk (unsigned; also run in CI)
 ./gradlew :app:testDebugUnitTest    # unit tests
 ./gradlew :app:lintDebug            # lint (also run in CI)
 ./gradlew :app:installDebug         # install on a connected device
@@ -140,6 +144,11 @@ since been checked against `docs/API.md` and the server source:
 
 Requires JDK 17 and Android SDK platform 35 (build-tools 35.0.0). The
 Gradle wrapper (8.9) is included, so CI can use `./gradlew` directly.
+CI (`.github/workflows/ci.yml`) runs unit tests, lint, `assembleDebug`,
+`assembleRelease` (R8, unsigned) and `compileDebugAndroidTestKotlin`;
+CodeQL analyses the Kotlin via a manual-build job
+(`.github/workflows/codeql.yml`), and Dependabot watches the Gradle
+dependencies weekly. None of that substitutes for running on a device.
 
 ### Versions
 

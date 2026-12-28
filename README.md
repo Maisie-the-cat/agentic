@@ -76,9 +76,18 @@ agentic serve --addr 0.0.0.0:8471    # instead, for LAN access from the Android 
 ```
 
 Generate the token before starting the service: otherwise the server
-generates one on first start and prints it into the service log file in
-plain text.
-```
+generates one on first start and prints it into the service error log
+(`$(brew --prefix)/var/log/agentic-error.log`) in plain text.
+
+The service's bind address is configurable: it is `AGENTIC_ADDR`
+(default `127.0.0.1:8471`) in the generated launchd plist
+(`~/Library/LaunchAgents/homebrew.mxcl.agentic.plist`). Edit it there
+(e.g. to `0.0.0.0:8471` for LAN access) and `brew services restart
+agentic`; the plist is regenerated on reinstall/upgrade, so reapply
+the edit then. Service logs are
+`$(brew --prefix)/var/log/agentic.log` and `agentic-error.log`;
+launchd does not rotate them, so bound them with newsyslog or
+truncate them while stopped (see the formula caveats).
 
 Data lives in `~/Library/Application Support/agentic` on macOS
 (`~/.local/share/agentic` on Linux): `agentic.db` plus a `photos/` folder.
@@ -131,9 +140,38 @@ agentic backup ~/agentic.db              # database only
 ```
 
 Export in the app (Settings) or via `GET /api/v1/export?format=json|csv`.
-JSON import replaces the inventory transactionally; photo files are not
-embedded in JSON (use the tar backup for a complete copy). The database is
-plain SQLite — you are never locked in.
+The database is plain SQLite — you are never locked in.
+
+> **Warning — JSON import deletes your photos.** `POST /api/v1/import`
+> replaces the whole inventory transactionally, and because photo files
+> are not embedded in JSON, it clears all photo records **and deletes
+> the photo files from disk**. Take a tar backup first if you want the
+> photos back.
+
+Restore a backup (stop the server first):
+
+```sh
+brew services stop agentic           # or stop however you run it
+agentic restore ~/agentic-backup.tar.gz            # refuses if data exists
+agentic restore ~/agentic-backup.tar.gz --force    # replace existing data
+brew services start agentic
+```
+
+Upgrading note: this version migrates the database to schema v2 on
+first open (merging case-fold-duplicate category/tag names, clamping
+out-of-range prices). Old binaries refuse a v2 database, so take a
+backup before upgrading. `agentic backup` and `agentic token`
+require an existing data directory and create nothing if it is
+missing. Restore refuses home/root/symlinked/non-agentic
+directories even with `--force`, and a lock file prevents restoring
+while the server is running.
+
+The backup is staged and validated before anything is moved. With
+`--force` the previous data directory is renamed aside to
+`<data-dir>.pre-restore-<timestamp>` — never deleted — so you can undo
+by moving it back. The API token from the backup applies after a
+restore (the token hash is in the database), so re-pair clients if it
+differs. `agentic backup` refuses to overwrite an existing file.
 
 ## Development
 
@@ -141,10 +179,23 @@ plain SQLite — you are never locked in.
 cd server && go vet ./... && go test ./...
 ```
 
-CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, `go test -race`,
-and Android unit tests + lint + `assembleDebug` (Gradle 8.9 / JDK 17,
-matching `android/gradle/libs.versions.toml`; Go version read from
-`server/go.mod`). Actions are pinned to full commit SHAs.
+CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, staticcheck,
+govulncheck and `go test -race` for the server; Android unit tests +
+lint + `assembleDebug`, the release/R8 build (`assembleRelease`,
+unsigned — no signing config, so it proves R8/resource shrinking, not
+a shippable APK) and instrumented-test compilation
+(`compileDebugAndroidTestKotlin`; no `androidTest` sources exist yet,
+so nothing runs on an emulator); and a macOS job that runs the server
+tests on macOS, taps the checkout, `brew install --HEAD`s the formula,
+runs `brew test` and smoke-tests `brew services`. CodeQL
+(`.github/workflows/codeql.yml`, Go + Kotlin, weekly too) and
+Dependabot (`.github/dependabot.yml`: gomod, Gradle, GitHub Actions)
+cover security/dependency updates. Gradle 8.9 / JDK 17, matching
+`android/gradle/libs.versions.toml`; Go version read from
+`server/go.mod`. Actions are pinned to full commit SHAs. The macOS job
+is deliberately not `continue-on-error` and should not be a required
+branch-protection check until it has a track record — GitHub macOS
+runners have been cancelled for this account before.
 
 ## Status and honesty
 
@@ -163,21 +214,25 @@ matching `android/gradle/libs.versions.toml`; Go version read from
 - **Android on a device.** Nothing has run on a physical phone or
   emulator: visual layout, camera scanning, photo gallery, Keystore
   behaviour on real hardware, and live ISBN lookup are all unproven.
-  `assembleRelease` (R8) was not run in the latest pass.
-- **Homebrew formula on a Mac.** No Mac/Homebrew (and no Ruby for even a
-  syntax check) was available; written to Homebrew conventions but
-  unproven. It is HEAD-only until a release is tagged with a real
-  sha256. The project is licensed under GPL-3.0 (see LICENSE).
-- **CI on GitHub** results were not readable at time of writing; the
-  workflow is updated (pinned actions, race tests, Android
-  tests/lint/assemble) but its first green run is still to be confirmed.
+  `assembleRelease` (R8) is now built in CI, but that proves only that
+  the unsigned release APK builds — not that it runs.
+- **Homebrew formula on a Mac.** Written to Homebrew conventions but
+  unproven on real hardware. CI now has a macOS job that installs the
+  formula `--HEAD` and smoke-tests `brew services`; until that job has
+  run green, treat the formula as untested. It is HEAD-only until a
+  release is tagged with a real sha256.
+- **CI on GitHub.** The workflows were expanded on 2026-12-28
+  (staticcheck, govulncheck, CodeQL, Dependabot, macOS/brew job,
+  Android release/R8 + instrumented-test compile); their first green
+  runs are still to be confirmed, and GitHub macOS runners have been
+  cancelled for this account before.
 - Offline *writes* on Android are not queued — browsing works offline from
   cache, changes need a connection. Deliberate and documented, not faked.
 
 ## Roadmap
 
-- Confirm CI green (especially the Android unit-test task); device
-  screenshots and on-device testing.
+- Confirm CI green (especially the Android unit-test task, the new
+  macOS/brew job and CodeQL); device screenshots and on-device testing.
 - Verify brew formula on macOS; tagged release with real sha256.
 - Offline write queue; mDNS discovery for pairing.
 
@@ -185,3 +240,9 @@ matching `android/gradle/libs.versions.toml`; Go version read from
 
 This project is licensed under the GNU General Public License v3.0
 (GPL-3.0) — see the [LICENSE](LICENSE) file for the full text.
+
+**Unresolved:** the Homebrew formula declares `GPL-3.0-only`, but
+whether the project is GPL-3.0-only or GPL-3.0-or-later has not been
+decided. The LICENSE file is the plain GPLv3 text, which does not by
+itself settle that question. Samuel to decide; until then the formula's
+`GPL-3.0-only` is a placeholder for that decision, not a settled fact.

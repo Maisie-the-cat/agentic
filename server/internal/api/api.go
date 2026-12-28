@@ -6,11 +6,13 @@ import (
 	"compress/gzip"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -19,6 +21,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -50,6 +53,15 @@ type Server struct {
 	Version  string
 	EnvToken string // AGENTIC_TOKEN; if set it overrides the stored hash
 	Log      *slog.Logger
+	// TrustedProxies lists immediate peers whose X-Forwarded-For may
+	// be believed when identifying a client for auth rate limiting.
+	// Empty (the default) trusts nobody: X-Forwarded-For is ignored
+	// because any direct client could spoof it. Only configure this
+	// when a reverse proxy that appends to (or overwrites)
+	// X-Forwarded-For is the only way to reach the server; a proxy
+	// that passes a client-supplied header through unchanged would
+	// let clients evade the limiter by forging addresses.
+	TrustedProxies []netip.Prefix
 
 	mu      sync.Mutex
 	limiter *authLimiter
@@ -66,11 +78,21 @@ type authLimiter struct {
 const (
 	authFailLimit  = 30
 	authFailWindow = time.Minute
+	// Hard bound on tracked addresses. Under address churn (or a
+	// spoofed-source flood) the map must not grow without limit:
+	// expired entries are evicted first, then the entry whose most
+	// recent failure is oldest.
+	authLimiterMaxEntries = 4096
 )
 
 func (l *authLimiter) limited(ip string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// Checking must not create an entry, or every distinct source
+	// address (including successful clients) would grow the map.
+	if _, ok := l.failures[ip]; !ok {
+		return false
+	}
 	l.prune(ip, now)
 	return len(l.failures[ip]) >= authFailLimit
 }
@@ -78,16 +100,41 @@ func (l *authLimiter) limited(ip string, now time.Time) bool {
 func (l *authLimiter) recordFailure(ip string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.failures) > 4096 { // bound memory under address churn
-		for k := range l.failures {
-			l.prune(k, now)
-			if len(l.failures[k]) == 0 {
-				delete(l.failures, k)
-			}
-		}
+	if _, ok := l.failures[ip]; !ok && len(l.failures) >= authLimiterMaxEntries {
+		l.evictLocked(now)
 	}
 	l.prune(ip, now)
-	l.failures[ip] = append(l.failures[ip], now)
+	if len(l.failures[ip]) < authFailLimit {
+		l.failures[ip] = append(l.failures[ip], now)
+	}
+}
+
+// evictLocked makes room for a new entry: expired entries first,
+// then the entry with the oldest most-recent failure.
+func (l *authLimiter) evictLocked(now time.Time) {
+	for k := range l.failures {
+		l.prune(k, now)
+		if len(l.failures[k]) == 0 {
+			delete(l.failures, k)
+		}
+	}
+	for len(l.failures) >= authLimiterMaxEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for k, ts := range l.failures {
+			if len(ts) == 0 {
+				oldestKey = k
+				break
+			}
+			if last := ts[len(ts)-1]; oldestKey == "" || last.Before(oldest) {
+				oldestKey, oldest = k, last
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(l.failures, oldestKey)
+	}
 }
 
 func (l *authLimiter) recordSuccess(ip string) {
@@ -104,6 +151,10 @@ func (l *authLimiter) prune(ip string, now time.Time) {
 			kept = append(kept, t)
 		}
 	}
+	if len(kept) == 0 {
+		delete(l.failures, ip)
+		return
+	}
 	l.failures[ip] = kept
 }
 
@@ -116,14 +167,61 @@ func (s *Server) authLimiter() *authLimiter {
 	return s.limiter
 }
 
-func clientIP(r *http.Request) string {
-	// X-Forwarded-For is deliberately ignored: there is no trusted
-	// proxy in front of this server, so it would be spoofable.
+// clientIP identifies the client for auth rate limiting. The
+// immediate peer is used unless it is a configured trusted proxy,
+// in which case X-Forwarded-For is walked right-to-left skipping
+// trusted hops and the first untrusted address is the client (the
+// address the outermost trusted proxy actually saw; entries a
+// client prepends itself are further left and never reached).
+// Without a trusted proxy, X-Forwarded-For is ignored entirely:
+// there is no proxy in front of this server by default, so the
+// header would be spoofable. Behind a shared NAT/proxy many users
+// share one address, which is why the limiter is only consulted
+// after authentication fails (see middleware): a valid token is
+// never locked out by somebody else's failures from the same IP.
+func (s *Server) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
 	}
-	return host
+	peer, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	peer = peer.Unmap()
+	if !s.isTrustedProxy(peer) {
+		return peer.String()
+	}
+	xff := r.Header.Get("X-Forwarded-For")
+	if xff == "" {
+		return peer.String()
+	}
+	parts := strings.Split(xff, ",")
+	if len(parts) > 32 {
+		parts = parts[len(parts)-32:]
+	}
+	for i := len(parts) - 1; i >= 0; i-- {
+		addr, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+		if err != nil {
+			// A malformed hop breaks the chain of trust; fall back
+			// to the peer rather than believing anything left of it.
+			return peer.String()
+		}
+		addr = addr.Unmap()
+		if !s.isTrustedProxy(addr) {
+			return addr.String()
+		}
+	}
+	return peer.String()
+}
+
+func (s *Server) isTrustedProxy(addr netip.Addr) bool {
+	for _, p := range s.TrustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) logger() *slog.Logger {
@@ -245,6 +343,72 @@ func (w *statusWriter) finish() {
 
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// Flush lets streaming responses (export) push data incrementally
+// instead of buffering the whole body in the gzip writer.
+func (w *statusWriter) Flush() {
+	if !w.decided {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.gz != nil {
+		_ = w.gz.Flush()
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// ReadFrom preserves the sendfile fast path for photo downloads:
+// without it, wrapping the ResponseWriter would force every photo
+// through a userspace copy. When gzipping, fall back to Write.
+func (w *statusWriter) ReadFrom(src io.Reader) (int64, error) {
+	if !w.decided {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.gz == nil {
+		if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+			n, err := rf.ReadFrom(src)
+			w.bytes += int(n)
+			return n, err
+		}
+	}
+	n, err := io.Copy(struct{ io.Writer }{w}, src)
+	return n, err
+}
+
+// acceptsGzip parses Accept-Encoding properly, including q-values:
+// "gzip;q=0" means the client refuses gzip and must not be sent it
+// (the previous substring check gzipped anyway). An explicit gzip
+// entry wins over "*".
+func acceptsGzip(header string) bool {
+	star := false
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, params, _ := strings.Cut(part, ";")
+		name = strings.ToLower(strings.TrimSpace(name))
+		q := 1.0
+		for _, param := range strings.Split(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+					q = parsed
+				} else {
+					q = 0
+				}
+			}
+		}
+		switch name {
+		case "gzip":
+			return q > 0
+		case "*":
+			star = q > 0
+		}
+	}
+	return star
+}
+
 func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -259,7 +423,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		h.Set("X-Request-Id", reqID)
 		// No CORS headers: the intended client is native, not a browser.
 		sw := &statusWriter{ResponseWriter: w,
-			gzipOK: r.Method != http.MethodHead && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")}
+			gzipOK: r.Method != http.MethodHead && acceptsGzip(r.Header.Get("Accept-Encoding"))}
 		if sw.gzipOK {
 			h.Add("Vary", "Accept-Encoding")
 		}
@@ -275,20 +439,24 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				"status", sw.status, "bytes", sw.bytes, "dur_ms", time.Since(start).Milliseconds())
 		}()
 		if r.URL.Path != "/api/v1/health" {
-			ip := clientIP(r)
-			limiter := s.authLimiter()
-			if limiter.limited(ip, start) {
-				sw.Header().Set("Retry-After", "60")
-				writeErr(sw, http.StatusTooManyRequests, "rate_limited", "too many failed authentication attempts; retry later")
-				return
-			}
+			// Authenticate first and consult the limiter only on
+			// failure: checking the limiter first locked out valid
+			// clients sharing an IP (NAT, reverse proxy) with an
+			// attacker guessing tokens.
 			ok, err := s.authorized(r)
 			if err != nil {
 				s.logger().Error("auth check failed", "err", err, "request_id", reqID)
 				writeErr(sw, http.StatusInternalServerError, "internal", "internal server error")
 				return
 			}
+			ip := s.clientIP(r)
+			limiter := s.authLimiter()
 			if !ok {
+				if limiter.limited(ip, time.Now()) {
+					sw.Header().Set("Retry-After", "60")
+					writeErr(sw, http.StatusTooManyRequests, "rate_limited", "too many failed authentication attempts; retry later")
+					return
+				}
 				limiter.recordFailure(ip, time.Now())
 				sw.Header().Set("WWW-Authenticate", `Bearer realm="agentic"`)
 				writeErr(sw, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
@@ -296,7 +464,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			}
 			limiter.recordSuccess(ip)
 		}
-		next.ServeHTTP(sw, r)
+		s.idempotency(next).ServeHTTP(sw, r)
 	})
 }
 
@@ -315,7 +483,7 @@ func (s *Server) authorized(r *http.Request) (bool, error) {
 	if s.EnvToken != "" {
 		return auth.Verify(token, auth.Hash(s.EnvToken)), nil
 	}
-	hash, err := db.GetSetting(s.DB, db.TokenHashKey)
+	hash, err := db.GetSettingContext(r.Context(), s.DB, db.TokenHashKey)
 	if err != nil {
 		return false, err
 	}
@@ -353,7 +521,15 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 func decodeJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
+	// Unknown fields are rejected, not ignored: a typo'd field name
+	// in a PUT (full replacement) or an import document must be a
+	// 400, not a silent wipe of the fields the client meant to set.
+	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
+		if err == io.EOF {
+			writeErr(w, http.StatusBadRequest, "bad_json", "request body must not be empty")
+			return false
+		}
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
@@ -379,9 +555,63 @@ func isFKErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "FOREIGN KEY constraint failed")
 }
 
-// querier is satisfied by *sql.DB and *sql.Tx.
+func isCheckErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "CHECK constraint failed")
+}
+
+// isConstraintErr reports whether err is a data problem (unique /
+// foreign-key / check constraint) as opposed to an infrastructure
+// failure. Constraint errors map to 400/409; everything else is a
+// 500 and must not be misreported to the client as bad input.
+func isConstraintErr(err error) bool {
+	return isUniqueErr(err) || isFKErr(err) || isCheckErr(err)
+}
+
+// querier is satisfied by *sql.DB, *sql.Tx and *sql.Conn. Every
+// query takes the request context so a disconnected client cancels
+// the database work instead of leaving it running.
 type querier interface {
-	QueryRow(query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// readSnapshot runs fn inside a single deferred read transaction so
+// multi-query reads (export, list, stats) observe one consistent
+// snapshot instead of a mix of states from concurrent writes. A
+// plain BEGIN (not the DSN's _txlock=immediate) is used on a
+// dedicated connection: in WAL mode a deferred read transaction
+// never blocks writers. fn must materialise what it needs before
+// returning if the caller writes the response afterwards, or stream
+// the response inside fn (export) to keep the snapshot.
+func (s *Server) readSnapshot(ctx context.Context, fn func(q querier) error) error {
+	conn, err := s.DB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if _, err := conn.ExecContext(context.Background(), `ROLLBACK`); err != nil {
+			// Never return a connection with unknown transaction
+			// state to the pool.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	if err := fn(conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func pathID(r *http.Request) (int64, bool) {
@@ -443,8 +673,14 @@ func validateItem(in *models.ItemInput) string {
 	if in.Rating != nil && (*in.Rating < 0 || *in.Rating > 5) {
 		return "rating must be between 0 and 5"
 	}
-	if in.PurchasePriceCents != nil && *in.PurchasePriceCents < 0 {
-		return "purchase_price_cents must be >= 0"
+	if in.PurchasePriceCents != nil && (*in.PurchasePriceCents < 0 || *in.PurchasePriceCents > db.MaxPriceCents) {
+		return fmt.Sprintf("purchase_price_cents must be between 0 and %d", db.MaxPriceCents)
+	}
+	if in.CategoryID != nil && *in.CategoryID <= 0 {
+		return "category_id must be a positive integer"
+	}
+	if in.LocationID != nil && *in.LocationID <= 0 {
+		return "location_id must be a positive integer"
 	}
 	if !validDate(in.PurchaseDate) {
 		return "purchase_date must be YYYY-MM-DD or RFC3339"
@@ -460,15 +696,42 @@ func validateItem(in *models.ItemInput) string {
 	return ""
 }
 
+// health is unauthenticated, so it reports only readiness, never
+// the server version. Readiness means the database answers a real
+// query against the expected schema, not merely that a connection
+// can be opened.
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	if err := s.DB.PingContext(ctx); err != nil {
-		s.logger().Error("health check: database unreachable", "err", err)
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error", "version": s.Version})
+	ready := func() error {
+		var version int
+		if err := s.DB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+			return err
+		}
+		if version != db.SchemaVersion {
+			return fmt.Errorf("schema version %d, want %d", version, db.SchemaVersion)
+		}
+		var n int
+		if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings`).Scan(&n); err != nil {
+			return err
+		}
+		if s.DataDir != "" {
+			info, err := os.Stat(filepath.Join(s.DataDir, "photos"))
+			if err != nil {
+				return err
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("photos path is not a directory")
+			}
+		}
+		return nil
+	}
+	if err := ready(); err != nil {
+		s.logger().Error("health check failed", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": s.Version})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 // --- items ---
@@ -513,13 +776,16 @@ func scanItem(row interface{ Scan(...any) error }) (*models.Item, error) {
 }
 
 // enrich fills tags, photo_ids and active_loan for one item.
-func (s *Server) enrich(it *models.Item) error {
-	return s.enrichBatch([]*models.Item{it})
+func (s *Server) enrich(ctx context.Context, q querier, it *models.Item) error {
+	return s.enrichBatch(ctx, q, []*models.Item{it})
 }
 
 // enrichBatch fills tags, photo_ids and active_loan for many items in
-// three queries total (not three per item).
-func (s *Server) enrichBatch(items []*models.Item) error {
+// three queries total (not three per item). q may be the DB, a write
+// transaction (create/update re-fetch before commit, so a concurrent
+// delete cannot turn a successful write into a 404/500) or a read
+// snapshot (list/export consistency).
+func (s *Server) enrichBatch(ctx context.Context, q querier, items []*models.Item) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -543,10 +809,10 @@ func (s *Server) enrichBatch(items []*models.Item) error {
 		return err
 	}
 
-	rows, err := s.DB.Query(`SELECT it.item_id, t.name FROM item_tags it
+	rows, err := q.QueryContext(ctx, `SELECT it.item_id, t.name FROM item_tags it
 		JOIN tags t ON t.id=it.tag_id
 		WHERE it.item_id IN (SELECT value FROM json_each(?))
-		ORDER BY it.item_id, t.name COLLATE NOCASE`, string(idsJSON))
+		ORDER BY it.item_id, t.name_fold`, string(idsJSON))
 	if err != nil {
 		return err
 	}
@@ -566,7 +832,7 @@ func (s *Server) enrichBatch(items []*models.Item) error {
 		return err
 	}
 
-	prows, err := s.DB.Query(`SELECT item_id, id FROM photos
+	prows, err := q.QueryContext(ctx, `SELECT item_id, id FROM photos
 		WHERE item_id IN (SELECT value FROM json_each(?))
 		ORDER BY item_id, id`, string(idsJSON))
 	if err != nil {
@@ -587,7 +853,7 @@ func (s *Server) enrichBatch(items []*models.Item) error {
 		return err
 	}
 
-	lrows, err := s.DB.Query(`SELECT loans.id,loans.item_id,items.title,loans.borrower,
+	lrows, err := q.QueryContext(ctx, `SELECT loans.id,loans.item_id,items.title,loans.borrower,
 		loans.loaned_at,loans.due_at,loans.returned_at,loans.notes
 		FROM loans JOIN items ON items.id=loans.item_id
 		WHERE loans.item_id IN (SELECT value FROM json_each(?))
@@ -618,15 +884,15 @@ func (s *Server) enrichBatch(items []*models.Item) error {
 	return lrows.Err()
 }
 
-func (s *Server) fetchItem(id int64) (*models.Item, error) {
-	it, err := scanItem(s.DB.QueryRow(`SELECT `+itemCols+itemFrom+` WHERE items.id=?`, id))
+func (s *Server) fetchItem(ctx context.Context, q querier, id int64) (*models.Item, error) {
+	it, err := scanItem(q.QueryRowContext(ctx, `SELECT `+itemCols+itemFrom+` WHERE items.id=?`, id))
 	if err == sql.ErrNoRows {
 		return nil, errNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := s.enrich(it); err != nil {
+	if err := s.enrich(ctx, q, it); err != nil {
 		return nil, err
 	}
 	return it, nil
@@ -671,8 +937,8 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 	}
 	if v := q.Get("tag"); v != "" {
 		where = append(where, `EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id
-			WHERE it.item_id=items.id AND t.name=? COLLATE NOCASE)`)
-		args = append(args, v)
+			WHERE it.item_id=items.id AND t.name_fold=?)`)
+		args = append(args, db.FoldName(strings.TrimSpace(v)))
 	}
 	if v := q.Get("loaned"); v != "" {
 		switch v {
@@ -717,33 +983,36 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 	if len(where) > 0 {
 		whereSQL = " WHERE " + strings.Join(where, " AND ")
 	}
+	// Count, page and enrichment in one read snapshot: total and
+	// items cannot disagree because of a concurrent write. The page
+	// is bounded (limit <= 500) and materialised before responding,
+	// so the snapshot is not held during the network write.
 	var total int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM items`+join+whereSQL, args...).Scan(&total); err != nil {
-		s.fail(w, err)
-		return
-	}
-	rows, err := s.DB.Query(`SELECT `+itemCols+itemFrom+join+whereSQL+
-		` ORDER BY `+order+` LIMIT ? OFFSET ?`, append(args, limit, offset)...)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
 	items := []*models.Item{}
-	for rows.Next() {
-		it, err := scanItem(rows)
-		if err != nil {
-			rows.Close()
-			s.fail(w, err)
-			return
+	err := s.readSnapshot(r.Context(), func(q querier) error {
+		if err := q.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM items`+join+whereSQL, args...).Scan(&total); err != nil {
+			return err
 		}
-		items = append(items, it)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		s.fail(w, err)
-		return
-	}
-	if err := s.enrichBatch(items); err != nil {
+		rows, err := q.QueryContext(r.Context(), `SELECT `+itemCols+itemFrom+join+whereSQL+
+			` ORDER BY `+order+` LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			it, err := scanItem(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			items = append(items, it)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return s.enrichBatch(r.Context(), q, items)
+	})
+	if err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -753,7 +1022,7 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 // checkRefs verifies category/location exist; returns error message
 // or "". Pass the transaction so the check and the write are atomic
 // against a concurrent category/location delete.
-func checkRefs(q querier, in *models.ItemInput) (string, error) {
+func checkRefs(ctx context.Context, q querier, in *models.ItemInput) (string, error) {
 	for _, ref := range []struct {
 		id    *int64
 		table string
@@ -763,7 +1032,7 @@ func checkRefs(q querier, in *models.ItemInput) (string, error) {
 			continue
 		}
 		var n int
-		if err := q.QueryRow(`SELECT COUNT(*) FROM `+ref.table+` WHERE id=?`, *ref.id).Scan(&n); err != nil {
+		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+ref.table+` WHERE id=?`, *ref.id).Scan(&n); err != nil {
 			return "", err
 		}
 		if n == 0 {
@@ -773,26 +1042,168 @@ func checkRefs(q querier, in *models.ItemInput) (string, error) {
 	return "", nil
 }
 
-func setTags(tx *sql.Tx, itemID int64, names []string) error {
-	if _, err := tx.Exec(`DELETE FROM item_tags WHERE item_id=?`, itemID); err != nil {
+// tagWriter sets an item's tags using prepared statements, so bulk
+// import does not re-prepare (or re-scan) per tag per item.
+type tagWriter struct {
+	ctx       context.Context
+	insertTag *sql.Stmt
+	selectTag *sql.Stmt
+	link      *sql.Stmt
+}
+
+func newTagWriter(ctx context.Context, tx *sql.Tx) (*tagWriter, error) {
+	tw := &tagWriter{ctx: ctx}
+	var err error
+	if tw.insertTag, err = tx.PrepareContext(ctx,
+		`INSERT INTO tags(name,name_fold) VALUES(?,?) ON CONFLICT(name_fold) DO NOTHING`); err != nil {
+		return nil, err
+	}
+	if tw.selectTag, err = tx.PrepareContext(ctx,
+		`SELECT id FROM tags WHERE name_fold=?`); err != nil {
+		tw.close()
+		return nil, err
+	}
+	if tw.link, err = tx.PrepareContext(ctx,
+		`INSERT OR IGNORE INTO item_tags(item_id,tag_id) VALUES(?,?)`); err != nil {
+		tw.close()
+		return nil, err
+	}
+	return tw, nil
+}
+
+func (tw *tagWriter) close() {
+	for _, stmt := range []*sql.Stmt{tw.insertTag, tw.selectTag, tw.link} {
+		if stmt != nil {
+			stmt.Close()
+		}
+	}
+}
+
+// set replaces itemID's tags with names (de-duplicated under the
+// same Unicode fold as the database uniqueness) and deletes tags
+// left orphaned by the replacement. Standalone tags created via
+// POST /tags or preserved by import are not touched unless they
+// were previously attached to this item.
+func (tw *tagWriter) set(tx *sql.Tx, itemID int64, names []string) error {
+	oldIDs, err := itemTagIDs(tw.ctx, tx, itemID)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(tw.ctx, `DELETE FROM item_tags WHERE item_id=?`, itemID); err != nil {
 		return err
 	}
 	seen := map[string]bool{}
 	for _, name := range names {
 		name = strings.TrimSpace(name)
-		key := strings.ToLower(name)
-		if seen[key] {
+		fold := db.FoldName(name)
+		if seen[fold] {
 			continue
 		}
-		seen[key] = true
-		if _, err := tx.Exec(`INSERT INTO tags(name) VALUES(?) ON CONFLICT(name) DO NOTHING`, name); err != nil {
+		seen[fold] = true
+		if _, err := tw.insertTag.ExecContext(tw.ctx, name, fold); err != nil {
 			return err
 		}
 		var tagID int64
-		if err := tx.QueryRow(`SELECT id FROM tags WHERE name=? COLLATE NOCASE`, name).Scan(&tagID); err != nil {
+		if err := tw.selectTag.QueryRowContext(tw.ctx, fold).Scan(&tagID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO item_tags(item_id,tag_id) VALUES(?,?)`, itemID, tagID); err != nil {
+		if _, err := tw.link.ExecContext(tw.ctx, itemID, tagID); err != nil {
+			return err
+		}
+	}
+	return deleteOrphanTags(tw.ctx, tx, oldIDs)
+}
+
+func itemTagIDs(ctx context.Context, q querier, itemID int64) ([]int64, error) {
+	rows, err := q.QueryContext(ctx, `SELECT tag_id FROM item_tags WHERE item_id=?`, itemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// deleteOrphanTags removes the given tags if no item uses them any
+// more. Only tags that just lost a reference are considered, so
+// deliberately-created unused tags survive.
+func deleteOrphanTags(ctx context.Context, tx *sql.Tx, tagIDs []int64) error {
+	for _, id := range tagIDs {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM tags WHERE id=? AND NOT EXISTS (SELECT 1 FROM item_tags WHERE tag_id=?)`,
+			id, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func setTags(ctx context.Context, tx *sql.Tx, itemID int64, names []string) error {
+	tw, err := newTagWriter(ctx, tx)
+	if err != nil {
+		return err
+	}
+	defer tw.close()
+	return tw.set(tx, itemID, names)
+}
+
+// nextUpdatedAt returns a timestamp strictly after prev (second
+// resolution would otherwise let a same-second change leave
+// updated_at unmoved, hiding it from sync clients).
+func nextUpdatedAt(prev string) string {
+	ts := time.Now().UTC().Truncate(time.Second)
+	if parsed, err := time.Parse(time.RFC3339, prev); err == nil && !ts.After(parsed) {
+		ts = parsed.Add(time.Second)
+	}
+	return ts.Format(time.RFC3339)
+}
+
+// touchItem moves an item's updated_at inside tx. Loans, photos and
+// tag/category/location changes alter what a client sees for the
+// item, so they must move updated_at just like a PUT does.
+func touchItem(ctx context.Context, tx *sql.Tx, itemID int64) error {
+	var prev string
+	err := tx.QueryRowContext(ctx, `SELECT updated_at FROM items WHERE id=?`, itemID).Scan(&prev)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE items SET updated_at=? WHERE id=?`, nextUpdatedAt(prev), itemID)
+	return err
+}
+
+// touchItemsWhere touches every item matching a fixed internal
+// WHERE clause (category/location/tag changes). where is never user
+// input; arg is bound.
+func touchItemsWhere(ctx context.Context, tx *sql.Tx, where string, arg int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM items WHERE `+where, arg)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := touchItem(ctx, tx, id); err != nil {
 			return err
 		}
 	}
@@ -821,13 +1232,14 @@ func (s *Server) createItem(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
-	tx, err := s.DB.Begin()
+	ctx := r.Context()
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
-	if msg, err := checkRefs(tx, &in); err != nil {
+	if msg, err := checkRefs(ctx, tx, &in); err != nil {
 		s.fail(w, err)
 		return
 	} else if msg != "" {
@@ -835,31 +1247,34 @@ func (s *Server) createItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ts := now()
-	res, err := tx.Exec(`INSERT INTO items(title,creator,category_id,format,platform,condition,
+	res, err := tx.ExecContext(ctx, `INSERT INTO items(title,creator,category_id,format,platform,condition,
 		location_id,barcode,isbn,purchase_price_cents,purchase_date,purchase_source,notes,rating,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		in.Title, in.Creator, nullableInt(in.CategoryID), in.Format, in.Platform, in.Condition,
 		nullableInt(in.LocationID), in.Barcode, in.ISBN, nullableInt(in.PurchasePriceCents),
 		in.PurchaseDate, in.PurchaseSource, in.Notes, nullableRating(in.Rating), ts, ts)
 	if err != nil {
-		if isFKErr(err) {
-			writeErr(w, 400, "validation", "category_id or location_id does not exist")
+		if isConstraintErr(err) {
+			writeErr(w, 400, "validation", "category_id or location_id does not exist, or a value is out of range")
 			return
 		}
 		s.fail(w, err)
 		return
 	}
 	id, _ := res.LastInsertId()
-	if err := setTags(tx, id, in.Tags); err != nil {
+	if err := setTags(ctx, tx, id, in.Tags); err != nil {
+		s.fail(w, err)
+		return
+	}
+	// Re-fetch inside the transaction: after commit a concurrent
+	// delete could make the fetch 404 even though the create
+	// succeeded, and the response must reflect the write.
+	it, err := s.fetchItem(ctx, tx, id)
+	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		s.fail(w, err)
-		return
-	}
-	it, err := s.fetchItem(id)
-	if err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -872,7 +1287,12 @@ func (s *Server) getItemHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	it, err := s.fetchItem(id)
+	var it *models.Item
+	err := s.readSnapshot(r.Context(), func(q querier) error {
+		var err error
+		it, err = s.fetchItem(r.Context(), q, id)
+		return err
+	})
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -894,43 +1314,54 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
-	tx, err := s.DB.Begin()
+	ctx := r.Context()
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
-	if msg, err := checkRefs(tx, &in); err != nil {
+	if msg, err := checkRefs(ctx, tx, &in); err != nil {
 		s.fail(w, err)
 		return
 	} else if msg != "" {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
-	res, err := tx.Exec(`UPDATE items SET title=?,creator=?,category_id=?,format=?,platform=?,
+	var prevUpdated string
+	err = tx.QueryRowContext(ctx, `SELECT updated_at FROM items WHERE id=?`, id).Scan(&prevUpdated)
+	if err == sql.ErrNoRows {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE items SET title=?,creator=?,category_id=?,format=?,platform=?,
 		condition=?,location_id=?,barcode=?,isbn=?,purchase_price_cents=?,purchase_date=?,
 		purchase_source=?,notes=?,rating=?,updated_at=? WHERE id=?`,
 		in.Title, in.Creator, nullableInt(in.CategoryID), in.Format, in.Platform, in.Condition,
 		nullableInt(in.LocationID), in.Barcode, in.ISBN, nullableInt(in.PurchasePriceCents),
-		in.PurchaseDate, in.PurchaseSource, in.Notes, nullableRating(in.Rating), now(), id)
-	if err != nil {
+		in.PurchaseDate, in.PurchaseSource, in.Notes, nullableRating(in.Rating),
+		nextUpdatedAt(prevUpdated), id); err != nil {
+		if isConstraintErr(err) {
+			writeErr(w, 400, "validation", "category_id or location_id does not exist, or a value is out of range")
+			return
+		}
 		s.fail(w, err)
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		writeErr(w, 404, "not_found", "resource not found")
+	if err := setTags(ctx, tx, id, in.Tags); err != nil {
+		s.fail(w, err)
 		return
 	}
-	if err := setTags(tx, id, in.Tags); err != nil {
+	it, err := s.fetchItem(ctx, tx, id)
+	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		s.fail(w, err)
-		return
-	}
-	it, err := s.fetchItem(id)
-	if err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -943,13 +1374,14 @@ func (s *Server) deleteItem(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	tx, err := s.DB.Begin()
+	ctx := r.Context()
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT filename FROM photos WHERE item_id=?`, id)
+	rows, err := tx.QueryContext(ctx, `SELECT filename FROM photos WHERE item_id=?`, id)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -969,13 +1401,22 @@ func (s *Server) deleteItem(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	res, err := tx.Exec(`DELETE FROM items WHERE id=?`, id)
+	tagIDs, err := itemTagIDs(ctx, tx, id)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM items WHERE id=?`, id)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
+	if err := deleteOrphanTags(ctx, tx, tagIDs); err != nil {
+		s.fail(w, err)
 		return
 	}
 	if err := tx.Commit(); err != nil {
@@ -1027,7 +1468,7 @@ func validateNameIconColor(in *categoryInput) string {
 }
 
 func (s *Server) listCategories(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.DB.Query(`SELECT id,name,icon,color,created_at FROM categories ORDER BY name COLLATE NOCASE`)
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT id,name,icon,color,created_at FROM categories ORDER BY name_fold LIMIT 100000`)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -1059,8 +1500,8 @@ func (s *Server) createCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ts := now()
-	res, err := s.DB.Exec(`INSERT INTO categories(name,icon,color,created_at) VALUES(?,?,?,?)`,
-		in.Name, in.Icon, in.Color, ts)
+	res, err := s.DB.ExecContext(r.Context(), `INSERT INTO categories(name,name_fold,icon,color,created_at) VALUES(?,?,?,?,?)`,
+		in.Name, db.FoldName(in.Name), in.Icon, in.Color, ts)
 	if err != nil {
 		if isUniqueErr(err) {
 			writeErr(w, 409, "conflict", "category name already exists")
@@ -1087,13 +1528,13 @@ func (s *Server) updateCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
-	tx, err := s.DB.Begin()
+	tx, err := s.DB.BeginTx(r.Context(), nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE categories SET name=?,icon=?,color=? WHERE id=?`, in.Name, in.Icon, in.Color, id)
+	res, err := tx.ExecContext(r.Context(), `UPDATE categories SET name=?,name_fold=?,icon=?,color=? WHERE id=?`, in.Name, db.FoldName(in.Name), in.Icon, in.Color, id)
 	if err != nil {
 		if isUniqueErr(err) {
 			writeErr(w, 409, "conflict", "category name already exists")
@@ -1106,8 +1547,12 @@ func (s *Server) updateCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
+	if err := touchItemsWhere(r.Context(), tx, `category_id=?`, id); err != nil {
+		s.fail(w, err)
+		return
+	}
 	var c models.Category
-	err = tx.QueryRow(`SELECT id,name,icon,color,created_at FROM categories WHERE id=?`, id).
+	err = tx.QueryRowContext(r.Context(), `SELECT id,name,icon,color,created_at FROM categories WHERE id=?`, id).
 		Scan(&c.ID, &c.Name, &c.Icon, &c.Color, &c.CreatedAt)
 	if err != nil {
 		s.fail(w, err)
@@ -1144,14 +1589,14 @@ func (s *Server) deleteCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", "force must be true or false")
 		return
 	}
-	tx, err := s.DB.Begin()
+	tx, err := s.DB.BeginTx(r.Context(), nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
 	var inUse int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM items WHERE category_id=?`, id).Scan(&inUse); err != nil {
+	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM items WHERE category_id=?`, id).Scan(&inUse); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -1159,11 +1604,15 @@ func (s *Server) deleteCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "conflict", fmt.Sprintf("category is used by %d item(s); retry with ?force=true to clear it on those items", inUse))
 		return
 	}
-	if _, err := tx.Exec(`UPDATE items SET category_id=NULL WHERE category_id=?`, id); err != nil {
+	if err := touchItemsWhere(r.Context(), tx, `category_id=?`, id); err != nil {
 		s.fail(w, err)
 		return
 	}
-	res, err := tx.Exec(`DELETE FROM categories WHERE id=?`, id)
+	if _, err := tx.ExecContext(r.Context(), `UPDATE items SET category_id=NULL WHERE category_id=?`, id); err != nil {
+		s.fail(w, err)
+		return
+	}
+	res, err := tx.ExecContext(r.Context(), `DELETE FROM categories WHERE id=?`, id)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -1186,7 +1635,7 @@ type locationInput struct {
 }
 
 // checkParent validates existence and rejects cycles. selfID 0 on create.
-func checkParent(q querier, selfID int64, parentID *int64) (string, error) {
+func checkParent(ctx context.Context, q querier, selfID int64, parentID *int64) (string, error) {
 	if parentID == nil {
 		return "", nil
 	}
@@ -1199,7 +1648,7 @@ func checkParent(q querier, selfID int64, parentID *int64) (string, error) {
 	cur := *parentID
 	for depth := 0; depth < 100; depth++ {
 		var parent sql.NullInt64
-		err := q.QueryRow(`SELECT parent_id FROM locations WHERE id=?`, cur).Scan(&parent)
+		err := q.QueryRowContext(ctx, `SELECT parent_id FROM locations WHERE id=?`, cur).Scan(&parent)
 		if err == sql.ErrNoRows {
 			return "parent_id does not exist", nil
 		}
@@ -1229,7 +1678,7 @@ func validateLocation(in *locationInput) string {
 }
 
 func (s *Server) listLocations(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.DB.Query(`SELECT id,name,parent_id,notes FROM locations ORDER BY name COLLATE NOCASE`)
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT id,name,parent_id,notes FROM locations ORDER BY name COLLATE NOCASE LIMIT 100000`)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -1266,20 +1715,20 @@ func (s *Server) createLocation(w http.ResponseWriter, r *http.Request) {
 	}
 	// Check-and-insert in one immediate transaction: two concurrent
 	// updates must not be able to create a parent cycle between them.
-	tx, err := s.DB.Begin()
+	tx, err := s.DB.BeginTx(r.Context(), nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
-	if msg, err := checkParent(tx, 0, in.ParentID); err != nil {
+	if msg, err := checkParent(r.Context(), tx, 0, in.ParentID); err != nil {
 		s.fail(w, err)
 		return
 	} else if msg != "" {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
-	res, err := tx.Exec(`INSERT INTO locations(name,parent_id,notes) VALUES(?,?,?)`,
+	res, err := tx.ExecContext(r.Context(), `INSERT INTO locations(name,parent_id,notes) VALUES(?,?,?)`,
 		in.Name, nullableInt(in.ParentID), in.Notes)
 	if err != nil {
 		s.fail(w, err)
@@ -1307,20 +1756,20 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
-	tx, err := s.DB.Begin()
+	tx, err := s.DB.BeginTx(r.Context(), nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
-	if msg, err := checkParent(tx, id, in.ParentID); err != nil {
+	if msg, err := checkParent(r.Context(), tx, id, in.ParentID); err != nil {
 		s.fail(w, err)
 		return
 	} else if msg != "" {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
-	res, err := tx.Exec(`UPDATE locations SET name=?,parent_id=?,notes=? WHERE id=?`,
+	res, err := tx.ExecContext(r.Context(), `UPDATE locations SET name=?,parent_id=?,notes=? WHERE id=?`,
 		in.Name, nullableInt(in.ParentID), in.Notes, id)
 	if err != nil {
 		s.fail(w, err)
@@ -1328,6 +1777,10 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
+	if err := touchItemsWhere(r.Context(), tx, `location_id=?`, id); err != nil {
+		s.fail(w, err)
 		return
 	}
 	if err := tx.Commit(); err != nil {
@@ -1348,14 +1801,14 @@ func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", "force must be true or false")
 		return
 	}
-	tx, err := s.DB.Begin()
+	tx, err := s.DB.BeginTx(r.Context(), nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
 	var items, children int
-	if err := tx.QueryRow(`SELECT (SELECT COUNT(*) FROM items WHERE location_id=?),
+	if err := tx.QueryRowContext(r.Context(), `SELECT (SELECT COUNT(*) FROM items WHERE location_id=?),
 		(SELECT COUNT(*) FROM locations WHERE parent_id=?)`, id, id).Scan(&items, &children); err != nil {
 		s.fail(w, err)
 		return
@@ -1364,15 +1817,19 @@ func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "conflict", fmt.Sprintf("location is used by %d item(s) and %d child location(s); retry with ?force=true to clear it", items, children))
 		return
 	}
-	if _, err := tx.Exec(`UPDATE items SET location_id=NULL WHERE location_id=?`, id); err != nil {
+	if err := touchItemsWhere(r.Context(), tx, `location_id=?`, id); err != nil {
 		s.fail(w, err)
 		return
 	}
-	if _, err := tx.Exec(`UPDATE locations SET parent_id=NULL WHERE parent_id=?`, id); err != nil {
+	if _, err := tx.ExecContext(r.Context(), `UPDATE items SET location_id=NULL WHERE location_id=?`, id); err != nil {
 		s.fail(w, err)
 		return
 	}
-	res, err := tx.Exec(`DELETE FROM locations WHERE id=?`, id)
+	if _, err := tx.ExecContext(r.Context(), `UPDATE locations SET parent_id=NULL WHERE parent_id=?`, id); err != nil {
+		s.fail(w, err)
+		return
+	}
+	res, err := tx.ExecContext(r.Context(), `DELETE FROM locations WHERE id=?`, id)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -1391,7 +1848,7 @@ func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 // --- tags ---
 
 func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.DB.Query(`SELECT t.id,t.name,COUNT(it.item_id) FROM tags t LEFT JOIN item_tags it ON it.tag_id=t.id GROUP BY t.id ORDER BY t.name COLLATE NOCASE`)
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT t.id,t.name,COUNT(it.item_id) FROM tags t LEFT JOIN item_tags it ON it.tag_id=t.id GROUP BY t.id ORDER BY t.name_fold LIMIT 100000`)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -1425,21 +1882,21 @@ func (s *Server) createTag(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", "name must be 1-100 characters")
 		return
 	}
-	tx, err := s.DB.Begin()
+	tx, err := s.DB.BeginTx(r.Context(), nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`INSERT INTO tags(name) VALUES(?) ON CONFLICT(name) DO NOTHING`, in.Name)
+	res, err := tx.ExecContext(r.Context(), `INSERT INTO tags(name,name_fold) VALUES(?,?) ON CONFLICT(name_fold) DO NOTHING`, in.Name, db.FoldName(in.Name))
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	var t models.Tag
-	if err := tx.QueryRow(`SELECT t.id,t.name,COUNT(it.item_id) FROM tags t
-		LEFT JOIN item_tags it ON it.tag_id=t.id WHERE t.name=? COLLATE NOCASE GROUP BY t.id`,
-		in.Name).Scan(&t.ID, &t.Name, &t.Count); err != nil {
+	if err := tx.QueryRowContext(r.Context(), `SELECT t.id,t.name,COUNT(it.item_id) FROM tags t
+		LEFT JOIN item_tags it ON it.tag_id=t.id WHERE t.name_fold=? GROUP BY t.id`,
+		db.FoldName(in.Name)).Scan(&t.ID, &t.Name, &t.Count); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -1460,13 +1917,29 @@ func (s *Server) deleteTag(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	res, err := s.DB.Exec(`DELETE FROM tags WHERE id=?`, id)
+	ctx := r.Context()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer tx.Rollback()
+	if err := touchItemsWhere(ctx, tx,
+		`id IN (SELECT item_id FROM item_tags WHERE tag_id=?)`, id); err != nil {
+		s.fail(w, err)
+		return
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE id=?`, id)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		s.fail(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1530,21 +2003,371 @@ func webpDimensions(data []byte) (int, int, error) {
 	}
 }
 
+// photoDecodeSem bounds concurrent full-image decodes: the pixel
+// cap allows a 60M-pixel image, and decoding several at once could
+// exhaust memory on a small home server.
+var photoDecodeSem = make(chan struct{}, 2)
+
+// validateAndSanitizePhoto fully decodes the image (a valid header
+// with a corrupt/truncated body is rejected, as is trailing data
+// appended after the image end) and strips metadata containers
+// that can carry GPS/location and other private data: JPEG EXIF
+// (orientation is preserved in a minimal replacement segment) and
+// XMP/comments, PNG eXIf/text chunks, GIF comment/plain-text
+// extensions and WebP EXIF/XMP chunks. The image data itself is
+// not re-encoded, so quality and animation are preserved.
+// WebP has no stdlib decoder, so it gets structural RIFF/chunk
+// validation instead of a pixel decode.
+func validateAndSanitizePhoto(ctx context.Context, mime string, data []byte) ([]byte, error) {
+	if mime != "image/webp" {
+		select {
+		case photoDecodeSem <- struct{}{}:
+			defer func() { <-photoDecodeSem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		img, format, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		_ = img
+		want := map[string]string{"image/jpeg": "jpeg", "image/png": "png", "image/gif": "gif"}[mime]
+		if format != want {
+			return nil, fmt.Errorf("content is %s, not %s", format, want)
+		}
+	}
+	switch mime {
+	case "image/jpeg":
+		if len(data) < 2 || data[len(data)-2] != 0xff || data[len(data)-1] != 0xd9 {
+			return nil, fmt.Errorf("trailing data after JPEG end")
+		}
+		return sanitizeJPEG(data)
+	case "image/png":
+		return sanitizePNG(data)
+	case "image/gif":
+		return sanitizeGIF(data)
+	case "image/webp":
+		return sanitizeWebP(data)
+	default:
+		return nil, fmt.Errorf("unsupported photo type %s", mime)
+	}
+}
+
+func sanitizeJPEG(data []byte) ([]byte, error) {
+	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
+		return nil, fmt.Errorf("not a JPEG file")
+	}
+	var out bytes.Buffer
+	out.Write(data[:2])
+	var orientation int
+	// Segments are collected first so a minimal EXIF segment with
+	// only the orientation can be inserted right after SOI.
+	var segments bytes.Buffer
+	pos := 2
+	for {
+		if pos+2 > len(data) || data[pos] != 0xff {
+			return nil, fmt.Errorf("malformed JPEG segment")
+		}
+		marker := data[pos+1]
+		for marker == 0xff { // padding
+			pos++
+			if pos+2 > len(data) {
+				return nil, fmt.Errorf("malformed JPEG segment")
+			}
+			marker = data[pos+1]
+		}
+		if marker == 0xda { // SOS: entropy-coded data follows verbatim
+			segments.Write(data[pos:])
+			break
+		}
+		if marker == 0xd8 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+			segments.Write(data[pos : pos+2])
+			pos += 2
+			continue
+		}
+		if pos+4 > len(data) {
+			return nil, fmt.Errorf("truncated JPEG segment")
+		}
+		segLen := int(binary.BigEndian.Uint16(data[pos+2 : pos+4]))
+		if segLen < 2 || pos+2+segLen > len(data) {
+			return nil, fmt.Errorf("truncated JPEG segment")
+		}
+		payload := data[pos+4 : pos+2+segLen]
+		drop := false
+		if marker == 0xe0 && bytes.HasPrefix(payload, []byte("JFXX\x00")) {
+			drop = true // JFIF extension thumbnail can embed its own metadata
+		}
+		switch marker {
+		case 0xe1: // APP1: EXIF or XMP, both can carry GPS
+			drop = true
+			if bytes.HasPrefix(payload, []byte("Exif\x00\x00")) {
+				if o := exifOrientation(payload[6:]); o >= 1 && o <= 8 {
+					orientation = o
+				}
+			}
+		case 0xfe: // COM comment
+			drop = true
+		}
+		if !drop {
+			segments.Write(data[pos : pos+2+segLen])
+		}
+		pos += 2 + segLen
+	}
+	if orientation != 0 {
+		out.Write(minimalEXIFSegment(orientation))
+	}
+	out.Write(segments.Bytes())
+	return out.Bytes(), nil
+}
+
+// exifOrientation extracts the Orientation tag (0x0112) from a TIFF
+// block, or 0 if absent/unparseable. Everything else in the EXIF
+// (GPS, timestamps, device serials, thumbnail) is discarded.
+func exifOrientation(tiff []byte) int {
+	if len(tiff) < 8 {
+		return 0
+	}
+	var order binary.ByteOrder
+	switch string(tiff[:2]) {
+	case "II":
+		order = binary.LittleEndian
+	case "MM":
+		order = binary.BigEndian
+	default:
+		return 0
+	}
+	if order.Uint16(tiff[2:4]) != 42 {
+		return 0
+	}
+	ifd := int(order.Uint32(tiff[4:8]))
+	if ifd < 0 || ifd+2 > len(tiff) {
+		return 0
+	}
+	count := int(order.Uint16(tiff[ifd : ifd+2]))
+	for i := 0; i < count; i++ {
+		entry := ifd + 2 + i*12
+		if entry+12 > len(tiff) {
+			return 0
+		}
+		if order.Uint16(tiff[entry:entry+2]) == 0x0112 &&
+			order.Uint16(tiff[entry+2:entry+4]) == 3 && // SHORT
+			order.Uint32(tiff[entry+4:entry+8]) == 1 {
+			return int(order.Uint16(tiff[entry+8 : entry+10]))
+		}
+	}
+	return 0
+}
+
+func minimalEXIFSegment(orientation int) []byte {
+	// APP1, "Exif\0\0", little-endian TIFF with a single
+	// Orientation entry and no next IFD.
+	seg := make([]byte, 0, 36)
+	seg = append(seg, 0xff, 0xe1, 0x00, 0x22) // length 34 incl. length bytes
+	seg = append(seg, []byte("Exif\x00\x00")...)
+	seg = append(seg, 'I', 'I', 42, 0, 8, 0, 0, 0) // header, IFD at 8
+	seg = append(seg, 1, 0)                        // one entry
+	seg = append(seg, 0x12, 0x01, 3, 0, 1, 0, 0, 0)
+	seg = append(seg, byte(orientation), 0, 0, 0)
+	seg = append(seg, 0, 0, 0, 0) // no next IFD
+	return seg
+}
+
+func sanitizePNG(data []byte) ([]byte, error) {
+	sig := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
+	if len(data) < len(sig) || !bytes.Equal(data[:len(sig)], sig) {
+		return nil, fmt.Errorf("not a PNG file")
+	}
+	var out bytes.Buffer
+	out.Write(sig)
+	pos := len(sig)
+	seenIHDR, seenIEND := false, false
+	for pos < len(data) {
+		if pos+12 > len(data) {
+			return nil, fmt.Errorf("truncated PNG chunk")
+		}
+		length := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+		chunkType := string(data[pos+4 : pos+8])
+		if length < 0 || pos+12+length > len(data) {
+			return nil, fmt.Errorf("truncated PNG chunk")
+		}
+		crcStored := binary.BigEndian.Uint32(data[pos+8+length : pos+12+length])
+		if crc32.ChecksumIEEE(data[pos+4:pos+8+length]) != crcStored {
+			return nil, fmt.Errorf("PNG chunk %s has a bad CRC", chunkType)
+		}
+		if !seenIHDR && chunkType != "IHDR" {
+			return nil, fmt.Errorf("PNG does not start with IHDR")
+		}
+		seenIHDR = true
+		switch chunkType {
+		case "eXIf", "tEXt", "iTXt", "zTXt", "tIME":
+			// Metadata that can carry GPS/text: drop.
+		default:
+			out.Write(data[pos : pos+12+length])
+		}
+		pos += 12 + length
+		if chunkType == "IEND" {
+			seenIEND = true
+			break
+		}
+	}
+	if !seenIEND || pos != len(data) {
+		return nil, fmt.Errorf("PNG has trailing data or no IEND")
+	}
+	return out.Bytes(), nil
+}
+
+func sanitizeGIF(data []byte) ([]byte, error) {
+	if len(data) < 13 || (string(data[:6]) != "GIF87a" && string(data[:6]) != "GIF89a") {
+		return nil, fmt.Errorf("not a GIF file")
+	}
+	var out bytes.Buffer
+	out.Write(data[:13])
+	pos := 13
+	if data[10]&0x80 != 0 { // global colour table
+		size := 3 << ((data[10] & 0x07) + 1)
+		if pos+size > len(data) {
+			return nil, fmt.Errorf("truncated GIF colour table")
+		}
+		out.Write(data[pos : pos+size])
+		pos += size
+	}
+	copySubBlocks := func(dst *bytes.Buffer) error {
+		for {
+			if pos >= len(data) {
+				return fmt.Errorf("truncated GIF sub-blocks")
+			}
+			n := int(data[pos])
+			if pos+1+n > len(data) {
+				return fmt.Errorf("truncated GIF sub-blocks")
+			}
+			if dst != nil {
+				dst.Write(data[pos : pos+1+n])
+			}
+			pos += 1 + n
+			if n == 0 {
+				return nil
+			}
+		}
+	}
+	for {
+		if pos >= len(data) {
+			return nil, fmt.Errorf("GIF has no trailer")
+		}
+		switch data[pos] {
+		case 0x3b: // trailer
+			out.WriteByte(0x3b)
+			pos++
+			if pos != len(data) {
+				return nil, fmt.Errorf("trailing data after GIF trailer")
+			}
+			return out.Bytes(), nil
+		case 0x21: // extension
+			if pos+2 > len(data) {
+				return nil, fmt.Errorf("truncated GIF extension")
+			}
+			label := data[pos+1]
+			drop := label == 0xfe || label == 0x01 // comment / plain text
+			var dst *bytes.Buffer
+			if !drop {
+				out.Write(data[pos : pos+2])
+				dst = &out
+			}
+			pos += 2
+			if err := copySubBlocks(dst); err != nil {
+				return nil, err
+			}
+		case 0x2c: // image descriptor
+			if pos+10 > len(data) {
+				return nil, fmt.Errorf("truncated GIF image descriptor")
+			}
+			packed := data[pos+9]
+			out.Write(data[pos : pos+10])
+			pos += 10
+			if packed&0x80 != 0 { // local colour table
+				size := 3 << ((packed & 0x07) + 1)
+				if pos+size > len(data) {
+					return nil, fmt.Errorf("truncated GIF colour table")
+				}
+				out.Write(data[pos : pos+size])
+				pos += size
+			}
+			if pos >= len(data) {
+				return nil, fmt.Errorf("truncated GIF image data")
+			}
+			out.WriteByte(data[pos]) // LZW minimum code size
+			pos++
+			if err := copySubBlocks(&out); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("malformed GIF block 0x%02x", data[pos])
+		}
+	}
+}
+
+func sanitizeWebP(data []byte) ([]byte, error) {
+	if len(data) < 20 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return nil, fmt.Errorf("not a WebP file")
+	}
+	riffSize := int(binary.LittleEndian.Uint32(data[4:8]))
+	if riffSize+8 > len(data) || len(data)-(riffSize+8) > 1 {
+		return nil, fmt.Errorf("WebP RIFF size does not match file size")
+	}
+	end := riffSize + 8
+	var chunks bytes.Buffer
+	pos := 12
+	first := true
+	for pos < end {
+		if pos+8 > end {
+			return nil, fmt.Errorf("truncated WebP chunk")
+		}
+		fourCC := string(data[pos : pos+4])
+		size := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+		if size < 0 || pos+8+size > end {
+			return nil, fmt.Errorf("truncated WebP chunk")
+		}
+		if first && fourCC != "VP8 " && fourCC != "VP8L" && fourCC != "VP8X" {
+			return nil, fmt.Errorf("WebP does not start with an image chunk")
+		}
+		first = false
+		padded := size + (size & 1)
+		if pos+8+padded > end {
+			padded = size // tolerate a missing final pad byte
+		}
+		if fourCC == "EXIF" || fourCC == "XMP " {
+			// Metadata that can carry GPS: drop.
+		} else {
+			chunk := make([]byte, pos+8+padded-pos)
+			copy(chunk, data[pos:pos+8+padded])
+			if fourCC == "VP8X" && size >= 1 {
+				chunk[8] &^= 0x08 | 0x04 // clear EXIF/XMP feature flags
+			}
+			chunks.Write(chunk)
+		}
+		pos += 8 + padded
+	}
+	if first {
+		return nil, fmt.Errorf("WebP has no image chunk")
+	}
+	var out bytes.Buffer
+	out.WriteString("RIFF")
+	var sizeBuf [4]byte
+	binary.LittleEndian.PutUint32(sizeBuf[:], uint32(4+chunks.Len()))
+	out.Write(sizeBuf[:])
+	out.WriteString("WEBP")
+	out.Write(chunks.Bytes())
+	return out.Bytes(), nil
+}
+
+var errPhotoCap = errors.New("photo cap reached")
+
 func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 	itemID, ok := pathID(r)
 	if !ok {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	var n int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM items WHERE id=?`, itemID).Scan(&n); err != nil {
-		s.fail(w, err)
-		return
-	}
-	if n == 0 {
-		writeErr(w, 404, "not_found", "resource not found")
-		return
-	}
+	ctx := r.Context()
 	r.Body = http.MaxBytesReader(w, r.Body, maxPhotoBytes+(1<<20))
 	file, _, err := r.FormFile("file")
 	if err != nil {
@@ -1588,13 +2411,12 @@ func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 413, "too_large", "photo dimensions are too large")
 		return
 	}
-	var existing int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM photos WHERE item_id=?`, itemID).Scan(&existing); err != nil {
-		s.fail(w, err)
-		return
-	}
-	if existing >= maxPhotosPerItm {
-		writeErr(w, 409, "conflict", fmt.Sprintf("item already has the maximum of %d photos", maxPhotosPerItm))
+	data, err = validateAndSanitizePhoto(ctx, mime, data)
+	if err != nil {
+		if ctx.Err() != nil {
+			return // client went away
+		}
+		writeErr(w, 415, "unsupported_media", "file is not a valid "+strings.TrimPrefix(mime, "image/")+" image")
 		return
 	}
 	name, err := auth.RandomName(16)
@@ -1630,20 +2452,56 @@ func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	// The per-item cap and the item's existence are checked inside
+	// the same immediate transaction as the insert, so concurrent
+	// uploads cannot race past the cap. Any failure removes the
+	// file just written; a crash between write and commit leaves an
+	// orphan that CleanupOrphanPhotos removes.
 	ts := now()
-	res, err := s.DB.Exec(`INSERT INTO photos(item_id,filename,mime,size,created_at) VALUES(?,?,?,?,?)`,
-		itemID, filename, mime, len(data), ts)
+	var photoID int64
+	err = func() error {
+		tx, err := s.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var itemExists, existing int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT (SELECT COUNT(*) FROM items WHERE id=?),
+			        (SELECT COUNT(*) FROM photos WHERE item_id=?)`,
+			itemID, itemID).Scan(&itemExists, &existing); err != nil {
+			return err
+		}
+		if itemExists == 0 {
+			return errNotFound
+		}
+		if existing >= maxPhotosPerItm {
+			return errPhotoCap
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO photos(item_id,filename,mime,size,created_at) VALUES(?,?,?,?,?)`,
+			itemID, filename, mime, len(data), ts)
+		if err != nil {
+			return err
+		}
+		photoID, _ = res.LastInsertId()
+		if err := touchItem(ctx, tx, itemID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}()
 	if err != nil {
 		_ = os.Remove(path)
-		if isFKErr(err) { // item deleted while uploading
+		switch {
+		case errors.Is(err, errNotFound) || isFKErr(err):
 			writeErr(w, 404, "not_found", "resource not found")
-			return
+		case errors.Is(err, errPhotoCap):
+			writeErr(w, 409, "conflict", fmt.Sprintf("item already has the maximum of %d photos", maxPhotosPerItm))
+		default:
+			s.fail(w, err)
 		}
-		s.fail(w, err)
 		return
 	}
-	id, _ := res.LastInsertId()
-	writeJSON(w, 201, models.Photo{ID: id, ItemID: itemID, Filename: filename, Mime: mime, Size: int64(len(data)), CreatedAt: ts})
+	writeJSON(w, 201, models.Photo{ID: photoID, ItemID: itemID, Filename: filename, Mime: mime, Size: int64(len(data)), CreatedAt: ts})
 }
 
 func (s *Server) servePhoto(w http.ResponseWriter, r *http.Request) {
@@ -1654,7 +2512,7 @@ func (s *Server) servePhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	var filename, mime string
 	var size int64
-	err := s.DB.QueryRow(`SELECT filename,mime,size FROM photos WHERE id=?`, id).Scan(&filename, &mime, &size)
+	err := s.DB.QueryRowContext(r.Context(), `SELECT filename,mime,size FROM photos WHERE id=?`, id).Scan(&filename, &mime, &size)
 	if err == sql.ErrNoRows {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
@@ -1682,9 +2540,11 @@ func (s *Server) servePhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	// Filenames are random and content never changes under a name,
 	// so clients may cache immutably; ETag covers revalidation.
+	// ServeContent uses the statusWriter's ReadFrom, preserving
+	// the sendfile path for the file body.
 	w.Header().Set("Content-Type", mime)
 	w.Header().Set("Content-Disposition", `inline; filename="`+base+`"`)
-	w.Header().Set("ETag", fmt.Sprintf(`"%s-%d"`, base, size))
+	w.Header().Set("ETag", fmt.Sprintf(`"%s-%d"`, base, info.Size()))
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	http.ServeContent(w, r, base, info.ModTime(), f)
 }
@@ -1695,14 +2555,16 @@ func (s *Server) deletePhoto(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	tx, err := s.DB.Begin()
+	ctx := r.Context()
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
 	var filename string
-	err = tx.QueryRow(`SELECT filename FROM photos WHERE id=?`, id).Scan(&filename)
+	var itemID int64
+	err = tx.QueryRowContext(ctx, `SELECT filename,item_id FROM photos WHERE id=?`, id).Scan(&filename, &itemID)
 	if err == sql.ErrNoRows {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
@@ -1711,7 +2573,11 @@ func (s *Server) deletePhoto(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	if _, err := tx.Exec(`DELETE FROM photos WHERE id=?`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM photos WHERE id=?`, id); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if err := touchItem(ctx, tx, itemID); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -1721,6 +2587,62 @@ func (s *Server) deletePhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	s.removePhotoFiles([]string{filename})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// CleanupOrphanPhotos deletes photo files that no database row
+// references (crash between file write and commit, failed file
+// removal after delete/import) once they are older than maxAge.
+// The age guard protects in-flight uploads, whose file exists
+// before its row; callers at startup (before serving, holding the
+// data-directory lock) may pass 0. Rows whose file is missing are
+// only logged: the file may be on temporarily unavailable storage,
+// and deleting the row would lose the record for good.
+func (s *Server) CleanupOrphanPhotos(ctx context.Context, maxAge time.Duration) (int, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT filename FROM photos`)
+	if err != nil {
+		return 0, err
+	}
+	referenced := map[string]bool{}
+	for rows.Next() {
+		var f string
+		if err := rows.Scan(&f); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		referenced[filepath.Base(f)] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	photosDir := filepath.Join(s.DataDir, "photos")
+	entries, err := os.ReadDir(photosDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	removed := 0
+	cutoff := time.Now().Add(-maxAge)
+	for _, e := range entries {
+		if !e.Type().IsRegular() || referenced[e.Name()] {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(photosDir, e.Name())); err != nil {
+			s.logger().Warn("could not remove orphan photo file", "file", e.Name(), "err", err)
+			continue
+		}
+		removed++
+	}
+	if removed > 0 {
+		s.logger().Info("removed orphan photo files", "count", removed)
+	}
+	return removed, nil
 }
 
 // --- loans ---
@@ -1764,14 +2686,14 @@ func (s *Server) createLoan(w http.ResponseWriter, r *http.Request) {
 	}
 	// One immediate transaction plus the partial unique index on
 	// active loans: concurrent loan requests cannot both succeed.
-	tx, err := s.DB.Begin()
+	tx, err := s.DB.BeginTx(r.Context(), nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	defer tx.Rollback()
 	var title string
-	err = tx.QueryRow(`SELECT title FROM items WHERE id=?`, itemID).Scan(&title)
+	err = tx.QueryRowContext(r.Context(), `SELECT title FROM items WHERE id=?`, itemID).Scan(&title)
 	if err == sql.ErrNoRows {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
@@ -1781,7 +2703,7 @@ func (s *Server) createLoan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var activeBorrower string
-	err = tx.QueryRow(`SELECT borrower FROM loans WHERE item_id=? AND returned_at IS NULL
+	err = tx.QueryRowContext(r.Context(), `SELECT borrower FROM loans WHERE item_id=? AND returned_at IS NULL
 		ORDER BY id DESC LIMIT 1`, itemID).Scan(&activeBorrower)
 	if err != nil && err != sql.ErrNoRows {
 		s.fail(w, err)
@@ -1796,7 +2718,7 @@ func (s *Server) createLoan(w http.ResponseWriter, r *http.Request) {
 	if in.DueAt != nil {
 		due = *in.DueAt
 	}
-	res, err := tx.Exec(`INSERT INTO loans(item_id,borrower,loaned_at,due_at,notes) VALUES(?,?,?,?,?)`,
+	res, err := tx.ExecContext(r.Context(), `INSERT INTO loans(item_id,borrower,loaned_at,due_at,notes) VALUES(?,?,?,?,?)`,
 		itemID, in.Borrower, ts, due, in.Notes)
 	if err != nil {
 		if isUniqueErr(err) {
@@ -1807,6 +2729,10 @@ func (s *Server) createLoan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := res.LastInsertId()
+	if err := touchItem(r.Context(), tx, itemID); err != nil {
+		s.fail(w, err)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		if isUniqueErr(err) {
 			writeErr(w, 409, "conflict", "item is already on loan")
@@ -1824,37 +2750,52 @@ func (s *Server) returnLoan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	ts := now()
-	res, err := s.DB.Exec(`UPDATE loans SET returned_at=? WHERE id=? AND returned_at IS NULL`, ts, id)
+	ctx := r.Context()
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		var count int
-		if err := s.DB.QueryRow(`SELECT COUNT(*) FROM loans WHERE id=?`, id).Scan(&count); err != nil {
-			s.fail(w, err)
-			return
-		}
-		if count == 0 {
-			writeErr(w, 404, "not_found", "resource not found")
-		} else {
-			writeErr(w, 409, "conflict", "loan has already been returned")
-		}
+	defer tx.Rollback()
+	var itemID int64
+	var returnedAt sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT item_id,returned_at FROM loans WHERE id=?`, id).Scan(&itemID, &returnedAt)
+	if err == sql.ErrNoRows {
+		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	ln, err := s.fetchLoan(id)
 	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if returnedAt.Valid {
+		writeErr(w, 409, "conflict", "loan has already been returned")
+		return
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE loans SET returned_at=? WHERE id=? AND returned_at IS NULL`, now(), id); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if err := touchItem(ctx, tx, itemID); err != nil {
+		s.fail(w, err)
+		return
+	}
+	ln, err := s.fetchLoan(ctx, tx, id)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		s.fail(w, err)
 		return
 	}
 	writeJSON(w, 200, ln)
 }
 
-func (s *Server) fetchLoan(id int64) (*models.Loan, error) {
+func (s *Server) fetchLoan(ctx context.Context, q querier, id int64) (*models.Loan, error) {
 	var ln models.Loan
 	var due, ret sql.NullString
-	err := s.DB.QueryRow(`SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
+	err := q.QueryRowContext(ctx, `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
 		loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
 		WHERE loans.id=?`, id).
 		Scan(&ln.ID, &ln.ItemID, &ln.ItemTitle, &ln.Borrower, &ln.LoanedAt, &due, &ret, &ln.Notes)
@@ -1885,9 +2826,9 @@ func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", "active must be true or false")
 		return
 	}
-	// Optional pagination; without limit the full list is returned
-	// (the historical contract).
-	limit, offset := -1, 0
+	// Bounded by default so a huge loan history cannot produce an
+	// unbounded response; clients page with limit/offset.
+	limit, offset := 1000, 0
 	if v := r.URL.Query().Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
@@ -1904,7 +2845,7 @@ func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = n
 	}
-	rows, err := s.DB.Query(`SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
 		loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id`+
 		where+` ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {
@@ -1938,62 +2879,73 @@ func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
 // --- stats ---
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
-	var total, activeLoans int
-	var totalValue sql.NullInt64
-	if err := s.DB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(purchase_price_cents),0) FROM items`).
-		Scan(&total, &totalValue); err != nil {
-		s.fail(w, err)
-		return
-	}
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM loans WHERE returned_at IS NULL`).Scan(&activeLoans); err != nil {
-		s.fail(w, err)
-		return
-	}
-	by := func(query string) ([]map[string]any, error) {
-		rows, err := s.DB.Query(query)
-		if err != nil {
-			return nil, err
+	ctx := r.Context()
+	var result map[string]any
+	// One read snapshot so totals and breakdowns agree with each
+	// other even while writes happen. The price bound
+	// (db.MaxPriceCents, enforced by validation and a CHECK
+	// constraint) keeps SUM(purchase_price_cents) far from int64
+	// overflow for any realistic inventory size.
+	err := s.readSnapshot(ctx, func(q querier) error {
+		var total, activeLoans int
+		var totalValue sql.NullInt64
+		if err := q.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(purchase_price_cents),0) FROM items`).
+			Scan(&total, &totalValue); err != nil {
+			return err
 		}
-		defer rows.Close()
-		out := []map[string]any{}
-		for rows.Next() {
-			var id sql.NullInt64
-			var name string
-			var count int
-			if err := rows.Scan(&id, &name, &count); err != nil {
+		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM loans WHERE returned_at IS NULL`).Scan(&activeLoans); err != nil {
+			return err
+		}
+		by := func(query string) ([]map[string]any, error) {
+			rows, err := q.QueryContext(ctx, query)
+			if err != nil {
 				return nil, err
 			}
-			entry := map[string]any{"name": name, "count": count}
-			if id.Valid {
-				entry["id"] = id.Int64
-			} else {
-				entry["id"] = nil
+			defer rows.Close()
+			out := []map[string]any{}
+			for rows.Next() {
+				var id sql.NullInt64
+				var name string
+				var count int
+				if err := rows.Scan(&id, &name, &count); err != nil {
+					return nil, err
+				}
+				entry := map[string]any{"name": name, "count": count}
+				if id.Valid {
+					entry["id"] = id.Int64
+				} else {
+					entry["id"] = nil
+				}
+				out = append(out, entry)
 			}
-			out = append(out, entry)
+			return out, rows.Err()
 		}
-		return out, rows.Err()
-	}
-	byCategory, err := by(`SELECT c.id, COALESCE(c.name,'Uncategorised'), COUNT(items.id)
-		FROM items LEFT JOIN categories c ON c.id=items.category_id
-		GROUP BY c.id ORDER BY COUNT(items.id) DESC, COALESCE(c.name,'Uncategorised') COLLATE NOCASE`)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	byLocation, err := by(`SELECT l.id, COALESCE(l.name,'No location'), COUNT(items.id)
-		FROM items LEFT JOIN locations l ON l.id=items.location_id
-		GROUP BY l.id ORDER BY COUNT(items.id) DESC, COALESCE(l.name,'No location') COLLATE NOCASE`)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{
-		"total_items":       total,
-		"by_category":       byCategory,
-		"by_location":       byLocation,
-		"total_value_cents": totalValue.Int64,
-		"active_loans":      activeLoans,
+		byCategory, err := by(`SELECT c.id, COALESCE(c.name,'Uncategorised'), COUNT(items.id)
+			FROM items LEFT JOIN categories c ON c.id=items.category_id
+			GROUP BY c.id ORDER BY COUNT(items.id) DESC, COALESCE(c.name_fold,'')`)
+		if err != nil {
+			return err
+		}
+		byLocation, err := by(`SELECT l.id, COALESCE(l.name,'No location'), COUNT(items.id)
+			FROM items LEFT JOIN locations l ON l.id=items.location_id
+			GROUP BY l.id ORDER BY COUNT(items.id) DESC, COALESCE(l.name,'No location') COLLATE NOCASE`)
+		if err != nil {
+			return err
+		}
+		result = map[string]any{
+			"total_items":       total,
+			"by_category":       byCategory,
+			"by_location":       byLocation,
+			"total_value_cents": totalValue.Int64,
+			"active_loans":      activeLoans,
+		}
+		return nil
 	})
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, 200, result)
 }
 
 // --- export / import ---
@@ -2001,8 +2953,11 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 // ExportDoc is the JSON export/import format. Import replaces all
 // inventory data (categories, locations, tags, items, loans) in one
 // transaction, preserving IDs. Photo metadata is exported for
-// reference but photo files are not embedded, so import ignores the
-// photos field; use `agentic backup` for a complete copy.
+// reference but photo files are not embedded, so import validates
+// but does not restore the photos field; use `agentic backup` for a
+// complete copy. All top-level arrays must be present in an import
+// document (export always writes them); a missing or typo'd field
+// is rejected rather than treated as "delete everything".
 type ExportDoc struct {
 	Version    int               `json:"version"`
 	ExportedAt string            `json:"exported_at"`
@@ -2014,129 +2969,58 @@ type ExportDoc struct {
 	Photos     []models.Photo    `json:"photos"`
 }
 
-func (s *Server) buildExport() (*ExportDoc, error) {
-	doc := &ExportDoc{Version: 1, ExportedAt: now(),
-		Categories: []models.Category{}, Locations: []models.Location{},
-		Tags: []models.Tag{}, Items: []*models.Item{}, Loans: []models.Loan{}, Photos: []models.Photo{}}
+// exportItemCols adds tags/photo_ids as JSON arrays computed in SQL
+// so export can stream items one at a time instead of loading the
+// whole inventory (and its enrichment) into memory.
+const exportItemCols = itemCols + `,
+	COALESCE((SELECT json_group_array(name) FROM (
+		SELECT t.name AS name FROM item_tags it JOIN tags t ON t.id=it.tag_id
+		WHERE it.item_id=items.id ORDER BY t.name_fold)), '[]'),
+	COALESCE((SELECT json_group_array(id) FROM (
+		SELECT id FROM photos WHERE item_id=items.id ORDER BY id)), '[]')`
 
-	rows, err := s.DB.Query(`SELECT id,name,icon,color,created_at FROM categories ORDER BY id`)
+func scanExportItem(rows *sql.Rows) (*models.Item, error) {
+	var it models.Item
+	var catID, locID, price sql.NullInt64
+	var rating sql.NullInt64
+	var tagsJSON, photoIDsJSON string
+	err := rows.Scan(&it.ID, &it.Title, &it.Creator, &catID, &it.CategoryName,
+		&it.Format, &it.Platform, &it.Condition, &locID, &it.LocationName,
+		&it.Barcode, &it.ISBN, &price, &it.PurchaseDate, &it.PurchaseSource,
+		&it.Notes, &rating, &it.CreatedAt, &it.UpdatedAt, &tagsJSON, &photoIDsJSON)
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var c models.Category
-		if err := rows.Scan(&c.ID, &c.Name, &c.Icon, &c.Color, &c.CreatedAt); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		doc.Categories = append(doc.Categories, c)
+	if catID.Valid {
+		it.CategoryID = &catID.Int64
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	if locID.Valid {
+		it.LocationID = &locID.Int64
+	}
+	if price.Valid {
+		it.PurchasePriceCents = &price.Int64
+	}
+	if rating.Valid {
+		v := int(rating.Int64)
+		it.Rating = &v
+	}
+	it.Tags = []string{}
+	it.PhotoIDs = []int64{}
+	if err := json.Unmarshal([]byte(tagsJSON), &it.Tags); err != nil {
 		return nil, err
 	}
-
-	lrows, err := s.DB.Query(`SELECT id,name,parent_id,notes FROM locations ORDER BY id`)
-	if err != nil {
+	if err := json.Unmarshal([]byte(photoIDsJSON), &it.PhotoIDs); err != nil {
 		return nil, err
 	}
-	for lrows.Next() {
-		var loc models.Location
-		var parent sql.NullInt64
-		if err := lrows.Scan(&loc.ID, &loc.Name, &parent, &loc.Notes); err != nil {
-			lrows.Close()
-			return nil, err
-		}
-		if parent.Valid {
-			loc.ParentID = &parent.Int64
-		}
-		doc.Locations = append(doc.Locations, loc)
+	if it.Tags == nil {
+		it.Tags = []string{}
 	}
-	lrows.Close()
-	if err := lrows.Err(); err != nil {
-		return nil, err
+	if it.PhotoIDs == nil {
+		it.PhotoIDs = []int64{}
 	}
-
-	trows, err := s.DB.Query(`SELECT t.id,t.name,COUNT(it.item_id) FROM tags t
-		LEFT JOIN item_tags it ON it.tag_id=t.id GROUP BY t.id ORDER BY t.id`)
-	if err != nil {
-		return nil, err
-	}
-	for trows.Next() {
-		var t models.Tag
-		if err := trows.Scan(&t.ID, &t.Name, &t.Count); err != nil {
-			trows.Close()
-			return nil, err
-		}
-		doc.Tags = append(doc.Tags, t)
-	}
-	trows.Close()
-	if err := trows.Err(); err != nil {
-		return nil, err
-	}
-
-	irows, err := s.DB.Query(`SELECT ` + itemCols + itemFrom + ` ORDER BY items.id`)
-	if err != nil {
-		return nil, err
-	}
-	for irows.Next() {
-		it, err := scanItem(irows)
-		if err != nil {
-			irows.Close()
-			return nil, err
-		}
-		doc.Items = append(doc.Items, it)
-	}
-	irows.Close()
-	if err := irows.Err(); err != nil {
-		return nil, err
-	}
-	if err := s.enrichBatch(doc.Items); err != nil {
-		return nil, err
-	}
-	for _, it := range doc.Items {
-		// Active loan is derivable from loans; keep export canonical.
-		it.ActiveLoan = nil
-	}
-
-	loanRows, err := s.DB.Query(`SELECT id,item_id,borrower,loaned_at,due_at,returned_at,notes FROM loans ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	for loanRows.Next() {
-		var ln models.Loan
-		var due, ret sql.NullString
-		if err := loanRows.Scan(&ln.ID, &ln.ItemID, &ln.Borrower, &ln.LoanedAt, &due, &ret, &ln.Notes); err != nil {
-			loanRows.Close()
-			return nil, err
-		}
-		if due.Valid {
-			ln.DueAt = &due.String
-		}
-		if ret.Valid {
-			ln.ReturnedAt = &ret.String
-		}
-		doc.Loans = append(doc.Loans, ln)
-	}
-	loanRows.Close()
-	if err := loanRows.Err(); err != nil {
-		return nil, err
-	}
-
-	prows, err := s.DB.Query(`SELECT id,item_id,filename,mime,size,created_at FROM photos ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	for prows.Next() {
-		var p models.Photo
-		if err := prows.Scan(&p.ID, &p.ItemID, &p.Filename, &p.Mime, &p.Size, &p.CreatedAt); err != nil {
-			prows.Close()
-			return nil, err
-		}
-		doc.Photos = append(doc.Photos, p)
-	}
-	prows.Close()
-	return doc, prows.Err()
+	// Active loan is derivable from loans; keep export canonical.
+	it.ActiveLoan = nil
+	return &it, nil
 }
 
 // csvCell neutralises spreadsheet formula injection: a cell starting
@@ -2162,23 +3046,54 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", "format must be json or csv")
 		return
 	}
-	doc, err := s.buildExport()
+	// Stream inside one read snapshot: the export is a consistent
+	// point-in-time view (an export taken during writes is always
+	// re-importable) without loading the inventory into memory.
+	// WAL readers do not block writers, so a slow download does
+	// not stall the server; it only pins old WAL pages.
+	wrote := false
+	err := s.readSnapshot(r.Context(), func(q querier) error {
+		var err error
+		wrote, err = s.streamExport(r.Context(), q, w, format)
+		return err
+	})
 	if err != nil {
+		if wrote {
+			// Headers/body already sent; the client sees a
+			// truncated download rather than a corrupt mix of
+			// export and error JSON.
+			s.logger().Error("export failed mid-stream", "err", err)
+			return
+		}
 		s.fail(w, err)
-		return
 	}
-	switch format {
-	case "json":
-		w.Header().Set("Content-Disposition", `attachment; filename="agentic-export.json"`)
-		writeJSON(w, 200, doc)
-	case "csv":
+}
+
+func (s *Server) streamExport(ctx context.Context, q querier, w http.ResponseWriter, format string) (bool, error) {
+	flush := func() {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+	if format == "csv" {
+		rows, err := q.QueryContext(ctx, `SELECT `+exportItemCols+itemFrom+` ORDER BY items.id`)
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="agentic-items.csv"`)
+		w.WriteHeader(200)
 		cw := csv.NewWriter(w)
 		_ = cw.Write([]string{"id", "title", "creator", "category", "format", "platform", "condition",
 			"location", "barcode", "isbn", "purchase_price_cents", "purchase_date", "purchase_source",
 			"rating", "tags", "notes", "created_at", "updated_at"})
-		for _, it := range doc.Items {
+		n := 0
+		for rows.Next() {
+			it, err := scanExportItem(rows)
+			if err != nil {
+				return true, err
+			}
 			price, rating := "", ""
 			if it.PurchasePriceCents != nil {
 				price = strconv.FormatInt(*it.PurchasePriceCents, 10)
@@ -2193,13 +3108,150 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 			for i := range row {
 				row[i] = csvCell(row[i])
 			}
-			_ = cw.Write(row)
+			if err := cw.Write(row); err != nil {
+				return true, err
+			}
+			if n++; n%200 == 0 {
+				cw.Flush()
+				if err := cw.Error(); err != nil {
+					return true, err
+				}
+				flush()
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return true, err
 		}
 		cw.Flush()
-		if err := cw.Error(); err != nil {
-			s.logger().Error("csv export failed mid-stream", "err", err)
-		}
+		return true, cw.Error()
 	}
+
+	// Surface database errors (and establish the snapshot) before
+	// committing to a 200 response.
+	var probe int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM categories`).Scan(&probe); err != nil {
+		return false, err
+	}
+	// JSON: write the ExportDoc shape incrementally, one row at a
+	// time. Section queries run sequentially on the snapshot.
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", `attachment; filename="agentic-export.json"`)
+	w.WriteHeader(200)
+	enc := json.NewEncoder(w)
+	writeRaw := func(v string) error {
+		_, err := io.WriteString(w, v)
+		return err
+	}
+	writeValue := func(v any) error { return enc.Encode(v) }
+	// Encoder adds a newline after each value; that is valid JSON
+	// whitespace between tokens.
+	exportedAt, _ := json.Marshal(now())
+	if err := writeRaw(`{"version":1,"exported_at":` + string(exportedAt)); err != nil {
+		return true, err
+	}
+
+	section := func(name string, query string, scan func(*sql.Rows) (any, error)) error {
+		if err := writeRaw(`,"` + name + `":[`); err != nil {
+			return err
+		}
+		rows, err := q.QueryContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		first := true
+		n := 0
+		for rows.Next() {
+			v, err := scan(rows)
+			if err != nil {
+				return err
+			}
+			if !first {
+				if err := writeRaw(","); err != nil {
+					return err
+				}
+			}
+			first = false
+			if err := writeValue(v); err != nil {
+				return err
+			}
+			if n++; n%200 == 0 {
+				flush()
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return writeRaw("]")
+	}
+
+	if err := section("categories",
+		`SELECT id,name,icon,color,created_at FROM categories ORDER BY id`,
+		func(rows *sql.Rows) (any, error) {
+			var c models.Category
+			err := rows.Scan(&c.ID, &c.Name, &c.Icon, &c.Color, &c.CreatedAt)
+			return c, err
+		}); err != nil {
+		return true, err
+	}
+	if err := section("locations",
+		`SELECT id,name,parent_id,notes FROM locations ORDER BY id`,
+		func(rows *sql.Rows) (any, error) {
+			var loc models.Location
+			var parent sql.NullInt64
+			err := rows.Scan(&loc.ID, &loc.Name, &parent, &loc.Notes)
+			if parent.Valid {
+				loc.ParentID = &parent.Int64
+			}
+			return loc, err
+		}); err != nil {
+		return true, err
+	}
+	if err := section("tags",
+		`SELECT t.id,t.name,COUNT(it.item_id) FROM tags t
+		 LEFT JOIN item_tags it ON it.tag_id=t.id GROUP BY t.id ORDER BY t.id`,
+		func(rows *sql.Rows) (any, error) {
+			var t models.Tag
+			err := rows.Scan(&t.ID, &t.Name, &t.Count)
+			return t, err
+		}); err != nil {
+		return true, err
+	}
+	if err := section("items",
+		`SELECT `+exportItemCols+itemFrom+` ORDER BY items.id`,
+		func(rows *sql.Rows) (any, error) { return scanExportItem(rows) }); err != nil {
+		return true, err
+	}
+	if err := section("loans",
+		`SELECT id,item_id,borrower,loaned_at,due_at,returned_at,notes FROM loans ORDER BY id`,
+		func(rows *sql.Rows) (any, error) {
+			var ln models.Loan
+			var due, ret sql.NullString
+			err := rows.Scan(&ln.ID, &ln.ItemID, &ln.Borrower, &ln.LoanedAt, &due, &ret, &ln.Notes)
+			if due.Valid {
+				ln.DueAt = &due.String
+			}
+			if ret.Valid {
+				ln.ReturnedAt = &ret.String
+			}
+			return ln, err
+		}); err != nil {
+		return true, err
+	}
+	if err := section("photos",
+		`SELECT id,item_id,filename,mime,size,created_at FROM photos ORDER BY id`,
+		func(rows *sql.Rows) (any, error) {
+			var p models.Photo
+			err := rows.Scan(&p.ID, &p.ItemID, &p.Filename, &p.Mime, &p.Size, &p.CreatedAt)
+			return p, err
+		}); err != nil {
+		return true, err
+	}
+	if err := writeRaw("}\n"); err != nil {
+		return true, err
+	}
+	flush()
+	return true, nil
 }
 
 // validateImport checks the whole document before anything is
@@ -2207,28 +3259,52 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 // and reports the actual problem instead of a raw SQLite error.
 // It also normalises fields in place (trims, empty dates to nil).
 func validateImport(doc *ExportDoc) string {
+	// Every top-level array must be present. Export always writes
+	// them all; a missing array almost certainly means a typo'd
+	// field name or a truncated document, and treating it as
+	// "empty" would wipe that part of the inventory.
+	for _, f := range []struct {
+		name    string
+		present bool
+	}{
+		{"categories", doc.Categories != nil},
+		{"locations", doc.Locations != nil},
+		{"tags", doc.Tags != nil},
+		{"items", doc.Items != nil},
+		{"loans", doc.Loans != nil},
+		{"photos", doc.Photos != nil},
+	} {
+		if !f.present {
+			return f.name + " is required (use [] for none); refusing to treat a missing field as empty"
+		}
+	}
+	if doc.ExportedAt != "" && !validDate(doc.ExportedAt) {
+		return "exported_at is not a valid date"
+	}
 	const maxRows = 100_000
 	for _, c := range []struct {
 		name string
 		n    int
 	}{{"categories", len(doc.Categories)}, {"locations", len(doc.Locations)},
-		{"tags", len(doc.Tags)}, {"items", len(doc.Items)}, {"loans", len(doc.Loans)}} {
+		{"tags", len(doc.Tags)}, {"items", len(doc.Items)}, {"loans", len(doc.Loans)},
+		{"photos", len(doc.Photos)}} {
 		if c.n > maxRows {
 			return fmt.Sprintf("too many %s (max %d)", c.name, maxRows)
 		}
 	}
+	// IDs must be positive and unique. ID 0 used to be auto-assigned
+	// on insert while references to it could never resolve, leaving
+	// half-broken data; export always writes real IDs.
 	seenIDs := func(kind string, ids []int64) (map[int64]bool, string) {
 		set := map[int64]bool{}
 		for _, id := range ids {
-			if id < 0 {
-				return nil, fmt.Sprintf("%s id %d must not be negative", kind, id)
+			if id <= 0 {
+				return nil, fmt.Sprintf("%s id %d must be a positive integer", kind, id)
 			}
-			if id > 0 {
-				if set[id] {
-					return nil, fmt.Sprintf("duplicate %s id %d", kind, id)
-				}
-				set[id] = true
+			if set[id] {
+				return nil, fmt.Sprintf("duplicate %s id %d", kind, id)
 			}
+			set[id] = true
 		}
 		return set, ""
 	}
@@ -2248,7 +3324,9 @@ func validateImport(doc *ExportDoc) string {
 			return fmt.Sprintf("category %d: %s", c.ID, msg)
 		}
 		c.Name, c.Icon, c.Color = in.Name, in.Icon, in.Color
-		key := strings.ToLower(c.Name)
+		// Same Unicode fold as the database uniqueness, so an
+		// export can always be re-imported (Éclair/éclair).
+		key := db.FoldName(c.Name)
 		if catNames[key] {
 			return "duplicate category name " + strconv.Quote(c.Name)
 		}
@@ -2278,23 +3356,50 @@ func validateImport(doc *ExportDoc) string {
 			if *loc.ParentID <= 0 || !locationSet[*loc.ParentID] {
 				return fmt.Sprintf("location %d: parent_id %d is not in the import", loc.ID, *loc.ParentID)
 			}
-			if loc.ID > 0 {
-				parentOf[loc.ID] = *loc.ParentID
-			}
+			parentOf[loc.ID] = *loc.ParentID
 		}
 	}
-	for id := range parentOf {
-		visited := map[int64]bool{}
-		for cur := id; ; {
-			if visited[cur] {
-				return fmt.Sprintf("location %d: parent chain contains a cycle", id)
+	// Cycle/depth check with memoisation: each location is walked
+	// once, so a deep hierarchy is linear, not quadratic.
+	const (
+		unvisited = 0
+		visiting  = 1
+		done      = 2
+	)
+	state := map[int64]int{}
+	depthOf := map[int64]int{}
+	for _, loc := range doc.Locations {
+		if state[loc.ID] == done {
+			continue
+		}
+		var path []int64
+		cur := loc.ID
+		for {
+			if state[cur] == visiting {
+				return fmt.Sprintf("location %d: parent chain contains a cycle", loc.ID)
 			}
-			visited[cur] = true
+			if state[cur] == done {
+				break
+			}
+			state[cur] = visiting
+			path = append(path, cur)
 			parent, ok := parentOf[cur]
 			if !ok {
 				break
 			}
 			cur = parent
+		}
+		depth := depthOf[cur]
+		if state[cur] != done {
+			depth = -1 // cur is the root at the end of path
+		}
+		for i := len(path) - 1; i >= 0; i-- {
+			depth++
+			if depth > 10000 {
+				return fmt.Sprintf("location %d: parent chain too deep", loc.ID)
+			}
+			depthOf[path[i]] = depth
+			state[path[i]] = done
 		}
 	}
 
@@ -2312,7 +3417,10 @@ func validateImport(doc *ExportDoc) string {
 		if name == "" || len([]rune(name)) > 100 {
 			return fmt.Sprintf("tag %d: name must be 1-100 characters", doc.Tags[i].ID)
 		}
-		key := strings.ToLower(name)
+		if doc.Tags[i].Count < 0 {
+			return fmt.Sprintf("tag %d: count must not be negative", doc.Tags[i].ID)
+		}
+		key := db.FoldName(name)
 		if tagNames[key] {
 			return "duplicate tag name " + strconv.Quote(name)
 		}
@@ -2331,6 +3439,9 @@ func validateImport(doc *ExportDoc) string {
 		return msg
 	}
 	for _, it := range doc.Items {
+		if it.ActiveLoan != nil {
+			return fmt.Sprintf("item %d: active_loan is derived from loans and must be null in an import", it.ID)
+		}
 		in := models.ItemInput{Title: it.Title, Creator: it.Creator, CategoryID: it.CategoryID,
 			Format: it.Format, Platform: it.Platform, Condition: it.Condition, LocationID: it.LocationID,
 			Barcode: it.Barcode, ISBN: it.ISBN, PurchasePriceCents: it.PurchasePriceCents,
@@ -2401,6 +3512,53 @@ func validateImport(doc *ExportDoc) string {
 			activeByItem[ln.ItemID] = true
 		}
 	}
+
+	// Photo metadata is validated even though the files are not
+	// restored by JSON import: it is part of the document, subject
+	// to the same row cap as everything else, and a malformed entry
+	// indicates a corrupt/typo'd document.
+	photoIDs := make([]int64, len(doc.Photos))
+	for i, ph := range doc.Photos {
+		photoIDs[i] = ph.ID
+	}
+	if _, msg := seenIDs("photo", photoIDs); msg != "" {
+		return msg
+	}
+	photoFiles := map[string]bool{}
+	photosPerItem := map[int64]int{}
+	for i := range doc.Photos {
+		ph := &doc.Photos[i]
+		if !itemSet[ph.ItemID] {
+			return fmt.Sprintf("photo %d: item_id %d is not in the import", ph.ID, ph.ItemID)
+		}
+		photosPerItem[ph.ItemID]++
+		if photosPerItem[ph.ItemID] > maxPhotosPerItm {
+			return fmt.Sprintf("item %d has more than %d photos", ph.ItemID, maxPhotosPerItm)
+		}
+		if ph.Filename == "" || len(ph.Filename) > 255 ||
+			ph.Filename != filepath.Base(ph.Filename) ||
+			strings.ContainsAny(ph.Filename, `/\`) ||
+			ph.Filename == "." || ph.Filename == ".." {
+			return fmt.Sprintf("photo %d: filename must be a plain file name", ph.ID)
+		}
+		if photoFiles[ph.Filename] {
+			return "duplicate photo filename " + strconv.Quote(ph.Filename)
+		}
+		photoFiles[ph.Filename] = true
+		ext, ok := photoTypes[ph.Mime]
+		if !ok {
+			return fmt.Sprintf("photo %d: mime must be image/jpeg, image/png, image/gif or image/webp", ph.ID)
+		}
+		if !strings.HasSuffix(strings.ToLower(ph.Filename), ext) {
+			return fmt.Sprintf("photo %d: filename extension does not match mime %s", ph.ID, ph.Mime)
+		}
+		if ph.Size <= 0 || ph.Size > maxPhotoBytes {
+			return fmt.Sprintf("photo %d: size must be between 1 and %d", ph.ID, maxPhotoBytes)
+		}
+		if ph.CreatedAt != "" && !validDate(ph.CreatedAt) {
+			return fmt.Sprintf("photo %d: created_at is not a valid date", ph.ID)
+		}
+	}
 	return ""
 }
 
@@ -2419,7 +3577,8 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, err := s.DB.Begin()
+	ctx := r.Context()
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -2427,7 +3586,7 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 	// Photo rows are cleared by import; remember the files so they
 	// can be removed from disk once the transaction commits.
-	prows, err := tx.Query(`SELECT filename FROM photos`)
+	prows, err := tx.QueryContext(ctx, `SELECT filename FROM photos`)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -2447,52 +3606,113 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	// Constraint failures are the document's fault (400); anything
+	// else is a server/database failure and must be reported as
+	// such, not mislabelled as bad input.
+	failImport := func(what string, err error) {
+		if isConstraintErr(err) {
+			s.logger().Warn("import rejected by constraint", "stage", what, "err", err)
+			writeErr(w, 400, "validation", what+" import failed; existing data was left unchanged")
+			return
+		}
+		s.logger().Error("import failed", "stage", what, "err", err)
+		writeErr(w, 500, "internal", "internal server error")
+	}
+	// Drop the FTS triggers for the bulk delete/load (recreated
+	// below, then the index is rebuilt once) instead of maintaining
+	// the index row by row and then rebuilding it anyway. DDL is
+	// transactional in SQLite, so a rollback restores them.
+	triggerSQL, err := captureFTSTriggers(ctx, tx)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	for _, name := range []string{"items_fts_ai", "items_fts_ad", "items_fts_au"} {
+		if _, err := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+name); err != nil {
+			s.fail(w, err)
+			return
+		}
+	}
 	// Defer FK checks to commit so location parent ordering is forgiving.
-	if _, err := tx.Exec(`PRAGMA defer_foreign_keys = ON`); err != nil {
+	if _, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys = ON`); err != nil {
 		s.fail(w, err)
 		return
 	}
 	for _, stmt := range []string{
 		`DELETE FROM loans`, `DELETE FROM item_tags`, `DELETE FROM photos`,
 		`DELETE FROM items`, `DELETE FROM tags`, `DELETE FROM locations`, `DELETE FROM categories`,
+		// Stored idempotency responses may reference replaced
+		// inventory; clear them (the import's own key, if any, is
+		// re-stored by the middleware after this handler returns).
+		`DELETE FROM idempotency_keys`,
 	} {
-		if _, err := tx.Exec(stmt); err != nil {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			s.fail(w, err)
 			return
 		}
 	}
 	ts := now()
-	failImport := func(what string, err error) {
-		s.logger().Error("import failed", "stage", what, "err", err)
-		writeErr(w, 400, "validation", what+" import failed; existing data was left unchanged")
+	prepare := func(query string) (*sql.Stmt, error) {
+		return tx.PrepareContext(ctx, query)
 	}
+	insertCategory, err := prepare(`INSERT INTO categories(id,name,name_fold,icon,color,created_at) VALUES(?,?,?,?,?,?)`)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer insertCategory.Close()
 	for _, c := range doc.Categories {
 		created := c.CreatedAt
 		if created == "" {
 			created = ts
 		}
-		if _, err := tx.Exec(`INSERT INTO categories(id,name,icon,color,created_at) VALUES(?,?,?,?,?)`,
-			nullID(c.ID), c.Name, c.Icon, c.Color, created); err != nil {
+		if _, err := insertCategory.ExecContext(ctx,
+			c.ID, c.Name, db.FoldName(c.Name), c.Icon, c.Color, created); err != nil {
 			failImport("category", err)
 			return
 		}
 	}
+	insertLocation, err := prepare(`INSERT INTO locations(id,name,parent_id,notes) VALUES(?,?,?,?)`)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer insertLocation.Close()
 	for _, loc := range doc.Locations {
-		if _, err := tx.Exec(`INSERT INTO locations(id,name,parent_id,notes) VALUES(?,?,?,?)`,
-			nullID(loc.ID), loc.Name, nullableInt(loc.ParentID), loc.Notes); err != nil {
+		if _, err := insertLocation.ExecContext(ctx,
+			loc.ID, loc.Name, nullableInt(loc.ParentID), loc.Notes); err != nil {
 			failImport("location", err)
 			return
 		}
 	}
 	// Tags first (preserving IDs, including ones no item uses) so
-	// setTags below reuses them by name.
+	// the tag writer below reuses them by folded name.
+	insertTag, err := prepare(`INSERT INTO tags(id,name,name_fold) VALUES(?,?,?)`)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer insertTag.Close()
 	for _, t := range doc.Tags {
-		if _, err := tx.Exec(`INSERT INTO tags(id,name) VALUES(?,?)`,
-			nullID(t.ID), t.Name); err != nil {
+		if _, err := insertTag.ExecContext(ctx, t.ID, t.Name, db.FoldName(t.Name)); err != nil {
 			failImport("tag", err)
 			return
 		}
 	}
+	insertItem, err := prepare(`INSERT INTO items(id,title,creator,category_id,format,platform,condition,
+		location_id,barcode,isbn,purchase_price_cents,purchase_date,purchase_source,notes,rating,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer insertItem.Close()
+	tw, err := newTagWriter(ctx, tx)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer tw.close()
 	for _, it := range doc.Items {
 		created, updated := it.CreatedAt, it.UpdatedAt
 		if created == "" {
@@ -2501,26 +3721,26 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		if updated == "" {
 			updated = created
 		}
-		res, err := tx.Exec(`INSERT INTO items(id,title,creator,category_id,format,platform,condition,
-			location_id,barcode,isbn,purchase_price_cents,purchase_date,purchase_source,notes,rating,created_at,updated_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			nullID(it.ID), it.Title, it.Creator, nullableInt(it.CategoryID), it.Format, it.Platform,
+		if _, err := insertItem.ExecContext(ctx,
+			it.ID, it.Title, it.Creator, nullableInt(it.CategoryID), it.Format, it.Platform,
 			it.Condition, nullableInt(it.LocationID), it.Barcode, it.ISBN,
 			nullableInt(it.PurchasePriceCents), it.PurchaseDate, it.PurchaseSource, it.Notes,
-			nullableRating(it.Rating), created, updated)
-		if err != nil {
+			nullableRating(it.Rating), created, updated); err != nil {
 			failImport("item", err)
 			return
 		}
-		id := it.ID
-		if id == 0 {
-			id, _ = res.LastInsertId()
-		}
-		if err := setTags(tx, id, it.Tags); err != nil {
-			s.fail(w, err)
+		if err := tw.set(tx, it.ID, it.Tags); err != nil {
+			failImport("item tags", err)
 			return
 		}
 	}
+	insertLoan, err := prepare(`INSERT INTO loans(id,item_id,borrower,loaned_at,due_at,returned_at,notes)
+		VALUES(?,?,?,?,?,?,?)`)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer insertLoan.Close()
 	for _, ln := range doc.Loans {
 		var due, ret any
 		if ln.DueAt != nil {
@@ -2533,17 +3753,19 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		if loaned == "" {
 			loaned = ts
 		}
-		if _, err := tx.Exec(`INSERT INTO loans(id,item_id,borrower,loaned_at,due_at,returned_at,notes)
-			VALUES(?,?,?,?,?,?,?)`, nullID(ln.ID), ln.ItemID, ln.Borrower, loaned, due, ret, ln.Notes); err != nil {
+		if _, err := insertLoan.ExecContext(ctx,
+			ln.ID, ln.ItemID, ln.Borrower, loaned, due, ret, ln.Notes); err != nil {
 			failImport("loan", err)
 			return
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO items_fts(items_fts) VALUES('rebuild')`); err != nil {
-		s.fail(w, err)
-		return
+	for _, stmt := range triggerSQL {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			s.fail(w, err)
+			return
+		}
 	}
-	if _, err := tx.Exec(`INSERT INTO items_fts(items_fts) VALUES('optimize')`); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO items_fts(items_fts) VALUES('rebuild')`); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -2552,6 +3774,11 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.removePhotoFiles(oldPhotoFiles)
+	// Clear any pre-existing orphan photo files too (age-guarded so
+	// an in-flight upload is never deleted).
+	if _, err := s.CleanupOrphanPhotos(context.Background(), time.Hour); err != nil {
+		s.logger().Warn("orphan photo cleanup after import failed", "err", err)
+	}
 	writeJSON(w, 200, map[string]any{
 		"imported": map[string]int{
 			"categories": len(doc.Categories), "locations": len(doc.Locations),
@@ -2561,9 +3788,30 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func nullID(id int64) any {
-	if id <= 0 {
-		return nil
+// captureFTSTriggers returns the current FTS trigger definitions so
+// import can drop and faithfully recreate them, falling back to the
+// canonical definitions if any are missing.
+func captureFTSTriggers(ctx context.Context, tx *sql.Tx) ([]string, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT sql FROM sqlite_master WHERE type='trigger'
+		 AND name IN ('items_fts_ai','items_fts_ad','items_fts_au') AND sql IS NOT NULL`)
+	if err != nil {
+		return nil, err
 	}
-	return id
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var stmt string
+		if err := rows.Scan(&stmt); err != nil {
+			return nil, err
+		}
+		out = append(out, stmt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) != 3 {
+		return db.FTSTriggerSQL, nil
+	}
+	return out, nil
 }

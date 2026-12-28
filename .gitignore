@@ -24,3 +24,14 @@ photos/
 .idea/
 .vscode/
 .DS_Store
+
+# Backup / export artifacts (contain the whole inventory)
+*.tar.gz
+*.tgz
+agentic-backup*
+agentic-export*.json
+agentic-items*.csv
+*.pre-restore-*/
+.*.agentic.lock
+.agentic-restore-*/
+*.db-journal

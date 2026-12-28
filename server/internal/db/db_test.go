@@ -80,6 +80,11 @@ func TestDuplicateActiveLoansRepairedOnOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Simulate a pre-index (schema version 1) database: repair runs
+	// as part of migration, not on every open of a current database.
+	if _, err := conn.Exec(`PRAGMA user_version = 1`); err != nil {
+		t.Fatal(err)
+	}
 	conn.Close()
 
 	conn, err = Open(dir)

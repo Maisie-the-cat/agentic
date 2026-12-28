@@ -25,6 +25,10 @@ func seedDataDir(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(dir, "photos", "cover.jpg"), []byte("jpeg-bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := conn.Exec(`INSERT INTO photos(item_id,filename,mime,size,created_at)
+		VALUES(1,'cover.jpg','image/jpeg',10,'2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
 	return dir
 }
 

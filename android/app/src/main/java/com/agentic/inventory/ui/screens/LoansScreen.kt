@@ -1,5 +1,7 @@
 package com.agentic.inventory.ui.screens
 
+import com.agentic.inventory.ui.icons.AppIcons
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,7 +16,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -33,7 +34,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.agentic.inventory.ui.components.EmptyState
@@ -76,16 +76,25 @@ fun LoansScreen(
             Column(Modifier.fillMaxSize()) {
                 if (error != null) {
                     Text(
-                        error!!,
+                        "Couldn't load loans: ${error!!}",
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.sm),
                     )
                 }
                 if (loans.isEmpty() && !loading) {
                     EmptyState(
-                        title = "Nothing on loan",
-                        body = "When you lend a book, DVD or game, it will show up here " +
-                            "until it comes back.",
+                        title = if (error != null) {
+                            "Loans unavailable"
+                        } else {
+                            "Nothing on loan"
+                        },
+                        body = if (error != null) {
+                            "The loan list couldn't be loaded, so this may " +
+                                "not be empty. Pull to refresh to try again."
+                        } else {
+                            "When you lend a book, DVD or game, it will show " +
+                                "up here until it comes back."
+                        },
                         modifier = Modifier.padding(top = Spacing.xxl),
                     )
                 } else {
@@ -150,7 +159,7 @@ fun LoansScreen(
                                         shape = RoundedCornerShape(16.dp),
                                         modifier = Modifier.fillMaxWidth().height(52.dp),
                                     ) {
-                                        Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = null)
+                                        Icon(AppIcons.KeyboardReturn, contentDescription = null)
                                         Spacer(Modifier.size(Spacing.sm))
                                         Text(if (loan.id in returning) "Returning…" else "Mark returned")
                                     }

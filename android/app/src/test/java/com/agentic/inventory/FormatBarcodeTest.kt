@@ -101,6 +101,44 @@ class BarcodeTest {
     }
 
     @Test
+    fun `isbn 10 and 13 convert and match`() {
+        assertEquals("9780441172719", Barcode.isbn10To13("0441172717"))
+        assertEquals("0441172717", Barcode.isbn13To10("9780441172719"))
+        assertTrue(Barcode.matches("0441172717", "978-0-441-17271-9"))
+        assertTrue(Barcode.matches("9780441172719", "0441172717"))
+        // 979 ISBN-13 has no ISBN-10 form.
+        assertEquals(null, Barcode.isbn13To10("9791090636071"))
+    }
+
+    @Test
+    fun `upc-e expands and matches upc-a`() {
+        // 01234565 (UPC-E) == 012345000065 (UPC-A).
+        assertTrue(Barcode.isValidUpcE("01234565"))
+        assertEquals("012345000065", Barcode.upcEToUpcA("01234565"))
+        assertTrue(Barcode.matches("01234565", "012345000065"))
+        assertTrue(Barcode.matches("01234565", "0012345000065")) // EAN-13 form
+        assertTrue(Barcode.isPlausible("01234565"))
+        // Format-aware: an EAN-8 reading must not expand as UPC-E.
+        assertTrue(
+            "012345000065" !in Barcode.equivalentCodes("01234565", "EAN_8")
+        )
+        assertTrue(
+            "012345000065" in Barcode.equivalentCodes("01234565", "UPC_E")
+        )
+    }
+
+    @Test
+    fun `upc-a matches zero-padded ean13`() {
+        assertTrue(Barcode.matches("036000291452", "0036000291452"))
+    }
+
+    @Test
+    fun `format-aware normalisation keeps code128 characters`() {
+        assertEquals("ABC-123 x", Barcode.normaliseForFormat(" ABC-123 x ", "CODE_128"))
+        assertEquals("9780441172719", Barcode.normaliseForFormat("978-0-441-17271-9", "EAN_13"))
+    }
+
+    @Test
     fun `normalise strips separators`() {
         assertEquals("9780441172719", Barcode.normalise(" 978-0-441 17271-9 "))
         assertEquals("080442957X", Barcode.normalise("0-8044-2957-x"))

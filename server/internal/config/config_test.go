@@ -41,3 +41,19 @@ func TestLoopbackAndValidation(t *testing.T) {
 		t.Fatal("16-char token should not be flagged weak")
 	}
 }
+
+func TestParseTrustedProxies(t *testing.T) {
+	prefixes, err := ParseTrustedProxies("127.0.0.1, 10.0.0.0/8, ::1")
+	if err != nil || len(prefixes) != 3 {
+		t.Fatalf("parse: %v %v", prefixes, err)
+	}
+	if got, err := ParseTrustedProxies(""); err != nil || len(got) != 0 {
+		t.Fatalf("empty: %v %v", got, err)
+	}
+	if _, err := ParseTrustedProxies("not-an-ip"); err == nil {
+		t.Fatal("invalid proxy should error")
+	}
+	if _, err := ParseTrustedProxies("10.0.0.0/99"); err == nil {
+		t.Fatal("invalid CIDR should error")
+	}
+}

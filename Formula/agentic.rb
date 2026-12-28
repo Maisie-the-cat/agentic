@@ -1,9 +1,11 @@
 # Homebrew formula for the agentic inventory server.
 #
 # Status: UNVERIFIED on macOS (no Mac/Homebrew was available when this was
-# written; Ruby was not available in the build environment either, so this
-# file has only been reviewed by eye). Treat the first real install as a
-# test and fix whatever breaks.
+# written). CI now has a macOS job (.github/workflows/ci.yml) that taps
+# the checkout, installs --HEAD, runs `brew test` and smoke-tests
+# `brew services`, but until that job has actually run green this file
+# is still unproven. Treat the first real install as a test and fix
+# whatever breaks.
 #
 # This is currently a HEAD-only formula: there is no tagged release yet, so
 # there is deliberately no `url`/`sha256` stanza. (An earlier draft carried
@@ -49,12 +51,23 @@ class Agentic < Formula
   end
 
   service do
-    # Loopback only, matching the server's own default. LAN access is a
-    # deliberate opt-in (see caveats); do not change this to 0.0.0.0 here.
-    run [opt_bin/"agentic", "serve", "--addr", "127.0.0.1:8471"]
-    keep_alive true
+    # Bind address is configurable via AGENTIC_ADDR (the server reads it
+    # as the default that --addr would override; no --addr is passed
+    # here precisely so the environment wins). Loopback only by
+    # default, matching the server's own default; LAN access is a
+    # deliberate opt-in (see caveats for how to change it).
+    run [opt_bin/"agentic", "serve"]
+    environment_variables AGENTIC_ADDR: "127.0.0.1:8471"
+    # Restart only after a crash/non-zero exit, not after a clean stop,
+    # and at most once a minute: a server that fails immediately (bad
+    # data dir, port taken) must not spin in a tight restart loop
+    # filling the log. launchd's own default throttle is 10 seconds.
+    keep_alive successful_exit: false
+    throttle_interval 60
+    # stdout and stderr in separate files. Neither launchd nor
+    # Homebrew rotates these; see caveats for bounding them.
     log_path var/"log/agentic.log"
-    error_log_path var/"log/agentic.log"
+    error_log_path var/"log/agentic-error.log"
   end
 
   def caveats
@@ -66,16 +79,31 @@ class Agentic < Formula
       IMPORTANT: generate your API token BEFORE starting the service:
         agentic token
       Otherwise the server generates one on first start and prints it to
-      its log (#{var}/log/agentic.log under `brew services`), where it
-      would sit in plain text. `agentic token` rotates it at any time;
-      only its SHA-256 hash is stored.
+      its error log (#{var}/log/agentic-error.log under `brew services`),
+      where it would sit in plain text. `agentic token` rotates it at
+      any time; only its SHA-256 hash is stored.
 
-      The service binds 127.0.0.1:8471 only. To reach it from the Android
-      app on your LAN, stop the service and run it manually with:
+      The service binds 127.0.0.1:8471 only (AGENTIC_ADDR in the
+      service definition). To reach it from the Android app on your
+      LAN, either run it manually instead:
         agentic serve --addr 0.0.0.0:8471
-      Only do this on a network you trust: traffic is plain HTTP and the
-      API token is the only authentication. Never expose it directly to
-      the internet; use Tailscale/WireGuard or a TLS reverse proxy.
+      or edit AGENTIC_ADDR to 0.0.0.0:8471 in the generated launchd
+      plist (~/Library/LaunchAgents/homebrew.mxcl.agentic.plist) and
+      `brew services restart agentic`. Note the plist is regenerated
+      when the formula is reinstalled/upgraded, so reapply the edit
+      then. Only do this on a network you trust: traffic is plain HTTP
+      and the API token is the only authentication. Never expose it
+      directly to the internet; use Tailscale/WireGuard or a TLS
+      reverse proxy.
+
+      Logs: #{var}/log/agentic.log (stdout) and
+      #{var}/log/agentic-error.log (stderr). launchd does not rotate
+      them, so they grow without bound (one line per request). Bound
+      them with newsyslog (see `man newsyslog` for the config format;
+      a user config can live in ~/Library/Logs/newsyslog.conf and be
+      run from cron/launchd), or truncate them while the service is
+      stopped. The service restarts at most once a minute after a
+      crash, so a failing server cannot fill the log in a tight loop.
 
       Run as a background service with:
         brew services start agentic

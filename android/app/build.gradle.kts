@@ -25,8 +25,8 @@ android {
 
     buildTypes {
         release {
-            // R8 + resource shrinking: the extended-icons and ML Kit
-            // dependencies make an unshrunk APK needlessly large.
+            // R8 + resource shrinking: ML Kit makes an unshrunk APK
+            // needlessly large.
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -61,9 +61,8 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
-    implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material.icons.extended)
+    implementation(libs.androidx.compose.material.icons.core)
 
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
