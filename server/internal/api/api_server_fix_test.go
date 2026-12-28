@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -258,10 +259,10 @@ func TestOptimisticConcurrencyAndAuthLimiterBuckets(t *testing.T) {
 	l := &authLimiter{failures: map[string][]time.Time{}}
 	nowT := time.Now()
 	for i := 0; i < authFailLimit; i++ {
-		l.recordFailure("203.0.113.1", nowT, "attackerfp")
+		l.recordFailure(net.IPv4(203, 0, 113, 1).String(), nowT, "attackerfp")
 	}
-	l.recordSuccess("203.0.113.1", "legitfp")
-	if !l.limited("203.0.113.1", nowT, "attackerfp") {
+	l.recordSuccess(net.IPv4(203, 0, 113, 1).String(), "legitfp")
+	if !l.limited(net.IPv4(203, 0, 113, 1).String(), nowT, "attackerfp") {
 		t.Fatal("success cleared attacker's failures on shared IP")
 	}
 }

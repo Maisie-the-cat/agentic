@@ -3540,11 +3540,18 @@ type ExportDoc struct {
 // derived tables joined once, not correlated subqueries re-run for
 // every item row. The ordered inner selects feed json_group_array
 // in tag-fold / photo-id order.
-const exportItemCols = itemCols + `,
+// Single static literal (no concatenation) so the query is plainly
+// not dynamically constructed.
+const exportItemsQuery = `SELECT items.id, items.title, items.creator, items.category_id,
+	COALESCE(c.name,''), items.format, items.platform, items.condition,
+	items.location_id, COALESCE(l.name,''), items.barcode, items.isbn,
+	items.purchase_price_cents, items.purchase_date, items.purchase_source,
+	items.notes, items.rating, items.created_at, items.updated_at,
 	COALESCE(export_tags.tags_json, '[]'),
-	COALESCE(export_photos.photo_ids_json, '[]')`
-
-const exportItemFrom = itemFrom + `
+	COALESCE(export_photos.photo_ids_json, '[]')
+	FROM items
+	LEFT JOIN categories c ON c.id = items.category_id
+	LEFT JOIN locations l ON l.id = items.location_id
 	LEFT JOIN (
 		SELECT item_id, json_group_array(name) AS tags_json FROM (
 			SELECT it.item_id AS item_id, t.name AS name
@@ -3554,7 +3561,8 @@ const exportItemFrom = itemFrom + `
 	LEFT JOIN (
 		SELECT item_id, json_group_array(id) AS photo_ids_json FROM (
 			SELECT item_id, id FROM photos ORDER BY item_id, id)
-		GROUP BY item_id) export_photos ON export_photos.item_id = items.id`
+		GROUP BY item_id) export_photos ON export_photos.item_id = items.id
+	ORDER BY items.id`
 
 func scanExportItem(rows *sql.Rows) (*models.Item, error) {
 	var it models.Item
@@ -3658,7 +3666,7 @@ func (s *Server) streamExport(ctx context.Context, q querier, w http.ResponseWri
 		}
 	}
 	if format == "csv" {
-		rows, err := q.QueryContext(ctx, `SELECT `+exportItemCols+exportItemFrom+` ORDER BY items.id`)
+		rows, err := q.QueryContext(ctx, exportItemsQuery)
 		if err != nil {
 			return false, err
 		}
@@ -3829,7 +3837,7 @@ func (s *Server) streamExport(ctx context.Context, q querier, w http.ResponseWri
 		return true, err
 	}
 	if err := section("items",
-		`SELECT `+exportItemCols+exportItemFrom+` ORDER BY items.id`,
+		exportItemsQuery,
 		func(rows *sql.Rows) (any, error) { return scanExportItem(rows) }); err != nil {
 		return true, err
 	}
