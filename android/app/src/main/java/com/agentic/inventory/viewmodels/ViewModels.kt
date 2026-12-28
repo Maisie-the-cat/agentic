@@ -142,7 +142,7 @@ class LibraryViewModel(private val repo: InventoryRepository) : ViewModel() {
 
     val visibleItems: StateFlow<List<ItemDto>> =
         combine(itemsWithHaystacks, _filter, debouncedQuery) { items, f, q ->
-            filterAndSort(items, f.copy(query = q))
+            filterAndSortWithHaystacks(items, f.copy(query = q))
         }.flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -195,9 +195,12 @@ class LibraryViewModel(private val repo: InventoryRepository) : ViewModel() {
                 " " + item.tags.joinToString(" ").lowercase(Locale.ROOT)
 
         fun filterAndSort(items: List<ItemDto>, f: LibraryFilter): List<ItemDto> =
-            filterAndSort(items.map { it to haystackOf(it) }, f)
+            filterAndSortWithHaystacks(items.map { it to haystackOf(it) }, f)
 
-        fun filterAndSort(
+        // Not an overload of filterAndSort: List<ItemDto> and
+        // List<Pair<ItemDto, String>> erase to the same JVM
+        // signature, which is a platform declaration clash.
+        fun filterAndSortWithHaystacks(
             items: List<Pair<ItemDto, String>>,
             f: LibraryFilter,
         ): List<ItemDto> {
