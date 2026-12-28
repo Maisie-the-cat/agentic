@@ -47,7 +47,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  *
  * A report contains only: stack trace (scrubbed, truncated), app
  * version, Android version, device model, exception type and the
- * crash timestamp. No inventory data, no server address, no token.
+ * crash timestamp. It carries no inventory fields, server
+ * address or token field of its own; the scrubbed stack trace is
+ * pattern-redacted, which cannot catch every possible shape.
  * The server scrubs again before storage and prunes after 90 days
  * / beyond the newest 500 (docs/API.md, "Crash reports").
  *

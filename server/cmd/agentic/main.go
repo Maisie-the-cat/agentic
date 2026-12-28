@@ -199,8 +199,10 @@ func serve(args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	mdnsEnabled, err := cfg.MDNSEnabled()
-	if err != nil {
+	// Validate the mDNS setting now; whether auto advertising is
+	// on is decided after binding, from the bound address (a
+	// hostname can resolve to loopback).
+	if _, err := cfg.MDNSEnabled(nil); err != nil {
 		return err
 	}
 	if len(trustedProxies) > 0 {
@@ -210,9 +212,6 @@ func serve(args []string, log *slog.Logger) error {
 	if cfg.TokenEnvWeak() {
 		log.Warn("AGENTIC_TOKEN is shorter than 16 characters and may be guessable; use a long random token")
 	}
-	if !cfg.AddrIsLoopback() {
-		log.Warn("binding a non-loopback address: traffic is plain HTTP and the bearer token is the only authentication; only do this on a network you trust", "addr", cfg.Addr)
-	}
 	// Bind before opening/generating anything so a port clash fails
 	// fast without side effects, and so the log line is truthful.
 	listener, err := net.Listen("tcp", cfg.Addr)
@@ -220,6 +219,14 @@ func serve(args []string, log *slog.Logger) error {
 		return fmt.Errorf("listen on %s: %w", cfg.Addr, err)
 	}
 	defer listener.Close()
+	boundLoopback := config.IsLoopbackAddr(listener.Addr())
+	mdnsEnabled, err := cfg.MDNSEnabled(listener.Addr())
+	if err != nil {
+		return err
+	}
+	if !boundLoopback {
+		log.Warn("binding a non-loopback address: traffic is plain HTTP and the bearer token is the only authentication; only do this on a network you trust", "addr", listener.Addr().String())
+	}
 	// Hold the data-directory lock for the server's lifetime so
 	// restore cannot rename the directory under a running server
 	// and a second server cannot share it.
@@ -305,7 +312,7 @@ func serve(args []string, log *slog.Logger) error {
 	// server is about to serve. Failure is a warning, never fatal:
 	// manual address entry always works.
 	if mdnsEnabled {
-		if cfg.AddrIsLoopback() {
+		if boundLoopback {
 			log.Warn("mDNS advertising forced on while bound to loopback: discovered clients will not be able to connect unless the bind address also reaches the LAN (see --addr)")
 		}
 		ips := mdns.AdvertiseIPs(listener.Addr())
@@ -1051,8 +1058,34 @@ func validateRestoredDB(path string) error {
 }
 
 func tableColumns(conn *sql.DB, table string) ([]string, error) {
-	// table is a fixed internal name, never user input.
-	rows, err := conn.Query(`PRAGMA table_info(` + table + `)`)
+	// Full literal queries chosen by switch: no SQL text is ever
+	// assembled from parts.
+	var query string
+	switch table {
+	case "categories":
+		query = `PRAGMA table_info(categories)`
+	case "locations":
+		query = `PRAGMA table_info(locations)`
+	case "items":
+		query = `PRAGMA table_info(items)`
+	case "tags":
+		query = `PRAGMA table_info(tags)`
+	case "item_tags":
+		query = `PRAGMA table_info(item_tags)`
+	case "photos":
+		query = `PRAGMA table_info(photos)`
+	case "loans":
+		query = `PRAGMA table_info(loans)`
+	case "settings":
+		query = `PRAGMA table_info(settings)`
+	case "idempotency_keys":
+		query = `PRAGMA table_info(idempotency_keys)`
+	case "crash_reports":
+		query = `PRAGMA table_info(crash_reports)`
+	default:
+		return nil, fmt.Errorf("unknown table %q", table)
+	}
+	rows, err := conn.Query(query)
 	if err != nil {
 		return nil, err
 	}

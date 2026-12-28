@@ -2,10 +2,10 @@
 package com.agentic.inventory.crash
 
 /**
- * Redacts credential-shaped and personal substrings from crash
- * report text before it is queued on disk — so a token that ended
- * up in an exception message is not sitting in a queue file, let
- * alone uploaded. The server scrubs again with the same rules
+ * Redacts recognised credential-shaped and personal substrings
+ * from crash report text before it is queued on disk, so a token
+ * in a recognised shape that ended up in an exception message is
+ * not sitting in a queue file, let alone uploaded. The server scrubs again with the same rules
  * before storage (server/internal/api/crash_reports.go); keep the
  * two in step.
  *
@@ -36,16 +36,30 @@ object CrashScrubber {
         """(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{4,}"""
     )
 
-    // "token": "value" (JSON-style, quoted key and value)
+    // "token": "value" (JSON-style, quoted key and value). Keys
+    // include camelCase/compound forms (authToken, userPassword,
+    // myDbPassword) and multiword forms ("user password"): a bare
+    // \btoken\b would miss every one of those.
     private val quotedSecret = Regex(
-        """(?i)("(?:access_token|refresh_token|id_token|auth_token|token|password|passwd|pwd|secret|client_secret|api[_-]?key|session|cookie)"\s*:\s*")[^"]*(")"""
+        """(?i)("(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)"\s*:\s*")[^"]*(")"""
     )
 
-    // token=value, password: value, ?api_key=value&... The value
-    // stops at whitespace or a delimiter so surrounding text and
-    // later query parameters survive.
+    // Password/secret fields, whose unquoted values may be a
+    // multiword passphrase (password: correct horse battery
+    // staple): the value runs over following plain words, stopping
+    // before another key=value field or a delimiter. This can
+    // over-redact the rest of a sentence after such a field;
+    // that is the safe direction for a crash report.
+    private val phraseSecret = Regex(
+        """(?i)\b(password|passwd|pwd|passphrase|secret|[a-z][a-z0-9_-]*?(?:password|passwd|pwd|passphrase|secret)|user password|client secret)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+(?:[ \t]+[A-Za-z0-9][A-Za-z0-9'\-]*\b)*)"""
+    )
+
+    // Other token-like fields: authToken=value, token: value,
+    // ?api_key=value&... The value is a single token and stops at
+    // whitespace or a delimiter so surrounding text and later
+    // query parameters survive.
     private val kvSecret = Regex(
-        """(?i)\b(access_token|refresh_token|id_token|auth_token|token|password|passwd|pwd|secret|client_secret|api[_-]?key|session|cookie|set-cookie)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+)"""
+        """(?i)\b(access_token|refresh_token|id_token|auth_token|token|client_secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|api key|private key|access token|refresh token|session id)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+)"""
     )
 
     // /home/<user>/..., /Users/<user>/..., C:\Users\<user>\...
@@ -69,12 +83,47 @@ object CrashScrubber {
     )
     private val longHex = Regex("""\b[0-9a-fA-F]{40,}\b""")
 
+    // Redacts password/secret fields, whose values may be
+    // multiword passphrases. A plain regex would also swallow the
+    // name of a following field ("password: correct horse
+    // apiKey=..." — apiKey looks like another passphrase word),
+    // leaving its value behind, so a match whose last word is
+    // immediately followed by '=' or ':' is trimmed back to
+    // before that word and scanning resumes there, letting the
+    // following field be scrubbed in its own right. Mirrors
+    // scrubPhraseSecrets in the server.
+    private fun scrubPhraseSecrets(text: String): String {
+        val out = StringBuilder()
+        var rest = text
+        while (true) {
+            val match = phraseSecret.find(rest) ?: break
+            var end = match.range.last + 1
+            val value = match.groupValues[3]
+            if (!value.startsWith("\"") && !value.startsWith("'") &&
+                end < rest.length && (rest[end] == '=' || rest[end] == ':')
+            ) {
+                val cut = value.lastIndexOfAny(charArrayOf(' ', '\t'))
+                if (cut > 0) {
+                    end = match.groups[3]!!.range.first + cut
+                }
+            }
+            out.append(rest.substring(0, match.range.first))
+            out.append(match.groupValues[1])
+            out.append(match.groupValues[2])
+            out.append("[redacted]")
+            rest = rest.substring(end)
+        }
+        out.append(rest)
+        return out.toString()
+    }
+
     fun scrub(text: String): String {
         var s = text
         s = urlCreds.replace(s, "$1[redacted]@")
         s = authHeader.replace(s, "$1[redacted]")
         s = bearer.replace(s, "Bearer [redacted]")
         s = quotedSecret.replace(s, "$1[redacted]$2")
+        s = scrubPhraseSecrets(s)
         s = kvSecret.replace(s, "$1$2[redacted]")
         s = homePath.replace(s, "$1[redacted]")
         s = winHomePath.replace(s, "$1[redacted]")

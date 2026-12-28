@@ -162,6 +162,80 @@ func checkCoreTables(q interface {
 	return nil
 }
 
+// auxObjects are the non-core tables and their indexes, with the
+// same definitions as migrations.sql (keep in sync). They are not
+// CoreTables: backup/token/doctor (OpenExisting) and restore accept
+// a database without them, and Open recreates any that are missing
+// at the current schema version instead of leaving the endpoints
+// that use them broken. Core tables are never recreated this way:
+// a missing core table means the file is not a usable agentic
+// database, and silently inventing an empty inventory would hide
+// that.
+var auxObjects = []struct {
+	kind, name, ddl string
+}{
+	{"table", "idempotency_keys", `CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key TEXT NOT NULL,
+  method TEXT NOT NULL,
+  path TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  status INTEGER NOT NULL DEFAULT 0,
+  content_type TEXT NOT NULL DEFAULT '',
+  response_body BLOB,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (key, method, path)
+)`},
+	{"index", "idx_idempotency_created",
+		`CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at)`},
+	{"table", "crash_reports", `CREATE TABLE IF NOT EXISTS crash_reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_report_id TEXT NOT NULL DEFAULT '',
+  occurred_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  app_version TEXT NOT NULL DEFAULT '',
+  android_version TEXT NOT NULL DEFAULT '',
+  device_model TEXT NOT NULL DEFAULT '',
+  exception_type TEXT NOT NULL DEFAULT '',
+  stack_trace TEXT NOT NULL CHECK (length(stack_trace) > 0)
+)`},
+	{"index", "idx_crash_reports_client_id",
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_crash_reports_client_id ON crash_reports(client_report_id) WHERE client_report_id <> ''`},
+	{"index", "idx_crash_reports_created",
+		`CREATE INDEX IF NOT EXISTS idx_crash_reports_created ON crash_reports(created_at DESC, id DESC)`},
+}
+
+// ensureAuxTables recreates any missing auxiliary table/index. The
+// common case (all present) is read-only checks, so startup still
+// takes no write lock.
+func ensureAuxTables(conn *sql.DB) error {
+	var missing []string
+	for _, obj := range auxObjects {
+		var n int
+		if err := conn.QueryRow(
+			`SELECT COUNT(*) FROM sqlite_master WHERE type=? AND name=?`,
+			obj.kind, obj.name).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			missing = append(missing, obj.ddl)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	tx, err := conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, ddl := range missing {
+		if _, err := tx.Exec(ddl); err != nil {
+			return fmt.Errorf("recreate missing auxiliary schema: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
 // Open creates the data directory, opens agentic.db inside it with WAL
 // and foreign keys enabled, migrates if the schema is older than
 // SchemaVersion, and seeds default categories on first run only.
@@ -194,9 +268,14 @@ func Open(dataDir string) (*sql.DB, error) {
 		return nil, fmt.Errorf("database schema version %d is newer than this binary supports (%d); upgrade agentic", version, SchemaVersion)
 	}
 	if version == SchemaVersion {
-		// Current schema: no migrations, no repair statements, no
-		// write transaction on every startup.
+		// Current schema: no migrations and no write transaction
+		// on every startup, beyond recreating any missing
+		// auxiliary tables/indexes (see ensureAuxTables).
 		if err := checkCoreTables(conn); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		if err := ensureAuxTables(conn); err != nil {
 			conn.Close()
 			return nil, err
 		}
@@ -329,9 +408,42 @@ func tableExists(tx *sql.Tx, name string) (bool, error) {
 	return n > 0, err
 }
 
-func columnExists(tx *sql.Tx, table, column string) (bool, error) {
-	// table is a fixed internal name, never user input.
-	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
+// foldSpec carries the full literal statements for one
+// name_fold table. No SQL text is ever assembled from parts: the
+// table/child names are used only for existence checks and error
+// messages, never interpolated into a query.
+type foldSpec struct {
+	table, child   string
+	tableInfoQuery string
+	addFoldStmt    string
+	selectQuery    string
+	repointStmt    string // categories only; tags merge inline below
+	deleteStmt     string
+	updateFoldStmt string
+}
+
+var foldSpecs = []foldSpec{
+	{
+		table: "categories", child: "items",
+		tableInfoQuery: `PRAGMA table_info(categories)`,
+		addFoldStmt:    `ALTER TABLE categories ADD COLUMN name_fold TEXT NOT NULL DEFAULT ''`,
+		selectQuery:    `SELECT id, name FROM categories ORDER BY id`,
+		repointStmt:    `UPDATE items SET category_id=? WHERE category_id=?`,
+		deleteStmt:     `DELETE FROM categories WHERE id=?`,
+		updateFoldStmt: `UPDATE categories SET name_fold=? WHERE id=?`,
+	},
+	{
+		table: "tags", child: "item_tags",
+		tableInfoQuery: `PRAGMA table_info(tags)`,
+		addFoldStmt:    `ALTER TABLE tags ADD COLUMN name_fold TEXT NOT NULL DEFAULT ''`,
+		selectQuery:    `SELECT id, name FROM tags ORDER BY id`,
+		deleteStmt:     `DELETE FROM tags WHERE id=?`,
+		updateFoldStmt: `UPDATE tags SET name_fold=? WHERE id=?`,
+	},
+}
+
+func columnExists(tx *sql.Tx, tableInfoQuery, column string) (bool, error) {
+	rows, err := tx.Query(tableInfoQuery)
 	if err != nil {
 		return false, err
 	}
@@ -357,10 +469,7 @@ func columnExists(tx *sql.Tx, table, column string) (bool, error) {
 // with CHECK constraints. On a fresh database every table is absent
 // and this is a no-op.
 func prepareUpgrade(tx *sql.Tx) error {
-	for _, spec := range []struct{ table, child, childCol string }{
-		{"categories", "items", "category_id"},
-		{"tags", "item_tags", "tag_id"},
-	} {
+	for _, spec := range foldSpecs {
 		exists, err := tableExists(tx, spec.table)
 		if err != nil {
 			return err
@@ -368,16 +477,16 @@ func prepareUpgrade(tx *sql.Tx) error {
 		if !exists {
 			continue
 		}
-		hasFold, err := columnExists(tx, spec.table, "name_fold")
+		hasFold, err := columnExists(tx, spec.tableInfoQuery, "name_fold")
 		if err != nil {
 			return err
 		}
 		if !hasFold {
-			if _, err := tx.Exec(`ALTER TABLE ` + spec.table + ` ADD COLUMN name_fold TEXT NOT NULL DEFAULT ''`); err != nil {
+			if _, err := tx.Exec(spec.addFoldStmt); err != nil {
 				return fmt.Errorf("add %s.name_fold: %w", spec.table, err)
 			}
 		}
-		if err := backfillFold(tx, spec.table, spec.child, spec.childCol); err != nil {
+		if err := backfillFold(tx, spec); err != nil {
 			return err
 		}
 	}
@@ -389,8 +498,8 @@ func prepareUpgrade(tx *sql.Tx) error {
 // NOCASE uniqueness): the lowest id wins, references are repointed
 // to it and the duplicate is deleted. Without the merge, creating
 // the unique fold index would fail and the database would not open.
-func backfillFold(tx *sql.Tx, table, child, childCol string) error {
-	rows, err := tx.Query(`SELECT id, name FROM ` + table + ` ORDER BY id`)
+func backfillFold(tx *sql.Tx, spec foldSpec) error {
+	rows, err := tx.Query(spec.selectQuery)
 	if err != nil {
 		return err
 	}
@@ -411,7 +520,7 @@ func backfillFold(tx *sql.Tx, table, child, childCol string) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	childExists, err := tableExists(tx, child)
+	childExists, err := tableExists(tx, spec.child)
 	if err != nil {
 		return err
 	}
@@ -420,7 +529,7 @@ func backfillFold(tx *sql.Tx, table, child, childCol string) error {
 		fold := FoldName(r.name)
 		if keep, dup := canonical[fold]; dup {
 			if childExists {
-				if table == "tags" {
+				if spec.table == "tags" {
 					// item_tags has a composite PK; ignore rows
 					// that already point at the kept tag.
 					if _, err := tx.Exec(`INSERT OR IGNORE INTO item_tags(item_id, tag_id)
@@ -430,17 +539,17 @@ func backfillFold(tx *sql.Tx, table, child, childCol string) error {
 					if _, err := tx.Exec(`DELETE FROM item_tags WHERE tag_id=?`, r.id); err != nil {
 						return err
 					}
-				} else if _, err := tx.Exec(`UPDATE `+child+` SET `+childCol+`=? WHERE `+childCol+`=?`, keep, r.id); err != nil {
+				} else if _, err := tx.Exec(spec.repointStmt, keep, r.id); err != nil {
 					return err
 				}
 			}
-			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE id=?`, r.id); err != nil {
+			if _, err := tx.Exec(spec.deleteStmt, r.id); err != nil {
 				return err
 			}
 			continue
 		}
 		canonical[fold] = r.id
-		if _, err := tx.Exec(`UPDATE `+table+` SET name_fold=? WHERE id=?`, fold, r.id); err != nil {
+		if _, err := tx.Exec(spec.updateFoldStmt, fold, r.id); err != nil {
 			return err
 		}
 	}

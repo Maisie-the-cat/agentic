@@ -76,14 +76,20 @@ func FromEnv() Config {
 	return cfg
 }
 
-// MDNSEnabled resolves the tri-state MDNS setting against the bind
-// address: auto (empty) advertises only when the server is bound to
-// a non-loopback address, so the loopback-only default never leaks
-// the service onto the LAN. An explicit true/false always wins.
-func (c Config) MDNSEnabled() (bool, error) {
+// MDNSEnabled resolves the tri-state MDNS setting against the
+// address the listener actually bound (listener.Addr()), not the
+// configured string: a hostname such as "my-mac.local:8471" or a
+// name in /etc/hosts can resolve to loopback even though the string
+// does not look like it, and auto must not advertise a loopback-only
+// server on the LAN. Auto (empty) therefore advertises only when
+// the bound address is known to be non-loopback (a wildcard bind
+// counts: it includes the LAN interfaces). An explicit true/false
+// always wins, including with a nil bound address, so callers can
+// validate the setting before binding.
+func (c Config) MDNSEnabled(bound net.Addr) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(c.MDNS)) {
 	case "":
-		return !c.AddrIsLoopback(), nil
+		return bound != nil && !IsLoopbackAddr(bound), nil
 	case "true", "1", "yes", "on":
 		return true, nil
 	case "false", "0", "no", "off":
@@ -91,6 +97,17 @@ func (c Config) MDNSEnabled() (bool, error) {
 	default:
 		return false, fmt.Errorf("invalid mDNS setting %q (want true, false, or unset for auto)", c.MDNS)
 	}
+}
+
+// IsLoopbackAddr reports whether a bound listener address is
+// loopback-only. A wildcard address (0.0.0.0 / ::) is not loopback:
+// it also accepts LAN connections.
+func IsLoopbackAddr(addr net.Addr) bool {
+	tcp, ok := addr.(*net.TCPAddr)
+	if !ok || tcp.IP == nil {
+		return false
+	}
+	return tcp.IP.IsLoopback()
 }
 
 func (c Config) ValidateAddr() error {
@@ -105,20 +122,6 @@ func (c Config) ValidateDataDir() error {
 		return fmt.Errorf("data directory must not be empty")
 	}
 	return nil
-}
-
-// AddrIsLoopback reports whether Addr binds only the loopback
-// interface. An empty host (":8471") binds every interface.
-func (c Config) AddrIsLoopback() bool {
-	host, _, err := net.SplitHostPort(c.Addr)
-	if err != nil || host == "" {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // TokenEnvWeak reports whether an AGENTIC_TOKEN override is set but

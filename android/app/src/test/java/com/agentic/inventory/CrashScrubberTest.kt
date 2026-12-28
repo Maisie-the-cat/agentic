@@ -51,6 +51,32 @@ class CrashScrubberTest {
     }
 
     @Test
+    fun `scrubs camelCase keys and multiword passphrases`() {
+        val scrubbed = CrashScrubber.scrub(
+            listOf(
+                "authToken=camelone userPassword=cameltwo apiKey=camelthree",
+                """{"authToken": "jsonone", "userPassword": "correct horse battery", "title": "Dune"}""",
+                "password: correct horse battery staple",
+                "user password: another secret phrase api_key=nextfield title=Dune",
+                "auth token=spacedkey myDbPassword=dbpass clientSecret=shhh sessionId=sess1",
+                "password: correct horse api-key=kebabsecret",
+                "password: correct horse title=Dune",
+            ).joinToString("\n"),
+        )
+        for (leaked in listOf(
+            "camelone", "cameltwo", "camelthree", "jsonone",
+            "correct", "horse", "battery", "staple", "another",
+            "phrase", "nextfield", "spacedkey", "dbpass", "shhh", "sess1", "kebabsecret",
+        )) {
+            assertFalse("scrubbed text leaks $leaked:\n$scrubbed", leaked in scrubbed)
+        }
+        assertTrue("Dune" in scrubbed)
+        val ordinary =
+            "tokenizer=enabled passwords=3 secretary=Ada monkey=banana author=Ada"
+        assertEquals(ordinary, CrashScrubber.scrub(ordinary))
+    }
+
+    @Test
     fun `ordinary stack trace is unchanged`() {
         val trace = "java.lang.NullPointerException: item 42 was null\n" +
             "\tat com.agentic.inventory.data.repository.InventoryRepository" +

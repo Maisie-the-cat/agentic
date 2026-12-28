@@ -3,6 +3,7 @@ package mdns
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -207,8 +208,8 @@ func TestQUAndLegacyUnicast(t *testing.T) {
 	if dst.String() != src5353.String() {
 		t.Fatalf("QU dst = %v", dst)
 	}
-	if d := decode(t, resp); d.id != 0 || d.questions != 0 {
-		t.Fatalf("QU id/questions = %d/%d", d.id, d.questions)
+	if d := decode(t, resp); d.id != 0 || d.questions != 0 || len(d.additional) != 3 {
+		t.Fatalf("QU id/questions/additional = %d/%d/%d", d.id, d.questions, len(d.additional))
 	}
 	// Legacy unicast (source port != 5353): echo ID and question.
 	legacySrc := &net.UDPAddr{IP: net.ParseIP("192.168.1.22"), Port: 53123}
@@ -216,8 +217,12 @@ func TestQUAndLegacyUnicast(t *testing.T) {
 	if dst.String() != legacySrc.String() {
 		t.Fatalf("legacy dst = %v", dst)
 	}
-	if d := decode(t, resp); d.id != 0x1234 || d.questions != 1 {
-		t.Fatalf("legacy id/questions = %#x/%d", d.id, d.questions)
+	// Legacy unicast gets answers only: no additional records for
+	// a trivially spoofed source address to reflect.
+	if d := decode(t, resp); d.id != 0x1234 || d.questions != 1 ||
+		len(d.answers) != 1 || len(d.additional) != 0 {
+		t.Fatalf("legacy id/questions/answers/additional = %#x/%d/%d/%d",
+			d.id, d.questions, len(d.answers), len(d.additional))
 	}
 }
 
@@ -237,14 +242,66 @@ func TestKnownAnswerSuppression(t *testing.T) {
 	}
 }
 
-func TestIdenticalQueriesRateLimited(t *testing.T) {
+func TestQueriesRateLimitedPerIP(t *testing.T) {
 	a, _ := testAdvertiser()
 	q := buildQuery(0, []string{"_agentic", "_tcp", "local"}, typePTR, false, nil, 0)
 	if resp, _ := a.handleQuery(q, src5353); resp == nil {
 		t.Fatal("first query unanswered")
 	}
 	if resp, _ := a.handleQuery(q, src5353); resp != nil {
-		t.Fatal("identical query within 500ms was not rate-limited")
+		t.Fatal("repeat query within the interval was not rate-limited")
+	}
+	// Rotating the source port, or asking a different question,
+	// does not evade the limit: the key is the IP only.
+	rotated := &net.UDPAddr{IP: src5353.IP, Port: 53123}
+	if resp, _ := a.handleQuery(q, rotated); resp != nil {
+		t.Fatal("same IP from another port was not rate-limited")
+	}
+	srvQ := buildQuery(0, []string{"agentic on test-mac", "_agentic", "_tcp", "local"}, typeSRV, false, nil, 0)
+	if resp, _ := a.handleQuery(srvQ, src5353); resp != nil {
+		t.Fatal("different question from same IP was not rate-limited")
+	}
+	// A different IP is unaffected.
+	other := &net.UDPAddr{IP: net.ParseIP("192.168.1.24"), Port: 5353}
+	if resp, _ := a.handleQuery(q, other); resp == nil {
+		t.Fatal("query from another IP was wrongly rate-limited")
+	}
+}
+
+func TestRateLimitMapBoundedAndGlobalBucket(t *testing.T) {
+	a, _ := testAdvertiser()
+	now := time.Now()
+	// A full map of unexpired entries refuses a new IP instead of
+	// growing; expired entries are pruned to make room.
+	for i := 0; i < maxRateEntries; i++ {
+		a.lastResp[fmt.Sprintf("10.0.%d.%d", i/256, i%256)] = now
+	}
+	newIP := &net.UDPAddr{IP: net.ParseIP("192.168.1.30"), Port: 5353}
+	if a.allowResponseAt(newIP, now) {
+		t.Fatal("new IP admitted with a full rate-limit map")
+	}
+	if len(a.lastResp) != maxRateEntries {
+		t.Fatalf("rate-limit map grew to %d, want bound %d", len(a.lastResp), maxRateEntries)
+	}
+	if !a.allowResponseAt(newIP, now.Add(responseMinInterval)) {
+		t.Fatal("expired entries were not pruned for a new IP")
+	}
+
+	// The global bucket caps the total rate across distinct
+	// (possibly spoofed) source IPs, then refills.
+	a.lastResp = map[string]time.Time{}
+	a.globalTokens = 1
+	a.globalLast = now
+	first := &net.UDPAddr{IP: net.ParseIP("192.168.1.31"), Port: 5353}
+	second := &net.UDPAddr{IP: net.ParseIP("192.168.1.32"), Port: 5353}
+	if !a.allowResponseAt(first, now) {
+		t.Fatal("first response refused with a token available")
+	}
+	if a.allowResponseAt(second, now) {
+		t.Fatal("global bucket did not cap a second distinct IP")
+	}
+	if !a.allowResponseAt(second, now.Add(time.Second)) {
+		t.Fatal("global bucket did not refill")
 	}
 }
 

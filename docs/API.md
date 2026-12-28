@@ -40,7 +40,9 @@ setting a short `AGENTIC_TOKEN` (<16 chars) logs a warning.
 When bound to a non-loopback address, the server advertises
 `_agentic._tcp` over mDNS (RFC 6762/6763) so clients on the same
 network can find it without knowing its IP. The loopback-only
-default never advertises. `--mdns` forces advertising on and
+default never advertises, and neither does a hostname bind that
+resolves to loopback: auto is decided from the address actually
+bound, not the configured string. `--mdns` forces advertising on and
 `--mdns=false` forces it off (`AGENTIC_MDNS` likewise; unset means
 auto as just described). `--mdns-name NAME` / `AGENTIC_MDNS_NAME`
 sets the instance name (default `agentic on <hostname>`).
@@ -414,21 +416,24 @@ Limits and privacy:
 - Body capped at 128 KiB (413 `too_large`); `stack_trace` at
   32768 characters; `app_version`/`android_version` at 100,
   `device_model`/`exception_type` at 200 (400 `validation`).
-- Uploads are rate-limited per source IP to 30 per hour
-  (authenticated requests only): 429 `rate_limited` with
-  `Retry-After` in seconds. The client keeps its queue and
-  retries on a later launch.
+- Uploads are rate-limited per source IP to 30 stored reports
+  per hour (authenticated requests only; invalid uploads and
+  replays of an already-stored `client_report_id` do not count):
+  429 `rate_limited` with `Retry-After` in seconds. The client
+  keeps its queue and retries on a later launch.
 - `client_report_id` (optional, ≤64 chars of letters/digits/
   `-`/`_`) is a random per-report id the client generates so a
   retried upload after a lost response returns the original
   report with 200 instead of duplicating it. It identifies the
   report, not the user or device.
 - **Scrubbing, defence in depth.** The client scrubs before
-  queueing and the server scrubs again before storage, so no
-  token, password or other credential is stored even if a client
-  sends one: `Authorization`/`Bearer` values, `token=`/
-  `password:`/`api_key=`-style fields (including JSON-style and
-  URL query parameters), credentials embedded in URLs
+  queueing and the server scrubs again before storage, redacting
+  recognised credential shapes even if a client sends one:
+  `Authorization`/`Bearer` values, `token=`/
+  `password:`/`api_key=`-style fields (including camelCase
+  keys such as `authToken`/`userPassword`, multiword
+  passphrase values, JSON-style fields and URL query
+  parameters), credentials embedded in URLs
   (`scheme://user:pass@host`), home-directory paths
   (`/home/<user>/`, `/Users/<user>/`, `C:\Users\<user>\`),
   Android shared-storage paths, email addresses, JWTs and long
@@ -439,8 +444,8 @@ Limits and privacy:
   deletable. Control characters are stripped.
 - **Retention.** At most the newest 500 reports are kept, and
   reports older than 90 days (by receipt time) are pruned.
-  Pruning is opportunistic — on report create and list — not a
-  background job, so a report can outlive 90 days if nobody
+  Pruning is opportunistic — on report create, list and get —
+  not a background job, so a report can outlive 90 days if nobody
   touches these endpoints, but it is deleted on next access.
 - Crash reports are **not** part of export/import: an inventory
   export never carries them, and an import neither deletes nor

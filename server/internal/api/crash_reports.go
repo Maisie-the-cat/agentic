@@ -29,10 +29,11 @@ import (
 // import must not delete or resurrect them).
 //
 // Privacy is defence in depth: the client scrubs before queueing,
-// and the server scrubs again here before storage, so a buggy or
-// hostile client cannot get a token, password, credentialed URL,
-// home-directory path or email address stored by sending one in a
-// stack trace. Scrubbing is pattern-based and cannot be perfect —
+// and the server scrubs again here before storage, so recognised
+// shapes of token, password, credentialed URL, home-directory
+// path and email address are redacted even if a buggy or hostile
+// client sends one in a stack trace. Scrubbing is pattern-based
+// and cannot be perfect —
 // an exception message that embeds personal data in some other
 // shape can still get through — which is why reporting is opt-in,
 // reports are deletable, and retention is bounded (below).
@@ -45,7 +46,7 @@ const (
 	maxStackTraceRunes  = 32768
 	// Retention: reports older than this (by server receipt time)
 	// are pruned, and at most this many are kept, newest first.
-	// Pruning is opportunistic — on report create and list —
+	// Pruning is opportunistic — on report create, list and get —
 	// rather than a background sweeper; there is no timer in the
 	// server, so a report can outlive 90 days if nobody touches
 	// the reports endpoints, but it is deleted on next access.
@@ -72,7 +73,9 @@ const crashLimiterMaxEntries = 4096
 
 // allow records an upload attempt and reports whether it is within
 // the limit. When it returns false, retryAfter is how long until
-// the oldest upload in the window ages out.
+// the oldest upload in the window ages out. Attempts that turn out
+// to be invalid, or replays of an already-stored report, are
+// refunded (see refund) so they do not count against the limit.
 func (l *crashUploadLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -102,6 +105,28 @@ func (l *crashUploadLimiter) allow(ip string, now time.Time) (bool, time.Duratio
 	}
 	l.uploads[ip] = append(l.uploads[ip], now)
 	return true, 0
+}
+
+// refund returns one previously recorded upload slot. Invalid
+// requests and replays of an already-stored report store nothing
+// new, so they must not burn the uploader's quota: a client
+// retrying after a lost response, or fixing a malformed report,
+// would otherwise lock itself out for the rest of the window.
+func (l *crashUploadLimiter) refund(ip string, at time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	uploads := l.uploads[ip]
+	for i := len(uploads) - 1; i >= 0; i-- {
+		if uploads[i].Equal(at) {
+			uploads = append(uploads[:i], uploads[i+1:]...)
+			break
+		}
+	}
+	if len(uploads) == 0 {
+		delete(l.uploads, ip)
+		return
+	}
+	l.uploads[ip] = uploads
 }
 
 func (l *crashUploadLimiter) pruneLocked(ip string, now time.Time) {
@@ -142,12 +167,23 @@ var (
 	// Authorization: Bearer xxx / Authorization=Basic xxx
 	crashAuthHeaderRe = regexp.MustCompile(`(?i)\b(authorization\s*[:=]\s*)(?:bearer|basic)?\s*\S+`)
 	crashBearerRe     = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{4,}`)
-	// "token": "value" (JSON-style, quoted key and value)
-	crashQuotedSecretRe = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|id_token|auth_token|token|password|passwd|pwd|secret|client_secret|api[_-]?key|session|cookie)"\s*:\s*")[^"]*(")`)
-	// token=value, password: value, ?api_key=value&... The value
-	// stops at whitespace or a delimiter so surrounding text and
-	// later query parameters survive.
-	crashKVSecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_token|auth_token|token|password|passwd|pwd|secret|client_secret|api[_-]?key|session|cookie|set-cookie)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+)`)
+	// "token": "value" (JSON-style, quoted key and value). Keys
+	// include camelCase/compound forms (authToken, userPassword,
+	// myDbPassword) and multiword forms ("user password"): a bare
+	// \btoken\b would miss every one of those.
+	crashQuotedSecretRe = regexp.MustCompile(`(?i)("(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)"\s*:\s*")[^"]*(")`)
+	// Password/secret fields, whose unquoted values may be a
+	// multiword passphrase (password: correct horse battery
+	// staple): the value runs over following plain words, stopping
+	// before another key=value field or a delimiter. This can
+	// over-redact the rest of a sentence after such a field;
+	// that is the safe direction for a crash report.
+	crashPhraseSecretRe = regexp.MustCompile(`(?i)\b(password|passwd|pwd|passphrase|secret|[a-z][a-z0-9_-]*?(?:password|passwd|pwd|passphrase|secret)|user password|client secret)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+(?:[ \t]+[A-Za-z0-9][A-Za-z0-9'\-]*\b)*)`)
+	// Other token-like fields: authToken=value, token: value,
+	// ?api_key=value&... The value is a single token and stops at
+	// whitespace or a delimiter so surrounding text and later
+	// query parameters survive.
+	crashKVSecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_token|auth_token|token|client_secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|api key|private key|access token|refresh token|session id)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+)`)
 	// /home/<user>/..., /Users/<user>/..., C:\Users\<user>\...
 	crashHomePathRe    = regexp.MustCompile(`(?i)(/(?:home|Users)/)[^/\s:'"]+`)
 	crashWinHomePathRe = regexp.MustCompile(`(?i)([a-z]:\\Users\\)[^\\\s:'"]+`)
@@ -162,13 +198,47 @@ var (
 	crashLongHexRe = regexp.MustCompile(`\b[0-9a-fA-F]{40,}\b`)
 )
 
-// scrubCrashText redacts credential-shaped and personal substrings.
-// It is applied to every text field before storage.
+// scrubPhraseSecrets redacts password/secret fields, whose values
+// may be multiword passphrases. A plain regex would also swallow
+// the name of a following field ("password: correct horse
+// apiKey=..." — apiKey looks like another passphrase word), leaving
+// its value behind, so a match whose last word is immediately
+// followed by '=' or ':' is trimmed back to before that word and
+// scanning resumes there, letting the following field be scrubbed
+// in its own right.
+func scrubPhraseSecrets(s string) string {
+	var b strings.Builder
+	for {
+		loc := crashPhraseSecretRe.FindStringSubmatchIndex(s)
+		if loc == nil {
+			b.WriteString(s)
+			return b.String()
+		}
+		end := loc[1]
+		value := s[loc[6]:loc[7]]
+		if !strings.HasPrefix(value, `"`) && !strings.HasPrefix(value, "'") &&
+			end < len(s) && (s[end] == '=' || s[end] == ':') {
+			if cut := strings.LastIndexAny(value, " \t"); cut > 0 {
+				end = loc[6] + cut
+			}
+		}
+		b.WriteString(s[:loc[0]])
+		b.WriteString(s[loc[2]:loc[3]]) // key
+		b.WriteString(s[loc[4]:loc[5]]) // separator
+		b.WriteString("[redacted]")
+		s = s[end:]
+	}
+}
+
+// scrubCrashText redacts recognised credential-shaped and
+// personal substrings. It is applied to every text field before
+// storage.
 func scrubCrashText(s string) string {
 	s = crashURLCredsRe.ReplaceAllString(s, `${1}[redacted]@`)
 	s = crashAuthHeaderRe.ReplaceAllString(s, `${1}[redacted]`)
 	s = crashBearerRe.ReplaceAllString(s, `Bearer [redacted]`)
 	s = crashQuotedSecretRe.ReplaceAllString(s, `${1}[redacted]${2}`)
+	s = scrubPhraseSecrets(s)
 	s = crashKVSecretRe.ReplaceAllString(s, `${1}${2}[redacted]`)
 	s = crashHomePathRe.ReplaceAllString(s, `${1}[redacted]`)
 	s = crashWinHomePathRe.ReplaceAllString(s, `${1}[redacted]`)
@@ -276,9 +346,6 @@ func pruneCrashReports(ctx context.Context, q querier, nowT time.Time) error {
 	return err
 }
 
-const crashReportColumns = `id, client_report_id, occurred_at, created_at,
-	app_version, android_version, device_model, exception_type, stack_trace`
-
 func scanCrashReport(row interface{ Scan(...any) error }) (*models.CrashReport, error) {
 	var r models.CrashReport
 	err := row.Scan(&r.ID, &r.ClientReportID, &r.OccurredAt, &r.CreatedAt,
@@ -291,7 +358,10 @@ func scanCrashReport(row interface{ Scan(...any) error }) (*models.CrashReport, 
 }
 
 func (s *Server) createCrashReport(w http.ResponseWriter, r *http.Request) {
-	if ok, retry := s.crashLimiter().allow(s.clientIP(r), time.Now()); !ok {
+	limiter := s.crashLimiter()
+	ip := s.clientIP(r)
+	attemptAt := time.Now()
+	if ok, retry := limiter.allow(ip, attemptAt); !ok {
 		seconds := int(retry.Seconds())
 		if seconds < 1 {
 			seconds = 1
@@ -303,10 +373,12 @@ func (s *Server) createCrashReport(w http.ResponseWriter, r *http.Request) {
 	}
 	var in models.CrashReportInput
 	if !decodeJSONLimit(w, r, &in, maxCrashReportBytes) {
+		limiter.refund(ip, attemptAt) // invalid: stored nothing
 		return
 	}
 	nowT := time.Now().UTC()
 	if msg := validateCrashReport(&in, nowT); msg != "" {
+		limiter.refund(ip, attemptAt) // invalid: stored nothing
 		writeErr(w, http.StatusBadRequest, "validation", msg)
 		return
 	}
@@ -354,7 +426,9 @@ func (s *Server) createCrashReport(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		report, err = scanCrashReport(tx.QueryRowContext(ctx,
-			`SELECT `+crashReportColumns+` FROM crash_reports WHERE client_report_id=?`,
+			`SELECT id, client_report_id, occurred_at, created_at,
+			        app_version, android_version, device_model, exception_type, stack_trace
+			 FROM crash_reports WHERE client_report_id=?`,
 			in.ClientReportID))
 		if err != nil {
 			s.fail(w, err)
@@ -371,7 +445,10 @@ func (s *Server) createCrashReport(w http.ResponseWriter, r *http.Request) {
 	}
 	status := http.StatusCreated
 	if inserted == 0 {
-		status = http.StatusOK // replay of an already-stored report
+		// Replay of an already-stored report: nothing new was
+		// stored, so it does not count against the upload limit.
+		limiter.refund(ip, attemptAt)
+		status = http.StatusOK
 	}
 	writeJSON(w, status, report)
 }
@@ -453,8 +530,17 @@ func (s *Server) getCrashReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "resource not found")
 		return
 	}
+	// Opportunistic retention, as on create/list: an expired
+	// report must not stay readable by direct id just because
+	// nobody lists or uploads. A prune failure is logged and the
+	// read continues, matching list.
+	if err := pruneCrashReports(r.Context(), s.DB, time.Now().UTC()); err != nil {
+		s.logger().Warn("pruning crash reports failed", "err", err)
+	}
 	report, err := scanCrashReport(s.DB.QueryRowContext(r.Context(),
-		`SELECT `+crashReportColumns+` FROM crash_reports WHERE id=?`, id))
+		`SELECT id, client_report_id, occurred_at, created_at,
+		        app_version, android_version, device_model, exception_type, stack_trace
+		 FROM crash_reports WHERE id=?`, id))
 	if err == sql.ErrNoRows {
 		writeErr(w, http.StatusNotFound, "not_found", "resource not found")
 		return

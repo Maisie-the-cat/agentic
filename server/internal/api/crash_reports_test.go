@@ -318,3 +318,104 @@ func TestScrubCrashTextKeepsOrdinaryTraces(t *testing.T) {
 		t.Fatalf("ordinary trace altered:\n%s", got)
 	}
 }
+
+// CamelCase/compound keys (authToken, userPassword) and multiword
+// passphrase values must not slip past the scrubber just because
+// they lack underscores or contain spaces.
+func TestScrubCrashTextCamelCaseAndMultiword(t *testing.T) {
+	in := strings.Join([]string{
+		`authToken=camelone userPassword=cameltwo apiKey=camelthree`,
+		`{"authToken": "jsonone", "userPassword": "correct horse battery", "title": "Dune"}`,
+		`password: correct horse battery staple`,
+		`user password: another secret phrase api_key=nextfield title=Dune`,
+		`auth token=spacedkey myDbPassword=dbpass clientSecret=shhh sessionId=sess1`,
+		`password: correct horse api-key=kebabsecret`,
+		`password: correct horse title=Dune`,
+	}, "\n")
+	got := scrubCrashText(in)
+	for _, leaked := range []string{
+		"camelone", "cameltwo", "camelthree", "jsonone",
+		"correct", "horse", "battery", "staple", "another",
+		"phrase", "nextfield", "spacedkey", "dbpass", "shhh", "sess1", "kebabsecret",
+	} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("scrubbed text leaks %q:\n%s", leaked, got)
+		}
+	}
+	// Neighbouring non-secret fields survive, including after a
+	// multiword passphrase.
+	if !strings.Contains(got, "Dune") {
+		t.Fatalf("scrubbed text lost neighbouring field:\n%s", got)
+	}
+	// Lookalike ordinary fields are not secrets.
+	ordinary := "tokenizer=enabled passwords=3 secretary=Ada monkey=banana author=Ada"
+	if got := scrubCrashText(ordinary); got != ordinary {
+		t.Fatalf("ordinary fields altered: %q", got)
+	}
+}
+
+// Invalid uploads and replays store nothing new, so they are
+// refunded: neither may exhaust the upload quota.
+func TestCrashUploadLimiterRefundInvalidAndReplay(t *testing.T) {
+	ts, _ := newTestServer(t)
+	// More invalid uploads than the hourly limit, then a valid
+	// one must still be accepted.
+	for i := 0; i < crashUploadLimit+5; i++ {
+		body := crashBody("")
+		body["client_report_id"] = fmt.Sprintf("invalid-%d", i)
+		if status, data := do(t, ts, "POST", "/api/v1/crash-reports", testToken, body); status != 400 {
+			t.Fatalf("invalid upload %d: %d %s", i, status, data)
+		}
+	}
+	body := crashBody("boom")
+	if status, data := do(t, ts, "POST", "/api/v1/crash-reports", testToken, body); status != 201 {
+		t.Fatalf("valid upload after invalid ones: %d %s", status, data)
+	}
+	// Replays of that report likewise do not count.
+	for i := 0; i < crashUploadLimit+5; i++ {
+		if status, data := do(t, ts, "POST", "/api/v1/crash-reports", testToken, body); status != 200 {
+			t.Fatalf("replay %d: %d %s", i, status, data)
+		}
+	}
+	body["client_report_id"] = "another-report"
+	if status, data := do(t, ts, "POST", "/api/v1/crash-reports", testToken, body); status != 201 {
+		t.Fatalf("new upload after replays: %d %s", status, data)
+	}
+}
+
+// A report past retention is pruned on GET by id, not only on
+// create/list.
+func TestCrashReportGetPrunesExpired(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	srv := &Server{DB: conn, DataDir: dir, Version: "test", EnvToken: testToken}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	expired := time.Now().UTC().Add(-crashReportRetention - time.Hour)
+	res, err := conn.Exec(
+		`INSERT INTO crash_reports(client_report_id, occurred_at, created_at,
+		   app_version, android_version, device_model, exception_type, stack_trace)
+		 VALUES(?,?,?,?,?,?,?,?)`,
+		"expired-get", expired.Format(time.RFC3339), expired.Format(time.RFC3339),
+		"0.1.0", "15", "Pixel 8", "E", "boom")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, data := do(t, ts, "GET", fmt.Sprintf("/api/v1/crash-reports/%d", id), testToken, nil)
+	if status != 404 {
+		t.Fatalf("get expired report: %d %s, want 404 after prune", status, data)
+	}
+	var n int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM crash_reports`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("expired report still stored: n=%d err=%v", n, err)
+	}
+}

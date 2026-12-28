@@ -12,7 +12,7 @@ import (
 	"unsafe"
 )
 
-// listenMulticast opens UDP 224.0.0.251:5353 with SO_REUSEADDR and
+// listenMulticast opens the mDNS multicast group address with SO_REUSEADDR and
 // SO_REUSEPORT so it coexists with the system mDNS responder
 // (mDNSResponder on macOS, Avahi on Linux), joins the multicast
 // group on every multicast-capable IPv4 interface, and sets the
@@ -40,9 +40,9 @@ func listenMulticast(log *slog.Logger) (net.PacketConn, error) {
 			return opErr
 		},
 	}
-	conn, err := lc.ListenPacket(context.Background(), "udp4", multicastAddr)
+	conn, err := lc.ListenPacket(context.Background(), "udp4", multicastGroupAddr().String())
 	if err != nil {
-		return nil, fmt.Errorf("mdns: listen %s: %w", multicastAddr, err)
+		return nil, fmt.Errorf("mdns: listen %s: %w", multicastGroupAddr(), err)
 	}
 	udp, ok := conn.(*net.UDPConn)
 	if !ok {
@@ -90,11 +90,11 @@ func listenMulticast(log *slog.Logger) (net.PacketConn, error) {
 	return conn, nil
 }
 
-// joinGroup issues IP_ADD_MEMBERSHIP for 224.0.0.251 on the
+// joinGroup issues IP_ADD_MEMBERSHIP for the mDNS group on the
 // interface with the given IPv4 address (0.0.0.0 = default).
 func joinGroup(fd int, ifaceIP net.IP) error {
 	var mreq [8]byte
-	copy(mreq[0:4], net.ParseIP("224.0.0.251").To4())
+	copy(mreq[0:4], multicastIP.To4())
 	copy(mreq[4:8], ifaceIP.To4())
 	_, _, errno := syscall.Syscall6(syscall.SYS_SETSOCKOPT,
 		uintptr(fd), uintptr(syscall.IPPROTO_IP), uintptr(syscall.IP_ADD_MEMBERSHIP),

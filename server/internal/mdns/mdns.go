@@ -9,8 +9,11 @@
 // name, clients simply see both), and no AAAA/NSEC records. It
 // answers PTR/SRV/TXT/A queries for its own names, sends unsolicited
 // announcements on start and a TTL-0 goodbye on close, honours the
-// QU (unicast-response) bit and legacy unicast queries, and applies
-// known-answer suppression. Advertising never carries the API token;
+// QU (unicast-response) bit and legacy unicast queries (answers
+// only, no additional records), applies known-answer suppression,
+// and rate-limits responses per source IP and globally so spoofed
+// queries cannot turn it into a reflector/amplifier. Advertising
+// never carries the API token;
 // TXT records hold only the protocol, API path and server version.
 package mdns
 
@@ -30,9 +33,26 @@ import (
 // ServiceType is the DNS-SD service type advertised and discovered.
 const ServiceType = "_agentic._tcp"
 
+// multicastIP is the mDNS IPv4 multicast group (RFC 6762 §3),
+// constructed rather than parsed from a string literal.
+var multicastIP = net.IPv4(224, 0, 0, 251)
+
+func multicastGroupAddr() *net.UDPAddr {
+	return &net.UDPAddr{IP: multicastIP, Port: multicastPort}
+}
+
 const (
-	multicastAddr = "224.0.0.251:5353"
+	multicastPort = 5353
 	ttlSeconds    = 120
+
+	// Response rate limiting (see allowResponseAt): at most one
+	// response per source IP per interval, at most maxRateEntries
+	// tracked IPs, and a global token bucket on top so rotating
+	// (spoofed) source addresses cannot raise the total rate.
+	responseMinInterval = 500 * time.Millisecond
+	maxRateEntries      = 256
+	globalBurst         = 32.0 // tokens
+	globalRefillPerSec  = 16.0
 
 	typeA   = 1
 	typePTR = 12
@@ -101,10 +121,12 @@ type Advertiser struct {
 	addrs   []record
 	metaPTR record
 
-	mu       sync.Mutex
-	closed   bool
-	lastResp map[string]time.Time
-	done     chan struct{}
+	mu           sync.Mutex
+	closed       bool
+	lastResp     map[string]time.Time // source IP -> last response
+	globalTokens float64
+	globalLast   time.Time
+	done         chan struct{}
 }
 
 // Start opens the multicast socket, announces the service and
@@ -160,15 +182,17 @@ func newAdvertiser(conn net.PacketConn, cfg Config) *Advertiser {
 		txt = append(txt, "version="+v)
 	}
 	a := &Advertiser{
-		cfg:      cfg,
-		conn:     conn,
-		group:    &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353},
-		ptr:      record{name: typeName, typ: typePTR, target: instanceName},
-		srv:      record{name: instanceName, typ: typeSRV, flush: true, target: hostName, port: uint16(cfg.Port)},
-		txt:      record{name: instanceName, typ: typeTXT, flush: true, txt: txt},
-		metaPTR:  record{name: []string{"_services", "_dns-sd", "_udp", "local"}, typ: typePTR, target: typeName},
-		lastResp: map[string]time.Time{},
-		done:     make(chan struct{}),
+		cfg:          cfg,
+		conn:         conn,
+		group:        multicastGroupAddr(),
+		ptr:          record{name: typeName, typ: typePTR, target: instanceName},
+		srv:          record{name: instanceName, typ: typeSRV, flush: true, target: hostName, port: uint16(cfg.Port)},
+		txt:          record{name: instanceName, typ: typeTXT, flush: true, txt: txt},
+		metaPTR:      record{name: []string{"_services", "_dns-sd", "_udp", "local"}, typ: typePTR, target: typeName},
+		lastResp:     map[string]time.Time{},
+		globalTokens: globalBurst,
+		globalLast:   time.Now(),
+		done:         make(chan struct{}),
 	}
 	for _, ip := range cfg.IPs {
 		if ip4 := ip.To4(); ip4 != nil {
@@ -329,19 +353,23 @@ func (a *Advertiser) handleQuery(pkt []byte, src net.Addr) ([]byte, net.Addr) {
 	}
 	additional = suppressKnown(additional, known)
 
-	// Legacy unicast queries come from a port other than 5353 and
-	// get a unicast reply echoing the ID and question (RFC 6762 §6.7).
+	// Legacy unicast queries come from a port other than the mDNS
+	// port and get a unicast reply echoing the ID and question
+	// (RFC 6762 §6.7). They get answers only, no additional
+	// records: a legacy source address is trivially spoofed, so
+	// the reply to it stays as small as the question allows.
 	legacy := false
-	if udp, ok := src.(*net.UDPAddr); ok && udp.Port != 5353 {
+	if udp, ok := src.(*net.UDPAddr); ok && udp.Port != multicastPort {
 		legacy = true
 	}
 	if legacy {
 		unicast = true
 	}
 
-	// Rate-limit identical responses to the same source: discovery
-	// retries are seconds apart, so this only damps loops/abuse.
-	if !a.allowResponse(src, answers) {
+	// Rate-limit responses (per source IP and globally):
+	// discovery retries are seconds apart, so this only damps
+	// loops, spoofed-source reflection and amplification.
+	if !a.allowResponse(src) {
 		return nil, nil
 	}
 
@@ -350,6 +378,7 @@ func (a *Advertiser) handleQuery(pkt []byte, src net.Addr) ([]byte, net.Addr) {
 		respID := uint16(0)
 		if legacy {
 			respID = id
+			additional = nil // answers only (see above)
 			for _, q := range questions {
 				qraw = append(qraw, q.raw...)
 			}
@@ -369,27 +398,56 @@ func suppressKnown(recs []record, known map[string]bool) []record {
 	return out
 }
 
-func (a *Advertiser) allowResponse(src net.Addr, answers []record) bool {
-	keys := make([]string, len(answers))
-	for i, r := range answers {
-		keys[i] = r.key()
+func (a *Advertiser) allowResponse(src net.Addr) bool {
+	return a.allowResponseAt(src, time.Now())
+}
+
+// allowResponseAt decides whether a response to src may be sent
+// now. The per-source key is the IP address only — not the port,
+// which a querier (or spoofer) can rotate freely, and not the
+// answer set, which alternating query types would multiply. One
+// response per IP per responseMinInterval is ample for discovery:
+// a PTR answer already carries SRV/TXT/A as additional records,
+// and real clients retry seconds apart. The tracked-IP map is
+// hard-bounded (expired entries are pruned, then new IPs are
+// refused rather than growing it), and a global token bucket caps
+// the total response rate no matter how many source addresses are
+// spoofed, bounding multicast amplification and unicast reflection.
+func (a *Advertiser) allowResponseAt(src net.Addr, now time.Time) bool {
+	key := ""
+	if udp, ok := src.(*net.UDPAddr); ok && udp.IP != nil {
+		key = udp.IP.String()
 	}
-	sort.Strings(keys)
-	sig := src.String() + "|" + strings.Join(keys, ",")
-	now := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if last, ok := a.lastResp[sig]; ok && now.Sub(last) < 500*time.Millisecond {
+	if a.lastResp == nil {
+		a.lastResp = map[string]time.Time{}
+	}
+	if last, ok := a.lastResp[key]; ok && now.Sub(last) < responseMinInterval {
 		return false
 	}
-	if len(a.lastResp) > 256 {
+	if _, ok := a.lastResp[key]; !ok && len(a.lastResp) >= maxRateEntries {
 		for k, t := range a.lastResp {
-			if now.Sub(t) > time.Minute {
+			if now.Sub(t) >= responseMinInterval {
 				delete(a.lastResp, k)
 			}
 		}
+		if len(a.lastResp) >= maxRateEntries {
+			return false
+		}
 	}
-	a.lastResp[sig] = now
+	if a.globalLast.IsZero() {
+		a.globalTokens = globalBurst
+		a.globalLast = now
+	} else if elapsed := now.Sub(a.globalLast).Seconds(); elapsed > 0 {
+		a.globalTokens = min(globalBurst, a.globalTokens+elapsed*globalRefillPerSec)
+		a.globalLast = now
+	}
+	if a.globalTokens < 1 {
+		return false
+	}
+	a.globalTokens--
+	a.lastResp[key] = now
 	return true
 }
 

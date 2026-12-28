@@ -121,7 +121,9 @@ When the server is bound to a non-loopback address (e.g.
 mDNS/DNS-SD as `_agentic._tcp` (instance name `agentic on <hostname>`,
 changeable with `--mdns-name`), and the Android setup screen lists
 found servers by name, IP and port. The loopback-only default never
-advertises. `--mdns=false` (or `AGENTIC_MDNS=false`) disables
+advertises, and neither does a hostname bind that resolves to
+loopback: the decision uses the address actually bound, not the
+configured string. `--mdns=false` (or `AGENTIC_MDNS=false`) disables
 advertising even on a LAN bind; `--mdns` forces it on, which only
 makes sense if the bind address is actually reachable from the LAN.
 Discovery reveals only that a server exists, its name, address, port
@@ -147,11 +149,14 @@ See [`android/README.md`](android/README.md) for design notes and details.
   if the key is invalidated you re-pair — there is no plaintext fallback).
 - No cloud, no telemetry. The one exception-shaped feature is
   opt-in local crash reporting (Android, off by default): crashes
-  are scrubbed of tokens/passwords/paths and queued on the phone,
-  and only uploaded to your own server if you turn it on, where
-  they are listed/deletable in the app's Crash reports section,
-  scrubbed again server-side, and pruned after 90 days / beyond
-  the newest 500. Nothing is ever sent to a third party.
+  are pattern-scrubbed for recognised token/password/path shapes
+  and queued on the phone, and only uploaded to your own server
+  if you turn it on, where they are listed/deletable in the app's
+  Crash reports section, scrubbed again server-side, and pruned
+  after 90 days / beyond the newest 500. Scrubbing cannot catch
+  every possible shape of personal data in an error message, so
+  treat reports as potentially sensitive. Nothing is ever sent
+  to a third party.
   Barcode scanning uses the bundled ML Kit model,
   so it works on Play-services-free devices (at a cost of roughly 6 MB of
   native libraries in the APK); manual barcode entry always works.

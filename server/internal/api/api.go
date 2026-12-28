@@ -605,7 +605,10 @@ func (s *Server) readSnapshot(ctx context.Context, fn func(q querier) error) err
 		if committed {
 			return
 		}
-		if _, err := conn.ExecContext(context.Background(), `ROLLBACK`); err != nil {
+		// WithoutCancel: the rollback must run even if the
+		// request context was cancelled, but it stays tied to
+		// that context's values rather than a fresh Background.
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`); err != nil {
 			// Never return a connection with unknown transaction
 			// state to the pool.
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
@@ -1188,11 +1191,32 @@ func touchItem(ctx context.Context, tx *sql.Tx, itemID int64) error {
 	return err
 }
 
-// touchItemsWhere touches every item matching a fixed internal
-// WHERE clause (category/location/tag changes). where is never user
-// input; arg is bound.
-func touchItemsWhere(ctx context.Context, tx *sql.Tx, where string, arg int64) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM items WHERE `+where, arg)
+// touchScope selects which items touchItemsWhere touches. The
+// queries are full literals chosen by switch: no SQL text is ever
+// assembled from parts.
+type touchScope int
+
+const (
+	touchByCategory touchScope = iota
+	touchByLocation
+	touchByTag
+)
+
+// touchItemsWhere touches every item in the given scope
+// (category/location/tag changes). arg is bound.
+func touchItemsWhere(ctx context.Context, tx *sql.Tx, scope touchScope, arg int64) error {
+	var query string
+	switch scope {
+	case touchByCategory:
+		query = `SELECT id FROM items WHERE category_id=?`
+	case touchByLocation:
+		query = `SELECT id FROM items WHERE location_id=?`
+	case touchByTag:
+		query = `SELECT id FROM items WHERE id IN (SELECT item_id FROM item_tags WHERE tag_id=?)`
+	default:
+		return fmt.Errorf("unknown touch scope %d", scope)
+	}
+	rows, err := tx.QueryContext(ctx, query, arg)
 	if err != nil {
 		return err
 	}
@@ -1554,7 +1578,7 @@ func (s *Server) updateCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	if err := touchItemsWhere(r.Context(), tx, `category_id=?`, id); err != nil {
+	if err := touchItemsWhere(r.Context(), tx, touchByCategory, id); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -1611,7 +1635,7 @@ func (s *Server) deleteCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "conflict", fmt.Sprintf("category is used by %d item(s); retry with ?force=true to clear it on those items", inUse))
 		return
 	}
-	if err := touchItemsWhere(r.Context(), tx, `category_id=?`, id); err != nil {
+	if err := touchItemsWhere(r.Context(), tx, touchByCategory, id); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -1786,7 +1810,7 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	if err := touchItemsWhere(r.Context(), tx, `location_id=?`, id); err != nil {
+	if err := touchItemsWhere(r.Context(), tx, touchByLocation, id); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -1824,7 +1848,7 @@ func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "conflict", fmt.Sprintf("location is used by %d item(s) and %d child location(s); retry with ?force=true to clear it", items, children))
 		return
 	}
-	if err := touchItemsWhere(r.Context(), tx, `location_id=?`, id); err != nil {
+	if err := touchItemsWhere(r.Context(), tx, touchByLocation, id); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -1931,8 +1955,7 @@ func (s *Server) deleteTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	if err := touchItemsWhere(ctx, tx,
-		`id IN (SELECT item_id FROM item_tags WHERE tag_id=?)`, id); err != nil {
+	if err := touchItemsWhere(ctx, tx, touchByTag, id); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -2822,13 +2845,23 @@ func (s *Server) fetchLoan(ctx context.Context, q querier, id int64) (*models.Lo
 }
 
 func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
-	where := ""
+	// Full literal queries chosen by switch: no SQL text is ever
+	// assembled from parts.
+	query := `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
+		loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
+		ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`
 	switch r.URL.Query().Get("active") {
 	case "":
 	case "false":
-		where = " WHERE loans.returned_at IS NOT NULL"
+		query = `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
+			loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
+			WHERE loans.returned_at IS NOT NULL
+			ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`
 	case "true":
-		where = " WHERE loans.returned_at IS NULL"
+		query = `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
+			loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
+			WHERE loans.returned_at IS NULL
+			ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`
 	default:
 		writeErr(w, 400, "validation", "active must be true or false")
 		return
@@ -2852,9 +2885,7 @@ func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = n
 	}
-	rows, err := s.DB.QueryContext(r.Context(), `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
-		loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id`+
-		where+` ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`, limit, offset)
+	rows, err := s.DB.QueryContext(r.Context(), query, limit, offset)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -3634,8 +3665,13 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	for _, name := range []string{"items_fts_ai", "items_fts_ad", "items_fts_au"} {
-		if _, err := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+name); err != nil {
+	// Full literal statements: no SQL text is assembled from parts.
+	for _, stmt := range []string{
+		`DROP TRIGGER IF EXISTS items_fts_ai`,
+		`DROP TRIGGER IF EXISTS items_fts_ad`,
+		`DROP TRIGGER IF EXISTS items_fts_au`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			s.fail(w, err)
 			return
 		}
@@ -3782,8 +3818,10 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 	}
 	s.removePhotoFiles(oldPhotoFiles)
 	// Clear any pre-existing orphan photo files too (age-guarded so
-	// an in-flight upload is never deleted).
-	if _, err := s.CleanupOrphanPhotos(context.Background(), time.Hour); err != nil {
+	// an in-flight upload is never deleted). WithoutCancel: the
+	// import has committed, so cleanup should finish even if the
+	// client disconnects, while keeping the request's values.
+	if _, err := s.CleanupOrphanPhotos(context.WithoutCancel(ctx), time.Hour); err != nil {
 		s.logger().Warn("orphan photo cleanup after import failed", "err", err)
 	}
 	writeJSON(w, 200, map[string]any{

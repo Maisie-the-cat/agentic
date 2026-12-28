@@ -389,9 +389,11 @@ fun SettingsScreen(
 
             SectionTitle("Crash reports")
             Text(
-                "Optional, off by default. If the app crashes, a scrubbed " +
-                    "report (no token, no inventory data) can be sent to " +
-                    "your own server, where you can read or delete it.",
+                "Optional, off by default. If the app crashes, a report " +
+                    "scrubbed for recognised token/password shapes can " +
+                    "be sent to your own server, where you can read or " +
+                    "delete it. Scrubbing cannot catch everything, so " +
+                    "treat reports as potentially sensitive.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

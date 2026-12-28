@@ -207,3 +207,76 @@ func TestMigrateV2ToV3CrashReports(t *testing.T) {
 		t.Fatalf("categories after migration=%d err=%v", cats, err)
 	}
 }
+
+// A database already at schema version 3 but missing the auxiliary
+// tables (restored from an older backup shape, or dropped) must
+// have them recreated on Open, not fail crash-report and
+// idempotency requests forever. OpenExisting must not recreate
+// them (it is read-mostly).
+func TestOpenRecreatesMissingAuxTablesAtV3(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`DROP TABLE crash_reports`,
+		`DROP TABLE idempotency_keys`,
+	} {
+		if _, err := conn.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var version int
+	if err := conn.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 3 {
+		t.Fatalf("user_version=%d err=%v, want 3", version, err)
+	}
+	conn.Close()
+
+	// OpenExisting leaves the database untouched.
+	conn, err = OpenExisting(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := conn.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='crash_reports'`).
+		Scan(&n); err != nil || n != 0 {
+		t.Fatalf("OpenExisting recreated crash_reports: n=%d err=%v", n, err)
+	}
+	conn.Close()
+
+	conn, err = Open(dir)
+	if err != nil {
+		t.Fatalf("open v3 with missing aux tables: %v", err)
+	}
+	defer conn.Close()
+	for _, name := range []string{
+		"crash_reports", "idempotency_keys",
+		"idx_crash_reports_client_id", "idx_crash_reports_created",
+		"idx_idempotency_created",
+	} {
+		if err := conn.QueryRow(
+			`SELECT COUNT(*) FROM sqlite_master WHERE name=?`, name).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("aux object %s after Open: n=%d err=%v", name, n, err)
+		}
+	}
+	// Both tables are usable, including the partial unique index.
+	if _, err := conn.Exec(`INSERT INTO crash_reports(client_report_id,occurred_at,created_at,stack_trace)
+		VALUES('abc','2026-12-28T00:00:00Z','2026-12-28T00:00:00Z','boom')`); err != nil {
+		t.Fatalf("insert into recreated crash_reports: %v", err)
+	}
+	if _, err := conn.Exec(`INSERT INTO crash_reports(client_report_id,occurred_at,created_at,stack_trace)
+		VALUES('abc','2026-12-28T00:00:00Z','2026-12-28T00:00:00Z','boom')`); err == nil {
+		t.Fatal("duplicate client_report_id should fail on recreated index")
+	}
+	if _, err := conn.Exec(`INSERT INTO idempotency_keys(key,method,path,request_hash,created_at)
+		VALUES('k','POST','/api/v1/items','h','2026-12-28T00:00:00Z')`); err != nil {
+		t.Fatalf("insert into recreated idempotency_keys: %v", err)
+	}
+	// Inventory data survived.
+	var cats int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM categories`).Scan(&cats); err != nil || cats == 0 {
+		t.Fatalf("categories after aux recreation=%d err=%v", cats, err)
+	}
+}

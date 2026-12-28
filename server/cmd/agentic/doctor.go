@@ -59,14 +59,22 @@ func doctorCmd(args []string) error {
 	}
 	check("foreign keys", err)
 
-	for _, table := range []string{"items", "categories", "locations", "tags", "loans", "photos"} {
+	// Full literal queries, selected from this fixed list: no SQL
+	// text is ever assembled from parts.
+	for _, table := range []struct{ name, countQuery string }{
+		{"items", `SELECT COUNT(*) FROM items`},
+		{"categories", `SELECT COUNT(*) FROM categories`},
+		{"locations", `SELECT COUNT(*) FROM locations`},
+		{"tags", `SELECT COUNT(*) FROM tags`},
+		{"loans", `SELECT COUNT(*) FROM loans`},
+		{"photos", `SELECT COUNT(*) FROM photos`},
+	} {
 		var n int
-		// Table names are fixed literals above, never user input.
-		err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n)
+		err := conn.QueryRowContext(ctx, table.countQuery).Scan(&n)
 		if err != nil {
-			check("count "+table, err)
+			check("count "+table.name, err)
 		} else {
-			fmt.Printf("ok   %s: %d\n", table, n)
+			fmt.Printf("ok   %s: %d\n", table.name, n)
 		}
 	}
 

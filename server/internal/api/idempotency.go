@@ -215,10 +215,15 @@ func (s *Server) idempotency(next http.Handler) http.Handler {
 		r.ContentLength = int64(len(body))
 		cw := &captureWriter{ResponseWriter: w}
 		next.ServeHTTP(cw, r)
+		// WithoutCancel: recording/clearing the claim must finish
+		// even if the client disconnected after the handler ran
+		// (that lost-response case is exactly what idempotency is
+		// for), while keeping the request context's values.
+		storeCtx := context.WithoutCancel(ctx)
 		if cw.status >= 200 && cw.status < 300 {
 			// Upsert rather than update: import clears the table
 			// (including this placeholder) inside its transaction.
-			_, err := s.DB.ExecContext(context.Background(),
+			_, err := s.DB.ExecContext(storeCtx,
 				`INSERT INTO idempotency_keys(key,method,path,request_hash,status,content_type,response_body,created_at)
 				 VALUES(?,?,?,?,?,?,?,?)
 				 ON CONFLICT(key,method,path) DO UPDATE SET
@@ -232,7 +237,7 @@ func (s *Server) idempotency(next http.Handler) http.Handler {
 			}
 		} else {
 			// Failed creates are not stored; the key may be reused.
-			_, _ = s.DB.ExecContext(context.Background(),
+			_, _ = s.DB.ExecContext(storeCtx,
 				`DELETE FROM idempotency_keys WHERE key=? AND method=? AND path=? AND status=0`,
 				key, r.Method, r.URL.Path)
 		}
