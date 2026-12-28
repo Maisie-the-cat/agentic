@@ -44,6 +44,10 @@ object CrashScrubber {
         """(?i)("(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)"\s*:\s*")[^"]*(")"""
     )
 
+    private val singleQuotedSecret = Regex(
+        """(?i)('(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)'\s*:\s*')[^']*(')"""
+    )
+
     // Password/secret fields, whose unquoted values may be a
     // multiword passphrase (password: correct horse battery
     // staple): the value runs over following plain words, stopping
@@ -51,7 +55,7 @@ object CrashScrubber {
     // over-redact the rest of a sentence after such a field;
     // that is the safe direction for a crash report.
     private val phraseSecret = Regex(
-        """(?i)\b(password|passwd|pwd|passphrase|secret|[a-z][a-z0-9_-]*?(?:password|passwd|pwd|passphrase|secret)|user password|client secret)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+(?:[ \t]+[A-Za-z0-9][A-Za-z0-9'\-]*\b)*)"""
+        """(?i)\b(password|passwd|pwd|passphrase|secret|[a-z][a-z0-9_-]*?(?:password|passwd|pwd|passphrase|secret)|user password|client secret|api key|auth token|access token|refresh token|private key|session id)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+(?:[ \t]+[A-Za-z0-9][A-Za-z0-9'\-]*\b)*)"""
     )
 
     // Other token-like fields: authToken=value, token: value,
@@ -123,6 +127,7 @@ object CrashScrubber {
         s = authHeader.replace(s, "$1[redacted]")
         s = bearer.replace(s, "Bearer [redacted]")
         s = quotedSecret.replace(s, "$1[redacted]$2")
+        s = singleQuotedSecret.replace(s, "$1[redacted]$2")
         s = scrubPhraseSecrets(s)
         s = kvSecret.replace(s, "$1$2[redacted]")
         s = homePath.replace(s, "$1[redacted]")

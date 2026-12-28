@@ -171,14 +171,15 @@ var (
 	// include camelCase/compound forms (authToken, userPassword,
 	// myDbPassword) and multiword forms ("user password"): a bare
 	// \btoken\b would miss every one of those.
-	crashQuotedSecretRe = regexp.MustCompile(`(?i)("(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)"\s*:\s*")[^"]*(")`)
+	crashQuotedSecretRe       = regexp.MustCompile(`(?i)("(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)"\s*:\s*")[^"]*(")`)
+	crashSingleQuotedSecretRe = regexp.MustCompile(`(?i)('(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)'\s*:\s*')[^']*(')`)
 	// Password/secret fields, whose unquoted values may be a
 	// multiword passphrase (password: correct horse battery
 	// staple): the value runs over following plain words, stopping
 	// before another key=value field or a delimiter. This can
 	// over-redact the rest of a sentence after such a field;
 	// that is the safe direction for a crash report.
-	crashPhraseSecretRe = regexp.MustCompile(`(?i)\b(password|passwd|pwd|passphrase|secret|[a-z][a-z0-9_-]*?(?:password|passwd|pwd|passphrase|secret)|user password|client secret)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+(?:[ \t]+[A-Za-z0-9][A-Za-z0-9'\-]*\b)*)`)
+	crashPhraseSecretRe = regexp.MustCompile(`(?i)\b(password|passwd|pwd|passphrase|secret|[a-z][a-z0-9_-]*?(?:password|passwd|pwd|passphrase|secret)|user password|client secret|api key|auth token|access token|refresh token|private key|session id)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+(?:[ \t]+[A-Za-z0-9][A-Za-z0-9'\-]*\b)*)`)
 	// Other token-like fields: authToken=value, token: value,
 	// ?api_key=value&... The value is a single token and stops at
 	// whitespace or a delimiter so surrounding text and later
@@ -238,6 +239,7 @@ func scrubCrashText(s string) string {
 	s = crashAuthHeaderRe.ReplaceAllString(s, `${1}[redacted]`)
 	s = crashBearerRe.ReplaceAllString(s, `Bearer [redacted]`)
 	s = crashQuotedSecretRe.ReplaceAllString(s, `${1}[redacted]${2}`)
+	s = crashSingleQuotedSecretRe.ReplaceAllString(s, `${1}[redacted]${2}`)
 	s = scrubPhraseSecrets(s)
 	s = crashKVSecretRe.ReplaceAllString(s, `${1}${2}[redacted]`)
 	s = crashHomePathRe.ReplaceAllString(s, `${1}[redacted]`)
