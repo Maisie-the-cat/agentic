@@ -33,6 +33,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import okhttp3.MultipartBody
 import okhttp3.ResponseBody
@@ -63,6 +65,16 @@ private class FakeItemDao : ItemDao {
     override suspend fun clearLocation(id: Long) {
         state.value = state.value.map {
             if (it.locationId == id) it.copy(locationId = null, locationName = "") else it
+        }
+    }
+    override suspend fun renameCategory(id: Long, name: String) {
+        state.value = state.value.map {
+            if (it.categoryId == id) it.copy(categoryName = name) else it
+        }
+    }
+    override suspend fun renameLocation(id: Long, name: String) {
+        state.value = state.value.map {
+            if (it.locationId == id) it.copy(locationName = name) else it
         }
     }
     override suspend fun clear() { state.value = emptyList() }
@@ -140,35 +152,51 @@ private class FakeApi(
         return ItemListDto(filtered.drop(offset).take(limit), total)
     }
     val createItemKeys = mutableListOf<String?>()
+    var createItemCalls = 0
+    var createCategoryCalls = 0
+    var createLocationCalls = 0
+    var loanCalls = 0
+    var lastUpdateBody: ItemUpsertDto? = null
     var failNextCreate = false
     override suspend fun createItem(body: ItemUpsertDto, idempotencyKey: String?): ItemDto {
+        createItemCalls++
         createItemKeys += idempotencyKey
         if (failNextCreate) {
             failNextCreate = false
             throw IOException("response lost")
         }
         maybeFail()
-        return ItemDto(id = 99, title = body.title, categoryId = body.categoryId, tags = body.tags)
+        return ItemDto(
+            id = 98L + createItemCalls, title = body.title,
+            categoryId = body.categoryId, barcode = body.barcode,
+            isbn = body.isbn, tags = body.tags,
+        )
     }
     override suspend fun item(id: Long): ItemDto {
         maybeFail()
         return itemsPages.flatMap { it.items }.first { it.id == id }
     }
-    override suspend fun updateItem(id: Long, body: ItemUpsertDto) =
-        ItemDto(id = id, title = body.title)
+    override suspend fun updateItem(id: Long, body: ItemUpsertDto): ItemDto {
+        lastUpdateBody = body
+        return ItemDto(id = id, title = body.title)
+    }
     override suspend fun deleteItem(id: Long) { maybeFail() }
     override suspend fun uploadPhoto(id: Long, file: MultipartBody.Part, idempotencyKey: String?) =
         PhotoDto(5, id)
     override suspend fun deletePhoto(id: Long) { maybeFail() }
     override suspend fun categories() = listOf(CategoryDto(1, "Books", null, "#175E63"))
-    override suspend fun createCategory(body: CategoryUpsertDto, idempotencyKey: String?) =
-        CategoryDto(2, body.name)
+    override suspend fun createCategory(body: CategoryUpsertDto, idempotencyKey: String?): CategoryDto {
+        createCategoryCalls++
+        return CategoryDto(1L + createCategoryCalls, body.name, body.icon, body.color)
+    }
     override suspend fun updateCategory(id: Long, body: CategoryUpsertDto) =
         CategoryDto(id, body.name)
     override suspend fun deleteCategory(id: Long, force: Boolean?) { maybeFail() }
     override suspend fun locations() = listOf(LocationDto(1, "Shelf"))
-    override suspend fun createLocation(body: LocationUpsertDto, idempotencyKey: String?) =
-        LocationDto(2, body.name)
+    override suspend fun createLocation(body: LocationUpsertDto, idempotencyKey: String?): LocationDto {
+        createLocationCalls++
+        return LocationDto(1L + createLocationCalls, body.name, body.parentId, body.notes)
+    }
     override suspend fun updateLocation(id: Long, body: LocationUpsertDto) =
         LocationDto(id, body.name)
     override suspend fun deleteLocation(id: Long, force: Boolean?) { maybeFail() }
@@ -176,8 +204,10 @@ private class FakeApi(
     override suspend fun createTag(body: TagCreateDto, idempotencyKey: String?) =
         TagDto(2, body.name, 0)
     override suspend fun deleteTag(id: Long) { maybeFail() }
-    override suspend fun loanItem(id: Long, body: LoanCreateDto, idempotencyKey: String?) =
-        LoanDto(1, id, body.borrower, dueAt = body.dueAt)
+    override suspend fun loanItem(id: Long, body: LoanCreateDto, idempotencyKey: String?): LoanDto {
+        loanCalls++
+        return LoanDto(loanCalls.toLong(), id, body.borrower, dueAt = body.dueAt, notes = body.notes)
+    }
     override suspend fun returnLoan(id: Long) = LoanDto(id, 7, "Alex", returnedAt = "2026-12-15")
     override suspend fun loans(active: Boolean?, limit: Int?, offset: Int?) =
         emptyList<LoanDto>()
@@ -477,5 +507,98 @@ class LibraryFilterTest {
             LibraryViewModel.filterAndSort(items, LibraryFilter(sort = SortOrder.RATING))
                 .first().title,
         )
+    }
+}
+
+class DedupAndScopeTest {
+
+    @Test
+    fun `deliberate second copy with same barcode and title is created`() = runTest {
+        val existing = sampleItem(1, "Dune")
+        val api = FakeApi(itemsPages = listOf(ItemListDto(listOf(existing), 1)))
+        val (repo, _, _) = repoWith(api)
+        val body = ItemUpsertDto(title = "Dune", barcode = existing.barcode)
+        val first = repo.createItem(body)
+        val second = repo.createItem(body)
+        assertTrue(first is Outcome.Ok && second is Outcome.Ok)
+        assertEquals(2, api.createItemCalls)
+        assertTrue(
+            (first as Outcome.Ok).value.id != (second as Outcome.Ok).value.id
+        )
+        // Fresh idempotency key per deliberate create.
+        assertTrue(api.createItemKeys[0] != api.createItemKeys[1])
+    }
+
+    @Test
+    fun `same-name category and location creates are not folded`() = runTest {
+        val api = FakeApi()
+        val (repo, _, _) = repoWith(api)
+        // "Books" already exists in the fake's categories().
+        assertTrue(
+            repo.createCategory(CategoryUpsertDto("Books", color = "#ff0000"))
+                is Outcome.Ok
+        )
+        assertEquals(1, api.createCategoryCalls)
+        assertTrue(
+            repo.createLocation(LocationUpsertDto("Shelf", null, "new notes"))
+                is Outcome.Ok
+        )
+        assertEquals(1, api.createLocationCalls)
+    }
+
+    @Test
+    fun `re-lending with changed details reaches the server`() = runTest {
+        val loaned = sampleItem(7, "Dune").copy(
+            activeLoan = LoanDto(1, 7, "Alex", dueAt = "2027-01-01")
+        )
+        val api = FakeApi(itemsPages = listOf(ItemListDto(listOf(loaned), 1)))
+        val (repo, _, _) = repoWith(api)
+        val result = repo.loanItem(7, "Alex", "2027-02-01", "changed")
+        assertTrue(result is Outcome.Ok)
+        assertEquals(1, api.loanCalls)
+        assertEquals("2027-02-01", (result as Outcome.Ok).value.dueAt)
+    }
+
+    @Test
+    fun `update sends expected updated_at for optimistic concurrency`() = runTest {
+        val api = FakeApi()
+        val (repo, _, _) = repoWith(api)
+        repo.updateItem(5, ItemUpsertDto(title = "New"), "2026-12-28T00:00:00Z")
+        assertEquals("2026-12-28T00:00:00Z", api.lastUpdateBody?.expectedUpdatedAt)
+    }
+
+    @Test
+    fun `cache reads are empty until scope matches configured server`() = runTest {
+        val items = FakeItemDao()
+        items.state.value = listOf(
+            ItemEntity.fromDto(sampleItem(1, "Previous Server Book"))
+        )
+        var stored: String? = null // identity dropped by saveServer
+        val repo = InventoryRepository(
+            itemDao = items,
+            categoryDao = FakeCategoryDao(),
+            locationDao = FakeLocationDao(),
+            apiProvider = ApiProvider {
+                ServerSettings("http://localhost:8471", "t")
+            },
+            apiOverride = FakeApi(),
+            cacheIdentity = { "server-b" },
+            storedCacheIdentity = { stored },
+            storeCacheIdentity = { stored = it },
+        )
+        // First emission must not be the previous server's library;
+        // the mismatched cache is cleared and identity stored.
+        val firstTwo = repo.items.take(2).toList()
+        assertEquals(emptyList<String>(), firstTwo.first().map { it.title })
+        assertEquals("server-b", stored)
+        assertTrue(items.state.value.isEmpty())
+        // Barcode lookup must not answer from a mismatched cache.
+        items.state.value = listOf(
+            ItemEntity.fromDto(sampleItem(2, "Stale"))
+        )
+        stored = "server-a"
+        val found = repo.findByCode("9780000000002")
+        assertTrue(found is Outcome.Ok)
+        assertEquals(null, (found as Outcome.Ok).value)
     }
 }

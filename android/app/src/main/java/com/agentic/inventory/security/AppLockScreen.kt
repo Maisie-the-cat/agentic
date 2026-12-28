@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -33,8 +34,11 @@ import com.agentic.inventory.ui.theme.Spacing
  *
  * When authentication cannot work on this device right now
  * ([availability] is not AVAILABLE, or the prompt could not be
- * shown), this explains why and offers Continue: the user is never
- * locked out of their own inventory by a missing enrolment.
+ * shown), this explains why and stays locked: there is no Continue
+ * bypass. Recovery is enrolling a screen lock/biometric in Android
+ * Settings (button below) and unlocking with it, or — if the device
+ * can no longer authenticate at all — clearing the app's data and
+ * re-pairing. See AppLockAvailability.explanation.
  */
 @Composable
 fun AppLockScreen(
@@ -42,7 +46,7 @@ fun AppLockScreen(
     promptFailedToShow: Boolean,
     error: String?,
     onUnlockClick: () -> Unit,
-    onContinueClick: () -> Unit,
+    onOpenSecuritySettingsClick: () -> Unit,
 ) {
     val canAuthenticate =
         availability == AppLockAvailability.AVAILABLE && !promptFailedToShow
@@ -72,23 +76,28 @@ fun AppLockScreen(
             when {
                 promptFailedToShow ->
                     "The unlock prompt couldn't be shown on this " +
-                        "device, so app lock can't check it's you " +
-                        "right now. You can continue into the app; " +
-                        "consider turning app lock off in Settings " +
-                        "until this device can show the prompt."
+                        "device. The app stays locked: try again, " +
+                        "restart the phone, or check your screen " +
+                        "lock in Android Settings. If this device " +
+                        "can no longer show the prompt at all, " +
+                        "clearing the app's data and re-pairing " +
+                        "with your server token is the last resort."
                 canAuthenticate -> availability.explanation()
                 else ->
                     availability.explanation() +
-                        " App lock can't check it's you right now, " +
-                        "so you can continue into the app. Set up a " +
-                        "screen lock or biometric, or turn app lock " +
-                        "off in Settings."
+                        " The app stays locked until you can " +
+                        "unlock: set up a screen lock or " +
+                        "biometric in Android Settings, then try " +
+                        "again. If this device can no longer " +
+                        "authenticate at all, clearing the app's " +
+                        "data and re-pairing with your server " +
+                        "token is the last resort."
             },
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-        if (error != null && canAuthenticate) {
+        if (error != null) {
             Spacer(Modifier.height(Spacing.md))
             Text(
                 error,
@@ -99,11 +108,19 @@ fun AppLockScreen(
         }
         Spacer(Modifier.height(Spacing.xl))
         Button(
-            onClick = if (canAuthenticate) onUnlockClick else onContinueClick,
+            onClick = onUnlockClick,
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth().height(56.dp),
         ) {
-            Text(if (canAuthenticate) "Unlock" else "Continue")
+            Text(if (canAuthenticate) "Unlock" else "Try again")
+        }
+        if (!canAuthenticate) {
+            Spacer(Modifier.height(Spacing.md))
+            OutlinedButton(
+                onClick = onOpenSecuritySettingsClick,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+            ) { Text("Open Android security settings") }
         }
     }
 }

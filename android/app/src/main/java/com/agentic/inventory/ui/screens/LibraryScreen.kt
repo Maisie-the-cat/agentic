@@ -48,7 +48,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.agentic.inventory.data.api.photoUrl
+import com.agentic.inventory.data.api.normaliseBaseUrl
 import com.agentic.inventory.ui.components.EmptyState
 import com.agentic.inventory.ui.components.ItemGridCard
 import com.agentic.inventory.ui.components.ItemListCard
@@ -77,6 +77,14 @@ fun LibraryScreen(
     var sortMenuOpen by remember { mutableStateOf(false) }
 
     val categoryColors = remember(categories) { categories.associate { it.id to it.color } }
+    // Normalised once per server change, not parsed per card.
+    val photoBase = remember(serverBaseUrl) { normaliseBaseUrl(serverBaseUrl) }
+    fun coverUrl(item: com.agentic.inventory.data.dto.ItemDto): String? =
+        photoBase?.let { base ->
+            (coverPhotos[item.id]?.takeIf { it in item.photoIds }
+                ?: item.photoIds.firstOrNull())
+                ?.let { base + "photos/" + it }
+        }
 
     Scaffold(
         floatingActionButton = {
@@ -237,10 +245,7 @@ fun LibraryScreen(
                         items(items, key = { it.id }) { item ->
                             ItemGridCard(
                                 item = item,
-                                photoUrl = (coverPhotos[item.id]
-                                    ?.takeIf { it in item.photoIds }
-                                    ?: item.photoIds.firstOrNull())
-                                    ?.let { photoUrl(serverBaseUrl, it) },
+                                photoUrl = coverUrl(item),
                                 categoryColorHex = categoryColors[item.categoryId],
                                 onClick = { onItemClick(item.id) },
                             )
@@ -258,10 +263,7 @@ fun LibraryScreen(
                         items(items, key = { it.id }) { item ->
                             ItemListCard(
                                 item = item,
-                                photoUrl = (coverPhotos[item.id]
-                                    ?.takeIf { it in item.photoIds }
-                                    ?: item.photoIds.firstOrNull())
-                                    ?.let { photoUrl(serverBaseUrl, it) },
+                                photoUrl = coverUrl(item),
                                 categoryColorHex = categoryColors[item.categoryId],
                                 onClick = { onItemClick(item.id) },
                             )

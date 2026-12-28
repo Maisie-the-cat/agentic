@@ -556,8 +556,10 @@ func backup(conn *sql.DB, dataDir, dest string) error {
 		defer os.RemoveAll(tmpDir)
 		dbDest = filepath.Join(tmpDir, "agentic.db")
 	}
-	escaped := strings.ReplaceAll(dbDest, "'", "''")
-	if _, err := conn.Exec(`VACUUM INTO '` + escaped + `'`); err != nil {
+	// VACUUM INTO takes an expression, so the destination path is a
+	// bound parameter: no SQL text is built from the (user-supplied)
+	// path, and quotes in it need no escaping.
+	if _, err := conn.Exec(`VACUUM INTO ?`, dbDest); err != nil {
 		return fmt.Errorf("vacuum: %w", err)
 	}
 	// A backup contains the token hash and the whole inventory.

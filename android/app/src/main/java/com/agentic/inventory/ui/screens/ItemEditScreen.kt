@@ -131,6 +131,12 @@ fun ItemEditScreen(
 
     var loadError by rememberSaveable(itemId) { mutableStateOf<String?>(null) }
     var loadRetry by rememberSaveable(itemId) { mutableIntStateOf(0) }
+    // The updated_at this form was initialised from, sent back as
+    // expected_updated_at so the server 409s instead of letting a
+    // stale form overwrite a newer edit.
+    var baseUpdatedAt by rememberSaveable(itemId) { mutableStateOf<String?>(null) }
+    var refreshDone by rememberSaveable(itemId) { mutableStateOf(itemId == null) }
+    var conflict by rememberSaveable(itemId) { mutableStateOf(false) }
     // Deleted while editing (or cache cleared by a server change):
     // the form must not save over a gone item.
     val deletedWhileEditing = initialised && itemId != null && existing == null
@@ -139,8 +145,10 @@ fun ItemEditScreen(
         viewModel.clearMessage()
         if (itemId != null && !initialised) {
             loadError = null
+            refreshDone = false
             viewModel.refreshItem(itemId) { result ->
                 if (result is Outcome.Err) loadError = result.message
+                refreshDone = true
             }
             // Never spin forever: if the item still has not loaded
             // after 15s, say so and offer a retry.
@@ -148,13 +156,20 @@ fun ItemEditScreen(
             if (!initialised && loadError == null) {
                 loadError = "Loading this item timed out. " +
                     "Check the server connection and try again."
+                refreshDone = true
             }
         }
     }
 
-    LaunchedEffect(existing) {
+    // Initialise only once the refresh has settled (or failed, in
+    // which case the cached copy is used and expected_updated_at
+    // still protects the save): initialising from cache while a
+    // refresh is in flight would bake in stale values that the
+    // refresh then cannot update without clobbering typing.
+    LaunchedEffect(existing, refreshDone) {
         val e = existing
-        if (e != null && !initialised) {
+        if (e != null && !initialised && refreshDone) {
+            baseUpdatedAt = e.updatedAt
             title = e.title
             creator = e.creator ?: ""
             categoryId = e.categoryId
@@ -184,7 +199,8 @@ fun ItemEditScreen(
         val code = prefillBarcode ?: return@LaunchedEffect
         if (itemId != null || !isbnLookupEnabled) return@LaunchedEffect
         if (!Barcode.isValidIsbn(code)) return@LaunchedEffect
-        suggestion = runCatching { IsbnLookup().lookup(code) }.getOrNull()
+        // lookup() returns null on failure and rethrows cancellation.
+        suggestion = IsbnLookup().lookup(code)
     }
 
     fun applySuggestion(meta: BookMetadata) {
@@ -272,7 +288,16 @@ fun ItemEditScreen(
             rating = rating.takeIf { it > 0 },
             tags = tags.toList(),
         )
-        viewModel.save(itemId, body) { saved ->
+        viewModel.save(
+            itemId, body,
+            expectedUpdatedAt = if (itemId == null) null else baseUpdatedAt,
+            onConflict = {
+                // Server copy changed under this form: offer reload
+                // instead of silently overwriting or dead-ending.
+                conflict = true
+                viewModel.refreshItem(itemId!!) { }
+            },
+        ) { saved ->
             val uriString = pendingPhoto
             if (uriString == null) {
                 onSaved(saved.id)
@@ -318,6 +343,36 @@ fun ItemEditScreen(
         ) {
             if (message != null) {
                 Text(message!!, color = MaterialTheme.colorScheme.error)
+                Spacer(Modifier.height(Spacing.md))
+            }
+            if (initialised && loadError != null && itemId != null) {
+                Text(
+                    "Couldn't refresh this item from the server " +
+                        "($loadError), so the form shows the cached " +
+                        "copy. Saving is still protected: if the " +
+                        "server copy has changed, the save will be " +
+                        "refused rather than overwriting it.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+                Spacer(Modifier.height(Spacing.md))
+            }
+            if (conflict) {
+                Text(
+                    "This item was changed on the server since you " +
+                        "opened it, so your edit was not saved over " +
+                        "the newer version. Reload to see the current " +
+                        "values (your typed changes here will be lost), " +
+                        "then re-apply them if still needed.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+                Spacer(Modifier.height(Spacing.sm))
+                OutlinedButton(onClick = {
+                    conflict = false
+                    initialised = false
+                    loadRetry++
+                }) { Text("Reload current version") }
                 Spacer(Modifier.height(Spacing.md))
             }
             if (deletedWhileEditing) {
@@ -663,7 +718,7 @@ internal suspend fun readPhoto(
     context: android.content.Context,
     uri: Uri,
 ): Result<PhotoData> = withContext(Dispatchers.IO) {
-    runCatching {
+    try {
         val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
             // Read with a cap so a huge file can't OOM the app; the cap
             // is above the upload limit because oversize photos are
@@ -683,6 +738,10 @@ internal suspend fun readPhoto(
             out.toByteArray()
         } ?: error("Couldn't open that photo.")
         val processed = PhotoProcessing.process(bytes).getOrThrow()
-        PhotoData(processed.bytes, processed.name, processed.mime)
+        Result.success(PhotoData(processed.bytes, processed.name, processed.mime))
+    } catch (t: kotlinx.coroutines.CancellationException) {
+        throw t // never swallow cancellation as a photo error
+    } catch (t: Throwable) {
+        Result.failure(t)
     }
 }

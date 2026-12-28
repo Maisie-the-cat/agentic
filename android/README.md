@@ -49,9 +49,14 @@ Compose + Material 3, minSdk 26, targetSdk 35.
   runs the prompt, so you prove you can get back in before it is
   persisted, and it cannot be turned on at all when the device has
   no biometric enrolled and no screen lock — Settings explains what
-  to set up and links to Android's security settings instead. If
-  enrolment is removed after enabling, the lock screen explains and
-  lets you continue rather than locking you out. The lock is an
+  to set up and links to Android's security settings instead.
+  Turning it off also requires a successful prompt. The lock fails
+  closed: if enrolment is removed after enabling, or authentication
+  is temporarily unavailable, there is no "continue" bypass — enrol
+  a screen lock/biometric in Android Settings and unlock with it.
+  If the device can no longer authenticate at all, clearing the
+  app's data and re-pairing with the server token is the last
+  resort. The lock is an
   opaque screen over the inventory (touches, focus and screen-reader
   access to what is underneath are blocked; navigation and
   half-typed edits survive), and while the setting is on the window

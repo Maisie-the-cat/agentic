@@ -4,6 +4,7 @@ import com.agentic.inventory.data.api.SharedHttpClient
 import com.agentic.inventory.data.api.guardedNetworkInterceptor
 import com.agentic.inventory.data.dto.ApiJson
 import com.agentic.inventory.util.PhotoSniff
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -35,27 +36,31 @@ data class BookMetadata(
  * confirms; they never overwrite fields the user has typed.
  */
 class IsbnLookup(
-    private val client: OkHttpClient = SharedHttpClient.newBuilder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
-        .callTimeout(20, TimeUnit.SECONDS)
-        // Redirects are followed manually (see fetch) so every hop can
-        // be checked against the host allowlist; OkHttp's automatic
-        // following would happily chase a redirect to a LAN address.
-        .followRedirects(false)
-        .followSslRedirects(false)
-        // Belt and braces: no cleartext at all from this client.
-        .addNetworkInterceptor(guardedNetworkInterceptor { null })
-        .build(),
+    // Shared by default: constructing a lookup per scan must not
+    // mint a new OkHttpClient/interceptor chain every time.
+    private val client: OkHttpClient = sharedClient,
 ) {
     suspend fun lookup(isbn: String): BookMetadata? = withContext(Dispatchers.IO) {
         val clean = isbn.filter { it.isDigit() || it == 'X' || it == 'x' }.uppercase()
         if (clean.length != 10 && clean.length != 13) return@withContext null
-        runCatching { fetch("https://openlibrary.org/isbn/$clean.json") }
-            .getOrNull()?.let { parseOpenLibrary(it) }?.let { return@withContext it }
-        runCatching {
+        // Failures become null (no suggestion); cancellation is
+        // never swallowed as "not found".
+        try {
+            fetch("https://openlibrary.org/isbn/$clean.json")
+                ?.let { parseOpenLibrary(it) }?.let { return@withContext it }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // fall through to Google Books
+        }
+        try {
             fetch("https://www.googleapis.com/books/v1/volumes?q=isbn:$clean")
-        }.getOrNull()?.let { parseGoogleBooks(it) }
+                ?.let { parseGoogleBooks(it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun fetch(url: String): String? {
@@ -109,7 +114,7 @@ class IsbnLookup(
                         "AgenticInventory/0.1 (self-hosted inventory client)",
                     )
                     .build()
-                val next = runCatching {
+                val next = try {
                     client.newCall(request).execute().use { response ->
                         when {
                             response.isRedirect ->
@@ -144,7 +149,11 @@ class IsbnLookup(
                             }
                         }
                     }
-                }.getOrNull()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
                 if (result == null) {
                     current = next ?: return@withContext null
                 }
@@ -153,6 +162,21 @@ class IsbnLookup(
         }
 
     companion object {
+        private val sharedClient: OkHttpClient =
+            SharedHttpClient.newBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .callTimeout(20, TimeUnit.SECONDS)
+                // Redirects are followed manually (see fetch) so
+                // every hop can be checked against the host
+                // allowlist; OkHttp's automatic following would
+                // happily chase a redirect to a LAN address.
+                .followRedirects(false)
+                .followSslRedirects(false)
+                // Belt and braces: no cleartext at all here.
+                .addNetworkInterceptor(guardedNetworkInterceptor { null })
+                .build()
+
         /** Open Library /isbn/{isbn}.json shape. Pure; unit-tested. */
         fun parseOpenLibrary(json: String): BookMetadata? {
             val root = runCatching {

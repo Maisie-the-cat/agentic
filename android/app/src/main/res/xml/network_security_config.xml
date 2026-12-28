@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   The inventory server is self-hosted and reached over the LAN, usually as
-  plain HTTP (no public CA will issue a cert for 192.168.x.x). The server
+  plain HTTP (no public CA will issue a cert for a LAN address). The server
   address is user-typed, so it cannot be pinned to a domain here and the
   platform config must permit cleartext in general.
 
@@ -11,7 +11,7 @@
   user-configured server, redirects included. Third-party traffic
   (ISBN lookup/covers) is https-only with a host allowlist, and the
   Bearer token is stripped on any redirect that leaves the original
-  host or downgrades https -> http.
+  origin (scheme, host or port).
 
   The token still travels in cleartext to an http:// LAN server —
   acceptable on a trusted home network, not on public Wi-Fi. Prefer

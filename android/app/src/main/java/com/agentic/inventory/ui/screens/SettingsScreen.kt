@@ -101,56 +101,80 @@ fun SettingsScreen(
     }
 
     fun onAppLockToggle(wantEnabled: Boolean) {
-        if (!wantEnabled) {
-            // Already inside the app (past the lock, if it was on):
-            // turning it off needs no second prompt, and must always
-            // be possible even if biometrics have stopped working.
-            appLockMessage = null
-            viewModel.setAppLockEnabled(false)
+        if (appLockBusy) return
+        val availability = AppLockAuth.availability(context)
+        appLockAvailability = availability
+        if (!wantEnabled && availability != AppLockAvailability.AVAILABLE) {
+            // Disabling normally requires a successful prompt (below).
+            // The one exception: authentication is *permanently*
+            // impossible (enrolment removed / no hardware) and this
+            // session was already unlocked by a successful prompt —
+            // otherwise a broken sensor would make the lock
+            // impossible to turn off from inside, and the next launch
+            // would be a clear-data recovery. Temporary
+            // unavailability (e.g. lockout after failed attempts) is
+            // NOT an exception: that state can be manufactured.
+            if (availability != AppLockAvailability.TEMPORARILY_UNAVAILABLE &&
+                appLockSession.unlocked.value
+            ) {
+                appLockMessage =
+                    "App lock turned off without a prompt because " +
+                        "this device cannot authenticate right now. " +
+                        "Set up a screen lock or biometric before " +
+                        "turning it on again."
+                viewModel.setAppLockEnabled(false)
+            } else {
+                appLockMessage =
+                    availability.explanation() +
+                        " App lock stays on until you can confirm " +
+                        "it's you."
+            }
             return
         }
         // Never enable a lock the device cannot satisfy: that would
         // lock the user out. The section below explains what to set
         // up first.
-        val availability = AppLockAuth.availability(context)
-        appLockAvailability = availability
-        if (availability != AppLockAvailability.AVAILABLE) return
+        if (wantEnabled && availability != AppLockAvailability.AVAILABLE) return
         val activity = context.findFragmentActivity()
         if (activity == null) {
             appLockMessage =
                 "Couldn't show the unlock prompt here, so app lock " +
-                    "stays off."
+                    "stays ${if (wantEnabled) "off" else "on"}."
             return
         }
-        if (appLockBusy) return
-        // Prove the user can pass the prompt before persisting "on",
-        // so a broken enrolment is discovered now, not at next launch.
+        // Both directions require a successful prompt: enabling
+        // proves the user can get back in, and disabling proves the
+        // person holding the (unlocked) phone is its owner, not
+        // someone permanently removing the protection.
         appLockBusy = true
         appLockMessage = null
         val shown = AppLockAuth.authenticate(
             activity = activity,
-            title = "Turn on app lock",
-            subtitle = "Confirm it's you to protect the app",
+            title = if (wantEnabled) "Turn on app lock" else "Turn off app lock",
+            subtitle = "Confirm it's you to " +
+                (if (wantEnabled) "protect the app" else "remove app lock"),
             onSuccess = {
                 appLockBusy = false
                 // This session is authenticated; enabling must not
                 // lock the user out of the screen they are on.
                 appLockSession.markUnlocked()
-                viewModel.setAppLockEnabled(true)
+                viewModel.setAppLockEnabled(wantEnabled)
             },
             onError = { error ->
                 appLockBusy = false
                 // Enrolment may have changed under the prompt;
                 // refresh so the explanation below is current.
                 appLockAvailability = AppLockAuth.availability(context)
-                appLockMessage = "$error App lock stays off."
+                appLockMessage = "$error App lock stays " +
+                    (if (wantEnabled) "off." else "on.")
             },
         )
         if (!shown) {
             appLockBusy = false
             appLockMessage =
                 "Couldn't show the unlock prompt on this device, " +
-                    "so app lock stays off."
+                    "so app lock stays " +
+                    (if (wantEnabled) "off." else "on.")
         }
     }
 

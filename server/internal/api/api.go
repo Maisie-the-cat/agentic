@@ -1344,21 +1344,20 @@ func nextUpdatedAt(prev string) string {
 // UPDATE (the strictly-after rule computed in SQL), not a
 // select+update pair per item: touching a category with thousands
 // of items previously ran 2N queries inside the write transaction.
-const touchUpdatedAtExpr = `CASE WHEN updated_at >= ?
-	THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?)
-	ELSE ? END`
-
+// Each query below is a single static literal (the CASE expression
+// is repeated rather than concatenated) so no SQL text is assembled
+// at runtime; every value is a bound parameter.
 func touchItem(ctx context.Context, tx *sql.Tx, itemID int64) error {
 	ts := now()
 	_, err := tx.ExecContext(ctx,
-		`UPDATE items SET updated_at=`+touchUpdatedAtExpr+` WHERE id=?`,
+		`UPDATE items SET updated_at=CASE WHEN updated_at >= ?
+			THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?)
+			ELSE ? END WHERE id=?`,
 		ts, ts, ts, itemID)
 	return err
 }
 
-// touchScope selects which items touchItemsWhere touches. The
-// queries are full literals chosen by switch: no SQL text is ever
-// assembled from parts beyond the shared timestamp expression.
+// touchScope selects which items touchItemsWhere touches.
 type touchScope int
 
 const (
@@ -1370,20 +1369,30 @@ const (
 // touchItemsWhere touches every item in the given scope
 // (category/location/tag changes) in a single UPDATE. arg is bound.
 func touchItemsWhere(ctx context.Context, tx *sql.Tx, scope touchScope, arg int64) error {
-	var query string
+	ts := now()
+	var err error
 	switch scope {
 	case touchByCategory:
-		query = `UPDATE items SET updated_at=` + touchUpdatedAtExpr + ` WHERE category_id=?`
+		_, err = tx.ExecContext(ctx,
+			`UPDATE items SET updated_at=CASE WHEN updated_at >= ?
+				THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?)
+				ELSE ? END WHERE category_id=?`,
+			ts, ts, ts, arg)
 	case touchByLocation:
-		query = `UPDATE items SET updated_at=` + touchUpdatedAtExpr + ` WHERE location_id=?`
+		_, err = tx.ExecContext(ctx,
+			`UPDATE items SET updated_at=CASE WHEN updated_at >= ?
+				THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?)
+				ELSE ? END WHERE location_id=?`,
+			ts, ts, ts, arg)
 	case touchByTag:
-		query = `UPDATE items SET updated_at=` + touchUpdatedAtExpr +
-			` WHERE id IN (SELECT item_id FROM item_tags WHERE tag_id=?)`
+		_, err = tx.ExecContext(ctx,
+			`UPDATE items SET updated_at=CASE WHEN updated_at >= ?
+				THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?)
+				ELSE ? END WHERE id IN (SELECT item_id FROM item_tags WHERE tag_id=?)`,
+			ts, ts, ts, arg)
 	default:
 		return fmt.Errorf("unknown touch scope %d", scope)
 	}
-	ts := now()
-	_, err := tx.ExecContext(ctx, query, ts, ts, ts, arg)
 	return err
 }
 
