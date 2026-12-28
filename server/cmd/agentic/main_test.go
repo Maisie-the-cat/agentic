@@ -135,3 +135,23 @@ func TestRestoreRejectsTraversalAndGarbage(t *testing.T) {
 		t.Fatal("failed restore should not create the data directory")
 	}
 }
+
+func TestParseMDNSFlags(t *testing.T) {
+	t.Setenv("AGENTIC_MDNS", "")
+	t.Setenv("AGENTIC_MDNS_NAME", "")
+	cfg, rest, err := parseFlags("serve", []string{"--mdns", "--mdns-name", "Library"}, true)
+	if err != nil || len(rest) != 0 || cfg.MDNS != "true" || cfg.MDNSName != "Library" {
+		t.Fatalf("--mdns parse: cfg=%+v rest=%v err=%v", cfg, rest, err)
+	}
+	cfg, _, err = parseFlags("serve", []string{"--mdns=false"}, true)
+	if err != nil || cfg.MDNS != "false" {
+		t.Fatalf("--mdns=false parse: cfg=%+v err=%v", cfg, err)
+	}
+	cfg, _, err = parseFlags("serve", nil, true)
+	if err != nil || cfg.MDNS != "" {
+		t.Fatalf("no flag must leave auto: cfg=%+v err=%v", cfg, err)
+	}
+	if _, _, err = parseFlags("serve", []string{"--mdns=maybe"}, true); err == nil {
+		t.Fatal("--mdns=maybe must error")
+	}
+}

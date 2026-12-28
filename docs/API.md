@@ -7,6 +7,8 @@ Single-binary Go server (`server/`), SQLite storage, JSON over HTTP.
 ```sh
 agentic serve                     # 127.0.0.1:8471, loopback only
 agentic serve --addr 0.0.0.0:8471 # LAN opt-in (e.g. for the Android app)
+agentic serve --addr 0.0.0.0:8471 --mdns=false
+                                  # LAN without mDNS advertising
 agentic serve --data-dir DIR      # default: ~/.local/share/agentic (Linux),
                                   # ~/Library/Application Support/agentic (macOS)
 agentic token                     # generate/rotate API token (printed once)
@@ -32,6 +34,30 @@ deleted). The API token from the backup applies after restore.
 `AGENTIC_ADDR` and `AGENTIC_DATA_DIR` set the defaults that
 `--addr`/`--data-dir` override. Binding a non-loopback address or
 setting a short `AGENTIC_TOKEN` (<16 chars) logs a warning.
+
+### Local-network discovery (mDNS/DNS-SD)
+
+When bound to a non-loopback address, the server advertises
+`_agentic._tcp` over mDNS (RFC 6762/6763) so clients on the same
+network can find it without knowing its IP. The loopback-only
+default never advertises. `--mdns` forces advertising on and
+`--mdns=false` forces it off (`AGENTIC_MDNS` likewise; unset means
+auto as just described). `--mdns-name NAME` / `AGENTIC_MDNS_NAME`
+sets the instance name (default `agentic on <hostname>`).
+
+Records published: PTR `_agentic._tcp.local` → instance, SRV
+(instance → `agentic-<hostname>.local:<port>`), TXT
+(`txtvers=1`, `proto=http`, `path=/api/v1`, `version=<version>`),
+and A records for the published IPv4 addresses (the bound address,
+or the machine's LAN addresses for a wildcard bind). No token or
+inventory data is ever advertised; discovery only saves typing the
+address, and authentication is unchanged. Advertising is
+IPv4-only, implemented on Linux and macOS, and best-effort: if the
+multicast socket cannot be opened or announced, the server logs a
+warning and serves on. A specific IPv6-only bind publishes nothing
+(there is no IPv4 address clients could use). On shutdown a TTL-0
+goodbye is sent so clients drop the service promptly. The Android
+app discovers via NSD (`NsdManager`) on its setup screen.
 
 > The token is the only authentication and traffic is plain HTTP. Only expose
 > the server on a network you trust (home LAN, Tailscale, …), never directly
@@ -59,9 +85,9 @@ Errors are JSON with a stable machine-readable code:
 | 404 | `not_found` | Unknown route, or no such resource (a non-numeric/non-positive `{id}` is also 404, not 400) |
 | 405 | `method_not_allowed` | Right path, wrong method (`Allow` header lists the valid ones) |
 | 409 | `conflict` | Duplicate category name, category/location in use, already on loan, loan already returned, photo limit reached |
-| 413 | `too_large` | Body over its cap (1 MiB JSON, 32 MiB import, 10 MiB photo) or photo dimensions over the limit |
+| 413 | `too_large` | Body over its cap (1 MiB JSON, 128 KiB crash report, 32 MiB import, 10 MiB photo) or photo dimensions over the limit |
 | 415 | `unsupported_media` | Photo is not a valid JPEG/PNG/GIF/WebP |
-| 429 | `rate_limited` | Auth limiter tripped (below); `Retry-After: 60` |
+| 429 | `rate_limited` | Auth limiter tripped (below), or crash-report upload limit; `Retry-After` says how long to wait |
 | 500 | `internal` | Server error; details are logged, not returned |
 
 (`GET /health` is the exception: 503 with `{"status":"error",...}`,
@@ -89,6 +115,8 @@ import: send back an export document as-is.)
 
 **Idempotency.** `POST` creates (items, categories, locations, tags,
 loans, photo upload, import) accept an `Idempotency-Key` header.
+(Crash-report upload instead de-duplicates on its
+`client_report_id` field; see below.)
 Send a UUID per logical operation and reuse it verbatim on retry:
 a replay returns the original response with
 `Idempotency-Replayed: true` instead of creating a duplicate.
@@ -341,3 +369,81 @@ POST /import → 200 {
   "note": "photo files are not part of JSON import; existing photo records and files were cleared"
 }
 ```
+
+## Crash reports (opt-in, local only)
+
+A dedicated reports section for opt-in crash reporting from the
+Android client. Reporting is **off by default** in the app; when
+the user turns it on, reports queued on the phone upload to this
+server — the user's own machine — and nowhere else. There is no
+third-party crash service and no telemetry. All four endpoints
+require the bearer token like everything else.
+
+```
+POST   /crash-reports        → 201 report (200 if client_report_id already stored)
+GET    /crash-reports?limit=50&offset=0
+                             → 200 {"crash_reports": [summaries], "total": N}
+GET    /crash-reports/{id}   → 200 report (with stack_trace) | 404
+DELETE /crash-reports/{id}   → 204 | 404
+```
+
+Create body (strict JSON; only `occurred_at` and `stack_trace`
+are required):
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"client_report_id":"11111111-2222-3333-4444-555555555555",
+       "occurred_at":"2026-12-28T10:15:00Z","app_version":"0.1.0",
+       "android_version":"Android 15 (SDK 35)","device_model":"Pixel 8",
+       "exception_type":"java.lang.IllegalStateException",
+       "stack_trace":"java.lang.IllegalStateException: boom\n\tat ..."}' \
+  http://127.0.0.1:8471/api/v1/crash-reports
+```
+
+Report object: `{"id","client_report_id","occurred_at",
+"created_at","app_version","android_version","device_model",
+"exception_type","stack_trace"}`. `occurred_at` is the client's
+crash time (RFC 3339, normalised to UTC; more than 24 hours in
+the future or before 2020 is 400 `validation`); `created_at` is
+the server receipt time. List summaries omit `stack_trace` so a
+page never ships hundreds of traces; `limit` defaults to 50 and
+is clamped to 500, `offset` defaults to 0. Newest first.
+
+Limits and privacy:
+
+- Body capped at 128 KiB (413 `too_large`); `stack_trace` at
+  32768 characters; `app_version`/`android_version` at 100,
+  `device_model`/`exception_type` at 200 (400 `validation`).
+- Uploads are rate-limited per source IP to 30 per hour
+  (authenticated requests only): 429 `rate_limited` with
+  `Retry-After` in seconds. The client keeps its queue and
+  retries on a later launch.
+- `client_report_id` (optional, ≤64 chars of letters/digits/
+  `-`/`_`) is a random per-report id the client generates so a
+  retried upload after a lost response returns the original
+  report with 200 instead of duplicating it. It identifies the
+  report, not the user or device.
+- **Scrubbing, defence in depth.** The client scrubs before
+  queueing and the server scrubs again before storage, so no
+  token, password or other credential is stored even if a client
+  sends one: `Authorization`/`Bearer` values, `token=`/
+  `password:`/`api_key=`-style fields (including JSON-style and
+  URL query parameters), credentials embedded in URLs
+  (`scheme://user:pass@host`), home-directory paths
+  (`/home/<user>/`, `/Users/<user>/`, `C:\Users\<user>\`),
+  Android shared-storage paths, email addresses, JWTs and long
+  hex strings (the token shape) are replaced with `[redacted]`.
+  Scrubbing is pattern-based and cannot be perfect — an error
+  message embedding personal data in some other shape can still
+  get through — which is why reporting is opt-in and reports are
+  deletable. Control characters are stripped.
+- **Retention.** At most the newest 500 reports are kept, and
+  reports older than 90 days (by receipt time) are pruned.
+  Pruning is opportunistic — on report create and list — not a
+  background job, so a report can outlive 90 days if nobody
+  touches these endpoints, but it is deleted on next access.
+- Crash reports are **not** part of export/import: an inventory
+  export never carries them, and an import neither deletes nor
+  resurrects them. They are in the database (schema v3 table
+  `crash_reports`), so a database backup includes them; delete
+  reports first if you do not want them in a backup you share.

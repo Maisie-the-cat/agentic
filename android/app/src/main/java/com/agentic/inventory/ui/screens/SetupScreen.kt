@@ -33,6 +33,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.agentic.inventory.ui.theme.Spacing
 import com.agentic.inventory.data.api.normaliseBaseUrl
+import com.agentic.inventory.ui.components.ServerDiscoverySection
 import com.agentic.inventory.viewmodels.SettingsViewModel
 
 /**
@@ -107,6 +108,10 @@ fun SetupScreen(
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth(),
         )
+        Spacer(Modifier.height(Spacing.lg))
+        // Local-network discovery: tapping a found server fills the
+        // address field above. Manual entry always works.
+        ServerDiscoverySection(onSelect = { url = it })
         Spacer(Modifier.height(Spacing.lg))
         OutlinedTextField(
             value = token,

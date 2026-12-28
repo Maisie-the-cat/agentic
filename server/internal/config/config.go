@@ -23,6 +23,14 @@ type Config struct {
 	// value: comma-separated IPs/CIDRs whose X-Forwarded-For may be
 	// believed for auth rate limiting. Empty trusts nobody.
 	TrustedProxies string
+	// MDNS is the raw AGENTIC_MDNS / --mdns value: "" means auto
+	// (advertise _agentic._tcp only when bound to a non-loopback
+	// address), "true" forces advertising on, "false" forces it off.
+	MDNS string
+	// MDNSName overrides the advertised DNS-SD instance name
+	// (AGENTIC_MDNS_NAME / --mdns-name); empty means
+	// "agentic on <hostname>".
+	MDNSName string
 }
 
 // DefaultDataDir returns the per-OS data directory.
@@ -47,8 +55,8 @@ func DefaultDataDir() string {
 	}
 }
 
-// FromEnv applies AGENTIC_ADDR, AGENTIC_DATA_DIR, AGENTIC_TOKEN and
-// AGENTIC_TRUSTED_PROXIES on
+// FromEnv applies AGENTIC_ADDR, AGENTIC_DATA_DIR, AGENTIC_TOKEN,
+// AGENTIC_TRUSTED_PROXIES, AGENTIC_MDNS and AGENTIC_MDNS_NAME on
 // top of the defaults. Command-line flags override these in turn.
 func FromEnv() Config {
 	cfg := Config{
@@ -63,7 +71,26 @@ func FromEnv() Config {
 		cfg.DataDir = v
 	}
 	cfg.TrustedProxies = strings.TrimSpace(os.Getenv("AGENTIC_TRUSTED_PROXIES"))
+	cfg.MDNS = strings.TrimSpace(os.Getenv("AGENTIC_MDNS"))
+	cfg.MDNSName = strings.TrimSpace(os.Getenv("AGENTIC_MDNS_NAME"))
 	return cfg
+}
+
+// MDNSEnabled resolves the tri-state MDNS setting against the bind
+// address: auto (empty) advertises only when the server is bound to
+// a non-loopback address, so the loopback-only default never leaks
+// the service onto the LAN. An explicit true/false always wins.
+func (c Config) MDNSEnabled() (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(c.MDNS)) {
+	case "":
+		return !c.AddrIsLoopback(), nil
+	case "true", "1", "yes", "on":
+		return true, nil
+	case "false", "0", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid mDNS setting %q (want true, false, or unset for auto)", c.MDNS)
+	}
 }
 
 func (c Config) ValidateAddr() error {

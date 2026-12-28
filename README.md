@@ -109,8 +109,28 @@ cd android
 ./gradlew assembleDebug
 ```
 
-On first launch enter the server address (e.g. `http://192.168.1.10:8471`)
-and the token from `agentic token`, then tap **Test connection**.
+On first launch the app searches your local network for the server
+(mDNS/DNS-SD, see below) — tap a found server to fill in its address,
+or type it manually (e.g. `http://192.168.1.10:8471`). Then enter the
+token from `agentic token` and tap **Test connection**.
+
+### Local-network discovery
+
+When the server is bound to a non-loopback address (e.g.
+`agentic serve --addr 0.0.0.0:8471`) it advertises itself over
+mDNS/DNS-SD as `_agentic._tcp` (instance name `agentic on <hostname>`,
+changeable with `--mdns-name`), and the Android setup screen lists
+found servers by name, IP and port. The loopback-only default never
+advertises. `--mdns=false` (or `AGENTIC_MDNS=false`) disables
+advertising even on a LAN bind; `--mdns` forces it on, which only
+makes sense if the bind address is actually reachable from the LAN.
+Discovery reveals only that a server exists, its name, address, port
+and version — never the token, which you still paste manually.
+Advertising is IPv4-only and implemented on Linux/macOS; on other
+platforms (or if multicast is blocked) the server logs a warning and
+manual address entry works as before. On Android 13+ the app may ask
+for nearby-Wi-Fi permission to search; denying it leaves manual
+entry fully working.
 See [`android/README.md`](android/README.md) for design notes and details.
 
 ## Security model — read this
@@ -125,7 +145,14 @@ See [`android/README.md`](android/README.md) for design notes and details.
   AES-256-GCM key held in the Android Keystore before storing it in
   DataStore (plaintext from older installs is migrated and scrubbed;
   if the key is invalidated you re-pair — there is no plaintext fallback).
-- No cloud, no telemetry. Barcode scanning uses the bundled ML Kit model,
+- No cloud, no telemetry. The one exception-shaped feature is
+  opt-in local crash reporting (Android, off by default): crashes
+  are scrubbed of tokens/passwords/paths and queued on the phone,
+  and only uploaded to your own server if you turn it on, where
+  they are listed/deletable in the app's Crash reports section,
+  scrubbed again server-side, and pruned after 90 days / beyond
+  the newest 500. Nothing is ever sent to a third party.
+  Barcode scanning uses the bundled ML Kit model,
   so it works on Play-services-free devices (at a cost of roughly 6 MB of
   native libraries in the APK); manual barcode entry always works.
   Optional ISBN metadata lookup (off by default) sends only the ISBN to
@@ -157,9 +184,11 @@ agentic restore ~/agentic-backup.tar.gz --force    # replace existing data
 brew services start agentic
 ```
 
-Upgrading note: this version migrates the database to schema v2 on
-first open (merging case-fold-duplicate category/tag names, clamping
-out-of-range prices). Old binaries refuse a v2 database, so take a
+Upgrading note: this version migrates the database to schema v3 on
+first open (v2 merged case-fold-duplicate category/tag names and
+clamped out-of-range prices; v3 only adds the crash_reports table
+for opt-in crash reporting). Old binaries refuse a newer-schema
+database, so take a
 backup before upgrading. `agentic backup` and `agentic token`
 require an existing data directory and create nothing if it is
 missing. Restore refuses home/root/symlinked/non-agentic
@@ -213,7 +242,8 @@ runners have been cancelled for this account before.
 **Not yet verified — do not assume these work until tested**
 - **Android on a device.** Nothing has run on a physical phone or
   emulator: visual layout, camera scanning, photo gallery, Keystore
-  behaviour on real hardware, and live ISBN lookup are all unproven.
+  behaviour on real hardware, live ISBN lookup, and mDNS discovery
+  against a real LAN/server are all unproven.
   `assembleRelease` (R8) is now built in CI, but that proves only that
   the unsigned release APK builds — not that it runs.
 - **Homebrew formula on a Mac.** Written to Homebrew conventions but
@@ -234,7 +264,11 @@ runners have been cancelled for this account before.
 - Confirm CI green (especially the Android unit-test task, the new
   macOS/brew job and CodeQL); device screenshots and on-device testing.
 - Verify brew formula on macOS; tagged release with real sha256.
-- Offline write queue; mDNS discovery for pairing.
+- Offline write queue.
+- Opt-in local crash reporting is built (Android queue + scrubbing,
+  server `/api/v1/crash-reports`, reports section in the app;
+  off by default, your server only) — what remains is on-device
+  verification of a real crash, queue upload and the reports UI.
 - Production-use suggestions not yet built: scheduled automatic
   backups with retention (today: manual `agentic backup`, plus the
   new read-only `agentic doctor` for cron/monitoring); TLS or a

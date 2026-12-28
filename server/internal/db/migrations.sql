@@ -1,5 +1,5 @@
--- Schema version 2. This file is the current-schema definition used
--- for fresh databases and for upgrading a version-1 database (the
+-- Schema version 3. This file is the current-schema definition used
+-- for fresh databases and for upgrading an older database (the
 -- Go migration code adds/backfills the name_fold columns and rebuilds
 -- items for its CHECK constraints before running this file on an
 -- existing database). Keep the FTS trigger definitions in sync with
@@ -133,3 +133,26 @@ UPDATE loans SET returned_at = loaned_at
    AND id NOT IN (SELECT MAX(id) FROM loans WHERE returned_at IS NULL GROUP BY item_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_loans_one_active
   ON loans(item_id) WHERE returned_at IS NULL;
+
+-- Opt-in local crash reports (schema v3): uploaded by the Android
+-- client only when the user turns crash reporting on, stored only
+-- on this server, scrubbed client- and server-side, pruned after
+-- 90 days / beyond the newest 500 by the API. client_report_id is
+-- a random per-report id so a retried upload does not duplicate;
+-- the partial unique index leaves id-less reports unconstrained.
+-- Not part of export/import.
+CREATE TABLE IF NOT EXISTS crash_reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_report_id TEXT NOT NULL DEFAULT '',
+  occurred_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  app_version TEXT NOT NULL DEFAULT '',
+  android_version TEXT NOT NULL DEFAULT '',
+  device_model TEXT NOT NULL DEFAULT '',
+  exception_type TEXT NOT NULL DEFAULT '',
+  stack_trace TEXT NOT NULL CHECK (length(stack_trace) > 0)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_crash_reports_client_id
+  ON crash_reports(client_report_id) WHERE client_report_id <> '';
+CREATE INDEX IF NOT EXISTS idx_crash_reports_created
+  ON crash_reports(created_at DESC, id DESC);

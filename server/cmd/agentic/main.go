@@ -5,6 +5,7 @@
 //
 //	agentic [serve] [--addr 127.0.0.1:8471] [--data-dir DIR]
 //	                [--trusted-proxies 127.0.0.1,10.0.0.0/8]
+//	                [--mdns[=true|false]] [--mdns-name NAME]
 //	agentic token [--data-dir DIR]        generate/rotate the API token
 //	agentic backup <path> [--data-dir DIR]
 //	agentic restore <path> [--data-dir DIR] [--force]
@@ -15,6 +16,11 @@
 // Android app on your home network) opt in explicitly:
 //
 //	agentic serve --addr 0.0.0.0:8471
+//
+// When bound to a non-loopback address the server also advertises
+// itself over mDNS/DNS-SD as _agentic._tcp so the Android app can
+// discover it on the LAN. The loopback default never advertises;
+// --mdns forces advertising on, --mdns=false forces it off.
 //
 // AGENTIC_TOKEN, if set, overrides the stored token hash.
 package main
@@ -42,6 +48,7 @@ import (
 	"github.com/Maisie-the-cat/agentic/server/internal/auth"
 	"github.com/Maisie-the-cat/agentic/server/internal/config"
 	"github.com/Maisie-the-cat/agentic/server/internal/db"
+	"github.com/Maisie-the-cat/agentic/server/internal/mdns"
 )
 
 // Version is overridden at release build time with -ldflags.
@@ -106,6 +113,12 @@ Environment:
                     trusts nobody. Only set this when a reverse
                     proxy that appends to X-Forwarded-For is the
                     only way to reach the server.
+  AGENTIC_MDNS      local-network discovery (mDNS/DNS-SD
+                    _agentic._tcp): unset advertises only when
+                    bound to a non-loopback address, true forces
+                    it on, false forces it off (flag --mdns wins)
+  AGENTIC_MDNS_NAME advertised discovery name (flag --mdns-name
+                    wins); default "agentic on <hostname>"
 `
 
 func parseFlags(name string, args []string, withAddr bool) (config.Config, []string, error) {
@@ -115,6 +128,10 @@ func parseFlags(name string, args []string, withAddr bool) (config.Config, []str
 		fs.StringVar(&cfg.Addr, "addr", cfg.Addr, "listen address (use 0.0.0.0:8471 for LAN)")
 		fs.StringVar(&cfg.TrustedProxies, "trusted-proxies", cfg.TrustedProxies,
 			"comma-separated proxy IPs/CIDRs whose X-Forwarded-For may be believed")
+		fs.Var(mdnsFlag{&cfg.MDNS}, "mdns",
+			"advertise _agentic._tcp over mDNS for local-network discovery (default: on only when bound non-loopback; --mdns=false disables)")
+		fs.StringVar(&cfg.MDNSName, "mdns-name", cfg.MDNSName,
+			"advertised discovery name (default \"agentic on <hostname>\")")
 	}
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "data directory")
 	if err := fs.Parse(args); err != nil {
@@ -122,6 +139,32 @@ func parseFlags(name string, args []string, withAddr bool) (config.Config, []str
 	}
 	return cfg, fs.Args(), nil
 }
+
+// mdnsFlag is a tri-state boolean flag: --mdns means true,
+// --mdns=false means false, and absence leaves the AGENTIC_MDNS /
+// auto setting untouched.
+type mdnsFlag struct{ target *string }
+
+func (f mdnsFlag) String() string {
+	if f.target == nil || *f.target == "" {
+		return "auto"
+	}
+	return *f.target
+}
+
+func (f mdnsFlag) Set(v string) error {
+	switch strings.ToLower(v) {
+	case "true", "1", "yes", "on":
+		*f.target = "true"
+	case "false", "0", "no", "off":
+		*f.target = "false"
+	default:
+		return fmt.Errorf("invalid --mdns value %q (want true or false)", v)
+	}
+	return nil
+}
+
+func (f mdnsFlag) IsBoolFlag() bool { return true }
 
 // lockPathFor returns the sibling lock-file path for a data
 // directory (see dataDirLock). The directory is made absolute and
@@ -153,6 +196,10 @@ func serve(args []string, log *slog.Logger) error {
 		return err
 	}
 	trustedProxies, err := config.ParseTrustedProxies(cfg.TrustedProxies)
+	if err != nil {
+		return err
+	}
+	mdnsEnabled, err := cfg.MDNSEnabled()
 	if err != nil {
 		return err
 	}
@@ -252,6 +299,40 @@ func serve(args []string, log *slog.Logger) error {
 		// idle keep-alive connections.
 		IdleTimeout:    120 * time.Second,
 		MaxHeaderBytes: 1 << 20,
+	}
+
+	// Advertise for local-network discovery only now that the
+	// server is about to serve. Failure is a warning, never fatal:
+	// manual address entry always works.
+	if mdnsEnabled {
+		if cfg.AddrIsLoopback() {
+			log.Warn("mDNS advertising forced on while bound to loopback: discovered clients will not be able to connect unless the bind address also reaches the LAN (see --addr)")
+		}
+		ips := mdns.AdvertiseIPs(listener.Addr())
+		if len(ips) == 0 {
+			log.Warn("mDNS advertising skipped: no IPv4 LAN address to publish for this bind address; clients can still enter the address manually", "addr", cfg.Addr)
+		} else {
+			hostname, _ := os.Hostname()
+			instance := cfg.MDNSName
+			if strings.TrimSpace(instance) == "" {
+				instance = mdns.DefaultInstance(hostname)
+			}
+			advertiser, err := mdns.Start(mdns.Config{
+				Instance:  instance,
+				HostLabel: mdns.DefaultHostLabel(hostname),
+				Port:      listener.Addr().(*net.TCPAddr).Port,
+				IPs:       ips,
+				Version:   Version,
+				Log:       log,
+			})
+			if err != nil {
+				log.Warn("mDNS advertising unavailable; clients can still enter the address manually", "err", err)
+			} else {
+				defer advertiser.Close()
+				log.Info("advertising for local-network discovery",
+					"service", mdns.ServiceType, "instance", advertiser.Instance(), "ips", ips)
+			}
+		}
 	}
 
 	errCh := make(chan error, 1)
@@ -830,6 +911,7 @@ var expectedColumns = map[string][]string{
 	"loans":            {"id", "item_id", "borrower", "loaned_at", "due_at", "returned_at", "notes"},
 	"settings":         {"key", "value"},
 	"idempotency_keys": {"key", "method", "path", "request_hash", "status", "content_type", "response_body", "created_at"},
+	"crash_reports":    {"id", "client_report_id", "occurred_at", "created_at", "app_version", "android_version", "device_model", "exception_type", "stack_trace"},
 }
 
 func validateRestoredDB(path string) error {
@@ -853,14 +935,15 @@ func validateRestoredDB(path string) error {
 		return fmt.Errorf("schema version %d is newer than this binary supports (%d)", version, db.SchemaVersion)
 	}
 	// Tables and columns must match the expected schema exactly
-	// (idempotency_keys is optional: older backups predate it).
+	// (idempotency_keys and crash_reports are optional: older
+	// backups predate them, and both are recreated on first serve).
 	for table, wantCols := range expectedColumns {
 		cols, err := tableColumns(conn, table)
 		if err != nil {
 			return err
 		}
 		if len(cols) == 0 {
-			if table == "idempotency_keys" {
+			if table == "idempotency_keys" || table == "crash_reports" {
 				continue
 			}
 			return fmt.Errorf("missing table %s", table)

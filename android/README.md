@@ -36,10 +36,27 @@ Compose + Material 3, minSdk 26, targetSdk 35.
 - **Loans** — everything currently out, who has it, due dates, one-tap return.
 - **Stats** — totals, purchase value, by-category / by-location bars.
 - **Settings** — server/token, theme (dark by default, light, follow system), ISBN-lookup
-  opt-in, category & location management (add/rename with colour,
+  opt-in, app-lock opt-in (below), category & location management (add/rename with colour,
   nested locations with a parent picker that prevents cycles, delete
   with an explicit force option when in use), JSON & CSV export via
   share sheet.
+- **App lock (opt-in, off by default)** — when enabled in Settings,
+  opening the app, and returning to it after a chosen background
+  timeout (immediately / 1 minute / 5 minutes; 1 minute is the
+  default), requires `BiometricPrompt` authentication with
+  `BIOMETRIC_WEAK | DEVICE_CREDENTIAL`: fingerprint or face, or the
+  screen-lock PIN/pattern/password as fallback. Turning it on first
+  runs the prompt, so you prove you can get back in before it is
+  persisted, and it cannot be turned on at all when the device has
+  no biometric enrolled and no screen lock — Settings explains what
+  to set up and links to Android's security settings instead. If
+  enrolment is removed after enabling, the lock screen explains and
+  lets you continue rather than locking you out. The lock is an
+  opaque screen over the inventory (touches, focus and screen-reader
+  access to what is underneath are blocked; navigation and
+  half-typed edits survive), and while the setting is on the window
+  is flagged secure, so screenshots and the recents thumbnail are
+  blocked.
 - **Offline** — items, categories and locations are cached in Room. The
   library stays browsable and searchable offline with a visible banner;
   stats fall back to cache-computed numbers, labelled as such.
@@ -90,6 +107,21 @@ Compose + Material 3, minSdk 26, targetSdk 35.
 - **Cover choice is device-local.** The server has no cover/order
   concept (the library cover is the first photo), so "set as cover" is
   stored on this phone only and does not sync to other clients.
+- **App lock is a UI gate, not encryption.** It stops someone holding
+  your unlocked phone from opening the inventory; it does not encrypt
+  the Room cache beyond Android's app sandbox/file-based encryption,
+  and no CryptoObject is involved, so Class 2 ("weak") biometrics
+  such as many face-unlock implementations are accepted. It has not
+  been run on a physical device yet (see above): prompt behaviour,
+  the device-credential fallback and the background-timeout timing
+  are compile/lint-verified only. On Android 8/8.1 (API 26–27) the
+  platform prompt and its PIN fallback do not exist, so there the
+  lock is fingerprint-only and cannot be enabled without an enrolled
+  fingerprint. The "Immediately" timeout also re-locks when returning
+  from system screens the app itself opened (photo picker, share
+  sheet) — that is what immediate means; pick 1 or 5 minutes if that
+  annoys. Sync is not gated by the lock (launch/connectivity sync
+  still runs underneath); only visibility and interaction are.
 - **Currency** is not in the API contract, so prices render in the device
   locale's currency.
 - Clearing a field in edit sends it as *absent* (nulls are omitted). The
@@ -155,6 +187,7 @@ dependencies weekly. None of that substitutes for running on a device.
 AGP 8.7.3 · Gradle 8.9 · Kotlin 2.0.21 (Compose compiler plugin) ·
 Compose BOM 2024.12.01 (Material 3 1.3.x) · Room 2.6.1 · Retrofit 2.11 +
 OkHttp 4.12 + kotlinx.serialization 1.7.3 · Coil 2.7 · CameraX 1.4.1 ·
+androidx.biometric 1.1.0 (current stable; app lock) ·
 ML Kit barcode-scanning 17.3.0 (bundled model). All pinned in
 `gradle/libs.versions.toml`. Lint notes newer versions exist (including
 AGP 9.x); the pinned combo is the verified one — upgrading is a separate,
@@ -203,6 +236,8 @@ app/src/main/java/com/agentic/inventory/
     screens/              Setup, Library, Detail, Edit, Scan, Loans, Stats,
                           Settings, Categories/Locations
   viewmodels/             One ViewModel per area; StateFlow UI state
+  security/               Opt-in biometric app lock (prompt, session,
+                          lock screen); gate itself is in MainActivity
   util/                   Price/date formatting, ISBN/barcode checksums
 app/src/test/              DTO parsing, repository (fake API/DAOs),
                           formatting, barcode validation, library filtering,

@@ -8,10 +8,13 @@ import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.agentic.inventory.data.api.ServerSettings
 import com.agentic.inventory.data.api.normaliseBaseUrl
+import com.agentic.inventory.security.AppLockSettings
+import com.agentic.inventory.security.AppLockTimeout
 import java.security.MessageDigest
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -117,6 +120,13 @@ class SettingsRepository(private val context: Context) {
         /** Identity hash of the server+token the local cache belongs to. */
         val CACHE_OWNER = stringPreferencesKey("cache_owner")
         val HAS_DARK_THEME = booleanPreferencesKey("has_dark_theme")
+        /** Opt-in biometric app lock; absent = off (the default). */
+        val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
+        val APP_LOCK_TIMEOUT_SECONDS =
+            intPreferencesKey("app_lock_timeout_seconds")
+        /** Opt-in crash reporting; absent = off (the default). */
+        val CRASH_REPORTING_ENABLED =
+            booleanPreferencesKey("crash_reporting_enabled")
     }
 
     /** Serialises read-modify-write sequences (migration, saveServer)
@@ -272,6 +282,56 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun saveIsbnLookupEnabled(enabled: Boolean) {
         context.dataStore.edit { prefs -> prefs[Keys.ISBN_LOOKUP] = enabled }
+    }
+
+    /**
+     * Opt-in app lock, kept separate from [ServerSettings] (it is a
+     * device-local UI gate, not server configuration). Defaults to
+     * off with a 1-minute background timeout.
+     */
+    val appLockSettings: Flow<AppLockSettings> =
+        context.dataStore.data.map { prefs ->
+            AppLockSettings(
+                enabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
+                timeout = AppLockTimeout.fromSeconds(
+                    prefs[Keys.APP_LOCK_TIMEOUT_SECONDS]
+                ),
+            )
+        }.distinctUntilChanged()
+
+    suspend fun saveAppLockEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.APP_LOCK_ENABLED] = enabled
+        }
+    }
+
+    suspend fun saveAppLockTimeout(timeout: AppLockTimeout) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.APP_LOCK_TIMEOUT_SECONDS] = timeout.seconds
+        }
+    }
+
+    /**
+     * Opt-in local crash reporting (default off), kept separate
+     * from [ServerSettings]: it gates uploading queued crash
+     * reports to the user's own server, nothing else. Turning it
+     * off does not by itself delete already-queued reports — the
+     * reports screen clears the queue when the user switches it
+     * off there, and queued reports can always be deleted without
+     * enabling upload.
+     */
+    val crashReportingEnabled: Flow<Boolean> =
+        context.dataStore.data.map { prefs ->
+            prefs[Keys.CRASH_REPORTING_ENABLED] ?: false
+        }.distinctUntilChanged()
+
+    suspend fun crashReportingEnabledNow(): Boolean =
+        crashReportingEnabled.first()
+
+    suspend fun saveCrashReportingEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.CRASH_REPORTING_ENABLED] = enabled
+        }
     }
 
     /**

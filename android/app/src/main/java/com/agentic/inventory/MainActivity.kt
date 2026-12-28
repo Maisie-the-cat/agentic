@@ -8,9 +8,11 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import android.os.SystemClock
+import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,12 +26,24 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -42,6 +56,7 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import coil.Coil
 import coil.ImageLoader
+import com.agentic.inventory.crash.CrashReporter
 import com.agentic.inventory.data.api.ApiProvider
 import com.agentic.inventory.data.api.SharedHttpClient
 import com.agentic.inventory.data.api.guardedNetworkInterceptor
@@ -49,12 +64,17 @@ import com.agentic.inventory.data.api.ServerSettings
 import com.agentic.inventory.data.db.InventoryDatabase
 import com.agentic.inventory.data.repository.InventoryRepository
 import com.agentic.inventory.data.repository.SettingsRepository
+import com.agentic.inventory.security.AppLockAuth
+import com.agentic.inventory.security.AppLockAvailability
+import com.agentic.inventory.security.AppLockScreen
+import com.agentic.inventory.security.AppLockSettings
 import com.agentic.inventory.ui.screens.CategoriesScreen
 import com.agentic.inventory.ui.screens.ItemDetailScreen
 import com.agentic.inventory.ui.screens.ItemEditScreen
 import com.agentic.inventory.ui.screens.LibraryScreen
 import com.agentic.inventory.ui.screens.LoansScreen
 import com.agentic.inventory.ui.screens.LocationsScreen
+import com.agentic.inventory.ui.screens.ReportsScreen
 import com.agentic.inventory.ui.screens.ScanScreen
 import com.agentic.inventory.ui.screens.SettingsScreen
 import com.agentic.inventory.ui.screens.SetupScreen
@@ -84,6 +104,13 @@ class InventoryApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         val settingsRepository = SettingsRepository(this)
+        // Crash capture first, so early startup crashes are queued
+        // too. Reports are scrubbed and queued locally; they upload
+        // only if the user opted in (Settings -> Crash reports).
+        val crashReporter = CrashReporter.create(this) {
+            settingsRepository.current()
+        }
+        crashReporter.install()
         apiProvider = ApiProvider { settingsRepository.current() }
         val db = Room.databaseBuilder(this, InventoryDatabase::class.java, "inventory.db")
             .fallbackToDestructiveMigration()
@@ -112,6 +139,7 @@ class InventoryApplication : Application() {
             settingsRepository = settingsRepository,
             repository = repository,
             exportDir = File(cacheDir, "exports"),
+            crashReporter = crashReporter,
         )
 
         // Coil loads photos from GET /api/v1/photos/{id}, which needs the
@@ -151,6 +179,15 @@ class InventoryApplication : Application() {
         // (which clears the offline flag on success) instead of leaving
         // the banner up until the user manually refreshes.
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        appScope.launch {
+            runCatching {
+                if (settingsRepository.current().isConfigured) {
+                    crashReporter.uploadQueued(
+                        settingsRepository.crashReportingEnabledNow()
+                    )
+                }
+            }
+        }
         runCatching {
             val connectivity =
                 getSystemService(ConnectivityManager::class.java)
@@ -173,13 +210,17 @@ class InventoryApplication : Application() {
     }
 }
 
-class MainActivity : ComponentActivity() {
+// FragmentActivity (a ComponentActivity subclass) because
+// androidx.biometric's BiometricPrompt requires one.
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val app = application as InventoryApplication
         setContent {
             val settings by app.container.settingsRepository.settings
+                .collectAsStateWithLifecycle(initialValue = null)
+            val appLock by app.container.settingsRepository.appLockSettings
                 .collectAsStateWithLifecycle(initialValue = null)
             // Null settings = still loading; dark is the default, so
             // start dark rather than flashing light. Explicit
@@ -189,14 +230,166 @@ class MainActivity : ComponentActivity() {
                 else loaded.darkTheme ?: isSystemInDarkTheme()
             InventoryTheme(darkTheme = dark) {
                 val current = settings
-                if (current == null) {
+                val lockSettings = appLock
+                if (current == null || lockSettings == null) {
+                    // Wait for the app-lock choice too: composing the
+                    // inventory before it loads would flash the
+                    // library on a locked start.
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
                     }
                 } else {
-                    InventoryApp(app.container, current)
+                    AppLockGate(app.container, lockSettings, this@MainActivity) {
+                        InventoryApp(app.container, current)
+                    }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Opt-in app-lock gate around the whole UI (setup included: Settings
+ * holds the server token). Locked on cold start when enabled, and
+ * re-locked after the chosen timeout in the background. When the
+ * device cannot authenticate at all (no enrolment, no hardware, the
+ * prompt cannot be shown) the lock screen explains and lets the user
+ * continue instead of locking them out.
+ */
+@Composable
+private fun AppLockGate(
+    container: AppContainer,
+    lockSettings: AppLockSettings,
+    activity: FragmentActivity,
+    content: @Composable () -> Unit,
+) {
+    val session = container.appLockSession
+    val unlocked by session.unlocked.collectAsStateWithLifecycle()
+    val lockError by session.error.collectAsStateWithLifecycle()
+    val locked = lockSettings.enabled && !unlocked
+
+    // Background/foreground timing. Rotation also stops/starts the
+    // activity; isChangingConfigurations keeps that from counting as
+    // backgrounding (which would re-lock on every rotate with the
+    // "Immediately" timeout). The system prompt / device-credential
+    // screen stopping the activity is harmless: while locked there
+    // is no unlocked session to time out, and enabling the lock only
+    // persists after a successful prompt.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, lockSettings) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP ->
+                    if (!activity.isChangingConfigurations) {
+                        session.onBackground(SystemClock.elapsedRealtime())
+                    }
+                Lifecycle.Event.ON_START ->
+                    session.onForeground(
+                        lockSettings, SystemClock.elapsedRealtime(),
+                    )
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // While app lock is enabled, keep the window out of screenshots
+    // and the recents thumbnail (the thumbnail is captured while
+    // unlocked, as the app backgrounds, so flagging only once locked
+    // would be too late). Cleared when the setting is turned off.
+    SideEffect {
+        if (lockSettings.enabled) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    // Re-checked each time the gate locks: enrolment may have been
+    // added/removed since the last episode.
+    val availability = remember(locked) {
+        if (locked) AppLockAuth.availability(activity)
+        else AppLockAvailability.AVAILABLE
+    }
+    var promptFailedToShow by remember(locked) { mutableStateOf(false) }
+
+    fun prompt() {
+        if (session.promptInFlight) return
+        session.promptInFlight = true
+        session.setError(null)
+        val shown = AppLockAuth.authenticate(
+            activity = activity,
+            title = "Unlock Agentic Inventory",
+            subtitle = "Use your fingerprint, face, or screen lock",
+            onSuccess = {
+                session.promptInFlight = false
+                session.markUnlocked()
+            },
+            onError = { message ->
+                session.promptInFlight = false
+                session.setError(message)
+            },
+        )
+        if (!shown) {
+            session.promptInFlight = false
+            promptFailedToShow = true
+        }
+    }
+
+    // Prompt once automatically when the lock engages; if the user
+    // cancels or it errors, stay locked with an Unlock button rather
+    // than re-prompting in a loop.
+    LaunchedEffect(locked) {
+        if (locked && availability == AppLockAvailability.AVAILABLE) {
+            prompt()
+        }
+    }
+
+    // The inventory stays composed under an opaque lock screen, so
+    // navigation and any half-typed edit survive a timeout lock.
+    // While locked it is unreachable: touches are consumed before
+    // they reach it, its semantics are cleared (screen readers see
+    // only the lock screen) and it cannot take focus.
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .then(
+                    if (locked) {
+                        Modifier
+                            .clearAndSetSemantics { }
+                            .focusGroup()
+                            .focusProperties { canFocus = false }
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent(
+                                            PointerEventPass.Initial
+                                        ).changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                    } else {
+                        Modifier
+                    }
+                )
+        ) {
+            content()
+        }
+        if (locked) {
+            AppLockScreen(
+                availability = availability,
+                promptFailedToShow = promptFailedToShow,
+                error = lockError,
+                onUnlockClick = { prompt() },
+                // Cannot authenticate on this device right now:
+                // explain (the screen does) and let the user in for
+                // this session. The setting stays on, so the lock
+                // works again once a screen lock/biometric exists;
+                // they can also turn it off in Settings once inside.
+                onContinueClick = { session.markUnlocked() },
+            )
         }
     }
 }
@@ -210,6 +403,7 @@ private object Routes {
     const val SCAN = "scan"
     const val CATEGORIES = "categories"
     const val LOCATIONS = "locations"
+    const val REPORTS = "reports"
     const val ITEM = "item/{id}"
     const val EDIT = "edit/{id}" // id = -1 for new
     const val EDIT_PREFILL = "new-item?barcode={barcode}"
@@ -344,8 +538,17 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                 )
                 SettingsScreen(
                     viewModel = settingsVm,
+                    appLockSession = container.appLockSession,
                     onManageCategories = { navController.navigate(Routes.CATEGORIES) },
                     onManageLocations = { navController.navigate(Routes.LOCATIONS) },
+                    onOpenReports = { navController.navigate(Routes.REPORTS) },
+                )
+            }
+            composable(Routes.REPORTS) {
+                ReportsScreen(
+                    settingsRepository = container.settingsRepository,
+                    crashReporter = container.crashReporter,
+                    onBack = { navController.popBackStack() },
                 )
             }
             composable(Routes.CATEGORIES) { entry ->

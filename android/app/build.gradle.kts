@@ -90,6 +90,11 @@ dependencies {
 
     implementation(libs.androidx.datastore.preferences)
 
+    // Opt-in biometric app lock (BiometricPrompt with device-credential
+    // fallback). The library's manifest declares USE_BIOMETRIC, so the
+    // app manifest needs no extra permission entry.
+    implementation(libs.androidx.biometric)
+
     // Retrofit + OkHttp + kotlinx.serialization: small, well-maintained, and
     // the converter shares the same Json config as the DTOs/tests. (Ktor was
     // the alternative; Retrofit's interface style maps 1:1 onto the contract.)

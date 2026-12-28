@@ -138,3 +138,72 @@ func TestOpenExistingRequiresDatabase(t *testing.T) {
 		t.Fatalf("OpenExisting migrated the database: version=%d err=%v", version, err)
 	}
 }
+
+// A version-2 database (no crash_reports table) must migrate to
+// version 3 on Open, keeping its data, and must still open via
+// OpenExisting before migration (backup/token/doctor on an
+// un-upgraded database must not fail just because the new table
+// is absent).
+func TestMigrateV2ToV3CrashReports(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rewind to a version-2 shape.
+	for _, stmt := range []string{
+		`DROP INDEX idx_crash_reports_client_id`,
+		`DROP INDEX idx_crash_reports_created`,
+		`DROP TABLE crash_reports`,
+		`PRAGMA user_version = 2`,
+	} {
+		if _, err := conn.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conn.Close()
+
+	// OpenExisting does not migrate and does not require the table.
+	conn, err = OpenExisting(dir)
+	if err != nil {
+		t.Fatalf("OpenExisting on v2 database: %v", err)
+	}
+	var version int
+	if err := conn.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 2 {
+		t.Fatalf("OpenExisting migrated: version=%d err=%v", version, err)
+	}
+	conn.Close()
+
+	conn, err = Open(dir)
+	if err != nil {
+		t.Fatalf("migrate v2: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != SchemaVersion {
+		t.Fatalf("user_version=%d err=%v", version, err)
+	}
+	if SchemaVersion != 3 {
+		t.Fatalf("SchemaVersion=%d, want 3", SchemaVersion)
+	}
+	// Table exists and accepts a report; seeded data survived.
+	if _, err := conn.Exec(`INSERT INTO crash_reports(client_report_id,occurred_at,created_at,stack_trace)
+		VALUES('abc','2026-12-28T00:00:00Z','2026-12-28T00:00:00Z','boom')`); err != nil {
+		t.Fatalf("insert into migrated crash_reports: %v", err)
+	}
+	// Partial unique index: duplicate non-empty client id rejected,
+	// empty ids unconstrained.
+	if _, err := conn.Exec(`INSERT INTO crash_reports(client_report_id,occurred_at,created_at,stack_trace)
+		VALUES('abc','2026-12-28T00:00:00Z','2026-12-28T00:00:00Z','boom')`); err == nil {
+		t.Fatal("duplicate client_report_id insert should fail")
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := conn.Exec(`INSERT INTO crash_reports(occurred_at,created_at,stack_trace)
+			VALUES('2026-12-28T00:00:00Z','2026-12-28T00:00:00Z','boom')`); err != nil {
+			t.Fatalf("empty client_report_id insert %d: %v", i, err)
+		}
+	}
+	var cats int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM categories`).Scan(&cats); err != nil || cats == 0 {
+		t.Fatalf("categories after migration=%d err=%v", cats, err)
+	}
+}

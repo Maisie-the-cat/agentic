@@ -23,11 +23,15 @@ const TokenHashKey = "api_token_hash"
 
 // SchemaVersion is stored in PRAGMA user_version. Version 2 added
 // Unicode name_fold uniqueness columns and CHECK constraints on
-// items (price/rating bounds). A database already at SchemaVersion
+// items (price/rating bounds). Version 3 added the crash_reports
+// table for opt-in local crash reporting (additive only; it is
+// deliberately not a CoreTable, so backup/token/doctor still open
+// a version-2 database and a version-2 backup still restores —
+// the table appears on first serve). A database already at SchemaVersion
 // is opened without re-running migrations or repair statements, so
 // startup (and read-mostly commands) do not take a write lock or
 // rewrite triggers on every run.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 // MaxPriceCents bounds purchase_price_cents (£/€/$1 billion in minor
 // units). Without a bound, a single huge price could overflow the
@@ -296,8 +300,8 @@ func migrate(conn *sql.DB) error {
 	// a value into SQL text. Add a case when SchemaVersion increases.
 	var setVersion string
 	switch SchemaVersion {
-	case 2:
-		setVersion = `PRAGMA user_version = 2`
+	case 3:
+		setVersion = `PRAGMA user_version = 3`
 	default:
 		return fmt.Errorf("no literal PRAGMA statement for schema version %d", SchemaVersion)
 	}

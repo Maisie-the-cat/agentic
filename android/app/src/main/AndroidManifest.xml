@@ -3,6 +3,23 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!--
+      Local-network server discovery (NSD/mDNS, _agentic._tcp):
+      CHANGE_WIFI_MULTICAST_STATE lets the app hold a Wi-Fi multicast
+      lock while searching on older Android versions that need one
+      to receive mDNS packets (normal/install-time permission).
+      NEARBY_WIFI_DEVICES is a runtime permission on Android 13+;
+      some devices require it before NSD discovery returns results.
+      It is requested only when the user taps search, never used to
+      derive location (neverForLocation), and denying it leaves
+      manual address entry fully working.
+    -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
+    <!-- Discovery also works over Ethernet; do not filter out Wi-Fi-less devices. -->
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
     <!-- Camera is optional: manual barcode entry works without it. -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 

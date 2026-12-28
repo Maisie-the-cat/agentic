@@ -15,6 +15,10 @@ import com.agentic.inventory.data.dto.StatsDto
 import com.agentic.inventory.data.repository.InventoryRepository
 import com.agentic.inventory.data.repository.Outcome
 import com.agentic.inventory.data.repository.SettingsRepository
+import com.agentic.inventory.crash.CrashReporter
+import com.agentic.inventory.security.AppLockSession
+import com.agentic.inventory.security.AppLockSettings
+import com.agentic.inventory.security.AppLockTimeout
 import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -43,6 +47,10 @@ class AppContainer(
     val settingsRepository: SettingsRepository,
     val repository: InventoryRepository,
     val exportDir: File,
+    /** Process-scoped app-lock state (starts locked; see AppLock.kt). */
+    val appLockSession: AppLockSession = AppLockSession(),
+    /** Opt-in local crash reporting (queue + server section). */
+    val crashReporter: CrashReporter,
 ) {
     fun <T : ViewModel> factory(create: (AppContainer) -> T): ViewModelProvider.Factory =
         object : ViewModelProvider.Factory {
@@ -366,6 +374,13 @@ class SettingsViewModel(
     val settings: StateFlow<ServerSettings> =
         settingsRepo.settings.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ServerSettings())
 
+    /** Null until DataStore first emits, so the toggle never flashes
+     *  a wrong (off) state before the persisted choice loads. */
+    val appLockSettings: StateFlow<AppLockSettings?> =
+        settingsRepo.appLockSettings.stateIn(
+            viewModelScope, SharingStarted.WhileSubscribed(5_000), null,
+        )
+
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
     private val queue = ActionQueue(viewModelScope)
@@ -417,6 +432,19 @@ class SettingsViewModel(
 
     fun setIsbnLookupEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsRepo.saveIsbnLookupEnabled(enabled) }
+    }
+
+    /**
+     * Persist the app-lock toggle. Turning it on is only called after
+     * a successful authentication in Settings (so the user has proved
+     * they can get back in); this just stores the choice.
+     */
+    fun setAppLockEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.saveAppLockEnabled(enabled) }
+    }
+
+    fun setAppLockTimeout(timeout: AppLockTimeout) {
+        viewModelScope.launch { settingsRepo.saveAppLockTimeout(timeout) }
     }
 
     fun export(format: String, onFile: (File) -> Unit) {

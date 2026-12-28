@@ -63,8 +63,9 @@ type Server struct {
 	// let clients evade the limiter by forging addresses.
 	TrustedProxies []netip.Prefix
 
-	mu      sync.Mutex
-	limiter *authLimiter
+	mu           sync.Mutex
+	limiter      *authLimiter
+	crashUploads *crashUploadLimiter
 }
 
 // authLimiter throttles failed authentication attempts per source IP.
@@ -260,26 +261,32 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/stats", s.stats)
 	mux.HandleFunc("GET /api/v1/export", s.export)
 	mux.HandleFunc("POST /api/v1/import", s.importData)
+	mux.HandleFunc("POST /api/v1/crash-reports", s.createCrashReport)
+	mux.HandleFunc("GET /api/v1/crash-reports", s.listCrashReports)
+	mux.HandleFunc("GET /api/v1/crash-reports/{id}", s.getCrashReport)
+	mux.HandleFunc("DELETE /api/v1/crash-reports/{id}", s.deleteCrashReport)
 	// Methodless patterns catch the right path with the wrong method
 	// so clients get 405 (with Allow) instead of a misleading 404.
 	for path, allow := range map[string]string{
-		"/api/v1/health":            "GET",
-		"/api/v1/items":             "GET, POST",
-		"/api/v1/items/{id}":        "GET, PUT, DELETE",
-		"/api/v1/items/{id}/photos": "POST",
-		"/api/v1/items/{id}/loan":   "POST",
-		"/api/v1/photos/{id}":       "GET, DELETE",
-		"/api/v1/categories":        "GET, POST",
-		"/api/v1/categories/{id}":   "PUT, DELETE",
-		"/api/v1/locations":         "GET, POST",
-		"/api/v1/locations/{id}":    "PUT, DELETE",
-		"/api/v1/tags":              "GET, POST",
-		"/api/v1/tags/{id}":         "DELETE",
-		"/api/v1/loans":             "GET",
-		"/api/v1/loans/{id}/return": "POST",
-		"/api/v1/stats":             "GET",
-		"/api/v1/export":            "GET",
-		"/api/v1/import":            "POST",
+		"/api/v1/health":             "GET",
+		"/api/v1/items":              "GET, POST",
+		"/api/v1/items/{id}":         "GET, PUT, DELETE",
+		"/api/v1/items/{id}/photos":  "POST",
+		"/api/v1/items/{id}/loan":    "POST",
+		"/api/v1/photos/{id}":        "GET, DELETE",
+		"/api/v1/categories":         "GET, POST",
+		"/api/v1/categories/{id}":    "PUT, DELETE",
+		"/api/v1/locations":          "GET, POST",
+		"/api/v1/locations/{id}":     "PUT, DELETE",
+		"/api/v1/tags":               "GET, POST",
+		"/api/v1/tags/{id}":          "DELETE",
+		"/api/v1/loans":              "GET",
+		"/api/v1/loans/{id}/return":  "POST",
+		"/api/v1/stats":              "GET",
+		"/api/v1/export":             "GET",
+		"/api/v1/import":             "POST",
+		"/api/v1/crash-reports":      "GET, POST",
+		"/api/v1/crash-reports/{id}": "GET, DELETE",
 	} {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Allow", allow)

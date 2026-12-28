@@ -57,3 +57,32 @@ func TestParseTrustedProxies(t *testing.T) {
 		t.Fatal("invalid CIDR should error")
 	}
 }
+
+func TestMDNSEnabledTriState(t *testing.T) {
+	cases := []struct {
+		addr, mdns string
+		want       bool
+		wantErr    bool
+	}{
+		{"127.0.0.1:8471", "", false, false},  // loopback default never advertises
+		{"0.0.0.0:8471", "", true, false},     // LAN bind advertises
+		{"192.168.1.5:8471", "", true, false}, // specific LAN bind
+		{"127.0.0.1:8471", "true", true, false},
+		{"0.0.0.0:8471", "false", false, false},
+		{"0.0.0.0:8471", "off", false, false},
+		{"0.0.0.0:8471", "maybe", false, true},
+	}
+	for _, c := range cases {
+		got, err := (Config{Addr: c.addr, MDNS: c.mdns}).MDNSEnabled()
+		if c.wantErr != (err != nil) || (!c.wantErr && got != c.want) {
+			t.Fatalf("MDNSEnabled(addr=%q mdns=%q) = %v, %v; want %v err=%v",
+				c.addr, c.mdns, got, err, c.want, c.wantErr)
+		}
+	}
+	t.Setenv("AGENTIC_MDNS", "false")
+	t.Setenv("AGENTIC_MDNS_NAME", "Library server")
+	cfg := FromEnv()
+	if cfg.MDNS != "false" || cfg.MDNSName != "Library server" {
+		t.Fatalf("env mdns config = %+v", cfg)
+	}
+}

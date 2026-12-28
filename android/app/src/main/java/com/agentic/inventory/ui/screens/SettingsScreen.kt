@@ -2,7 +2,10 @@ package com.agentic.inventory.ui.screens
 
 import com.agentic.inventory.ui.icons.AppIcons
 
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.provider.Settings as AndroidSettings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +33,11 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +57,10 @@ import androidx.core.content.FileProvider
 import com.agentic.inventory.ui.components.SectionTitle
 import com.agentic.inventory.ui.theme.Spacing
 import com.agentic.inventory.data.api.normaliseBaseUrl
+import com.agentic.inventory.security.AppLockAuth
+import com.agentic.inventory.security.AppLockAvailability
+import com.agentic.inventory.security.AppLockSession
+import com.agentic.inventory.security.AppLockTimeout
 import com.agentic.inventory.viewmodels.SettingsViewModel
 import java.io.File
 
@@ -56,14 +68,87 @@ import java.io.File
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
+    appLockSession: AppLockSession,
     onManageCategories: () -> Unit,
     onManageLocations: () -> Unit,
+    onOpenReports: () -> Unit,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val appLock by viewModel.appLockSettings.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
     val busy by viewModel.busy.collectAsStateWithLifecycle()
     val context = LocalContext.current
     androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.clearMessage() }
+
+    // Whether this device can satisfy an app lock right now. Refreshed
+    // on resume so returning from Android Settings after enrolling a
+    // fingerprint / setting a PIN updates the section immediately.
+    var appLockAvailability by remember {
+        mutableStateOf(AppLockAuth.availability(context))
+    }
+    var appLockMessage by remember { mutableStateOf<String?>(null) }
+    var appLockBusy by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                appLockAvailability = AppLockAuth.availability(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun onAppLockToggle(wantEnabled: Boolean) {
+        if (!wantEnabled) {
+            // Already inside the app (past the lock, if it was on):
+            // turning it off needs no second prompt, and must always
+            // be possible even if biometrics have stopped working.
+            appLockMessage = null
+            viewModel.setAppLockEnabled(false)
+            return
+        }
+        // Never enable a lock the device cannot satisfy: that would
+        // lock the user out. The section below explains what to set
+        // up first.
+        val availability = AppLockAuth.availability(context)
+        appLockAvailability = availability
+        if (availability != AppLockAvailability.AVAILABLE) return
+        val activity = context.findFragmentActivity()
+        if (activity == null) {
+            appLockMessage =
+                "Couldn't show the unlock prompt here, so app lock " +
+                    "stays off."
+            return
+        }
+        if (appLockBusy) return
+        // Prove the user can pass the prompt before persisting "on",
+        // so a broken enrolment is discovered now, not at next launch.
+        appLockBusy = true
+        appLockMessage = null
+        val shown = AppLockAuth.authenticate(
+            activity = activity,
+            title = "Turn on app lock",
+            subtitle = "Confirm it's you to protect the app",
+            onSuccess = {
+                appLockBusy = false
+                // This session is authenticated; enabling must not
+                // lock the user out of the screen they are on.
+                appLockSession.markUnlocked()
+                viewModel.setAppLockEnabled(true)
+            },
+            onError = { error ->
+                appLockBusy = false
+                appLockMessage = "$error App lock stays off."
+            },
+        )
+        if (!shown) {
+            appLockBusy = false
+            appLockMessage =
+                "Couldn't show the unlock prompt on this device, " +
+                    "so app lock stays off."
+        }
+    }
 
     var url by rememberSaveable(settings.baseUrl) { mutableStateOf(settings.baseUrl) }
     // Not rememberSaveable: saved instance state hits disk, and the
@@ -169,14 +254,91 @@ fun SettingsScreen(
             }
 
             SectionTitle("Appearance")
-            ThemeOption("Dark (default)", settings.darkTheme == true) {
+            RadioOption("Dark (default)", settings.darkTheme == true) {
                 viewModel.setDarkTheme(true)
             }
-            ThemeOption("Light (warm cream)", settings.darkTheme == false) {
+            RadioOption("Light (warm cream)", settings.darkTheme == false) {
                 viewModel.setDarkTheme(false)
             }
-            ThemeOption("Follow system", settings.darkTheme == null) {
+            RadioOption("Follow system", settings.darkTheme == null) {
                 viewModel.setDarkTheme(null)
+            }
+
+            SectionTitle("App lock")
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Require unlock to open the app",
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        "Off by default. When on, opening the app — and " +
+                            "returning to it after the timeout below — " +
+                            "asks for your fingerprint, face, or " +
+                            "screen-lock PIN, pattern or password. " +
+                            "Screenshots are blocked while it's on. " +
+                            "This locks the app's screens; it doesn't " +
+                            "add encryption beyond Android's app " +
+                            "storage and the Keystore-encrypted token.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = appLock?.enabled == true,
+                    // Null = still loading the persisted choice.
+                    enabled = appLock != null && !appLockBusy,
+                    onCheckedChange = { onAppLockToggle(it) },
+                )
+            }
+            if (appLockMessage != null) {
+                Spacer(Modifier.height(Spacing.md))
+                Text(
+                    appLockMessage!!,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (appLock?.enabled == true) {
+                Spacer(Modifier.height(Spacing.md))
+                Text(
+                    "Lock again after leaving the app:",
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+                AppLockTimeout.entries.forEach { timeout ->
+                    RadioOption(timeout.label, appLock?.timeout == timeout) {
+                        viewModel.setAppLockTimeout(timeout)
+                    }
+                }
+            }
+            if (appLockAvailability != AppLockAvailability.AVAILABLE) {
+                Spacer(Modifier.height(Spacing.md))
+                Text(
+                    appLockAvailability.explanation(),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(Spacing.md))
+                OutlinedButton(
+                    onClick = {
+                        val opened = runCatching {
+                            context.startActivity(
+                                Intent(AndroidSettings.ACTION_SECURITY_SETTINGS)
+                            )
+                        }.isSuccess
+                        if (!opened) {
+                            appLockMessage =
+                                "Couldn't open Android Settings on " +
+                                    "this device. Open Settings, then " +
+                                    "Security, to set up a screen lock."
+                        }
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                ) { Text("Open Android security settings") }
             }
 
             SectionTitle("Barcode lookup")
@@ -225,6 +387,23 @@ fun SettingsScreen(
                 Text("Locations")
             }
 
+            SectionTitle("Crash reports")
+            Text(
+                "Optional, off by default. If the app crashes, a scrubbed " +
+                    "report (no token, no inventory data) can be sent to " +
+                    "your own server, where you can read or delete it.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(Spacing.md))
+            OutlinedButton(
+                onClick = onOpenReports,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+            ) {
+                Text("Crash reports")
+            }
+
             SectionTitle("Export")
             Text(
                 "Download the whole inventory from the server and share or save it.",
@@ -260,8 +439,18 @@ fun SettingsScreen(
     }
 }
 
+/** Unwrap Compose's context to the hosting FragmentActivity, if any. */
+private fun Context.findFragmentActivity(): FragmentActivity? {
+    var current: Context? = this
+    while (current is ContextWrapper) {
+        if (current is FragmentActivity) return current
+        current = current.baseContext
+    }
+    return current as? FragmentActivity
+}
+
 @Composable
-private fun ThemeOption(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun RadioOption(label: String, selected: Boolean, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
