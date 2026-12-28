@@ -495,7 +495,7 @@ func TestUpdatedAtMovesAndOrphanTagsCleaned(t *testing.T) {
 		t.Fatalf("create tag: %d %s", status, data)
 	}
 	status, data = do(t, ts, "GET", "/api/v1/tags", testToken, nil)
-	if !strings.Contains(string(data), "standalone") {
+	if status != 200 || !strings.Contains(string(data), "standalone") {
 		t.Fatalf("standalone tag missing: %s", data)
 	}
 	var _ = json.Marshal

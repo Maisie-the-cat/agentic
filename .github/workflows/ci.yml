@@ -159,8 +159,18 @@ jobs:
           "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
       # One invocation: unit tests, lint, and the debug APK. lintDebug
       # can fail the build on lint errors — that is intentional.
-      - name: Test, lint and assemble debug APK
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
+      - name: Unit tests
+        run: ./gradlew --no-daemon testDebugUnitTest
+      - name: Lint
+        run: ./gradlew --no-daemon lintDebug
+      - name: Assemble debug APK
+        run: ./gradlew --no-daemon assembleDebug
+      - name: Surface test/lint failures
+        if: failure()
+        run: |
+          for f in $(find android/app/build -name 'TEST-*.xml' -o -name 'lint-results-debug.txt' 2>/dev/null | head -20); do
+            echo "::group::$f"; grep -E 'failure|error|Error:' "$f" | head -40 | while IFS= read -r line; do echo "::error::$line"; done; echo "::endgroup::"
+          done
       # Release/R8 build. There is no signing config, so this produces
       # an unsigned APK: it proves R8 minification + resource shrinking
       # (and lintVitalRelease) succeed, not that a shippable signed APK
