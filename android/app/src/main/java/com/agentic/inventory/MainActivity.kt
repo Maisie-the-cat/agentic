@@ -184,8 +184,9 @@ class MainActivity : ComponentActivity() {
             // Null settings = still loading; dark is the default, so
             // start dark rather than flashing light. Explicit
             // follow-system arrives as darkTheme == null in settings.
-            val dark = if (settings == null) true
-                else settings.darkTheme ?: isSystemInDarkTheme()
+            val loaded = settings
+            val dark = if (loaded == null) true
+                else loaded.darkTheme ?: isSystemInDarkTheme()
             InventoryTheme(darkTheme = dark) {
                 val current = settings
                 if (current == null) {

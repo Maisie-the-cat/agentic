@@ -172,12 +172,34 @@ jobs:
             echo "::group::$f"; grep -E 'failure|error|Error:' "$f" | head -40 | while IFS= read -r line; do echo "::error::$line"; done; echo "::endgroup::"
           done
           grep -E 'FAILED|FAILURE|error:|e: file|Exception|AssertionError|expected|but was' /tmp/gradle-test.log 2>/dev/null | head -40 | while IFS= read -r line; do echo "::error::$line"; done
-      # Release/R8 build. There is no signing config, so this produces
-      # an unsigned APK: it proves R8 minification + resource shrinking
-      # (and lintVitalRelease) succeed, not that a shippable signed APK
-      # exists. Nothing is uploaded.
-      - name: Assemble release APK (R8, unsigned)
-        run: ./gradlew --no-daemon assembleRelease
+      # Release/R8 build, signed when keystore secrets exist (below).
+      # Signed release when the keystore secrets are configured
+      # (ANDROID_KEYSTORE_BASE64 / _PASSWORD / ANDROID_KEY_ALIAS /
+      # ANDROID_KEY_PASSWORD in repo Actions secrets). The keystore
+      # is decoded to a temp file outside the checkout and deleted
+      # afterwards; without the secrets this stays an unsigned R8
+      # build and says so.
+      - name: Assemble release APK (R8, signed if secrets present)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+            trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; release APK will be unsigned"
+          fi
+          ./gradlew --no-daemon assembleRelease
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "release APK: $APK"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)
+            "$APKSIGNER" verify --verbose --print-certs "$APK"
+          fi
       # Instrumented tests: there is no androidTest source set yet, so
       # this currently only proves the androidTest compile classpath
       # resolves; it starts compiling real tests the moment any are
