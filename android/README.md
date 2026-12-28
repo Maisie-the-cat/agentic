@@ -35,7 +35,7 @@ Compose + Material 3, minSdk 26, targetSdk 35.
   typed, and does nothing when offline.
 - **Loans** — everything currently out, who has it, due dates, one-tap return.
 - **Stats** — totals, purchase value, by-category / by-location bars.
-- **Settings** — server/token, theme (system/light/dark), ISBN-lookup
+- **Settings** — server/token, theme (dark by default, light, follow system), ISBN-lookup
   opt-in, category & location management (add/rename with colour,
   nested locations with a parent picker that prevents cycles, delete
   with an explicit force option when in use), JSON & CSV export via

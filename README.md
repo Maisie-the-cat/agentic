@@ -235,6 +235,16 @@ runners have been cancelled for this account before.
   macOS/brew job and CodeQL); device screenshots and on-device testing.
 - Verify brew formula on macOS; tagged release with real sha256.
 - Offline write queue; mDNS discovery for pairing.
+- Production-use suggestions not yet built: scheduled automatic
+  backups with retention (today: manual `agentic backup`, plus the
+  new read-only `agentic doctor` for cron/monitoring); TLS or a
+  documented reverse-proxy recipe for use beyond a trusted LAN;
+  multiple users/roles with per-user tokens (today: one shared
+  token); audit log of changes; item history/undo; barcode lookup
+  for non-book media; label printing (QR codes for shelves/boxes);
+  Android home-screen widget and Wear OS companion; importers for
+  Goodreads/Letterboxd/Steam libraries; Prometheus metrics endpoint
+  alongside /health.
 
 ## Licence
 

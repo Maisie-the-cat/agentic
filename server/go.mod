@@ -1,6 +1,6 @@
 module github.com/Maisie-the-cat/agentic/server
 
-go 1.23.0
+go 1.26.12
 
 require modernc.org/sqlite v1.38.2
 

@@ -8,6 +8,7 @@
 //	agentic token [--data-dir DIR]        generate/rotate the API token
 //	agentic backup <path> [--data-dir DIR]
 //	agentic restore <path> [--data-dir DIR] [--force]
+//	agentic doctor [--data-dir DIR]       read-only health check
 //	agentic version
 //
 // The server binds loopback by default. For LAN access (e.g. the
@@ -63,6 +64,8 @@ func main() {
 		err = backupCmd(args)
 	case "restore":
 		err = restoreCmd(args)
+	case "doctor":
+		err = doctorCmd(args)
 	case "version", "--version", "-version":
 		if len(args) > 0 {
 			fmt.Fprintf(os.Stderr, "unexpected arguments: %v\n", args)
@@ -89,6 +92,7 @@ const usage = `Usage:
   agentic token [--data-dir DIR]
   agentic backup <path.db|path.tar.gz> [--data-dir DIR]
   agentic restore <path.db|path.tar.gz> [--data-dir DIR] [--force]
+  agentic doctor [--data-dir DIR]
   agentic version
 
 Environment:

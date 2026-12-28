@@ -194,7 +194,20 @@ private fun normaliseBaseUrlUncached(raw: String): String? {
     if (url.query != null || url.fragment != null) return null
     val path = url.encodedPath.trimEnd('/')
     if (path.isNotEmpty() && path != "/api/v1") return null
-    return url.newBuilder()
+    val builder = url.newBuilder()
+    // A bare IP/host ("192.168.1.10") means the server's default
+    // port; an explicit port or https (443, e.g. a TLS proxy) is
+    // left exactly as entered.
+    val explicitPort = s.substringAfter("://").substringBefore("/")
+        .substringAfterLast("@").let { authority ->
+            if (authority.startsWith("[")) {
+                authority.substringAfter("]:", "").isNotEmpty()
+            } else {
+                authority.contains(":")
+            }
+        }
+    if (!explicitPort && url.scheme == "http") builder.port(8471)
+    return builder
         .encodedPath("/api/v1/")
         .query(null)
         .fragment(null)
@@ -382,7 +395,7 @@ class ApiProvider(
 data class ServerSettings(
     val baseUrl: String = "",
     val token: String = "",
-    val darkTheme: Boolean? = null, // null = follow system
+    val darkTheme: Boolean? = true, // dark by default; null = follow system
     /** Opt-in: send scanned ISBNs to Open Library / Google Books. */
     val isbnLookupEnabled: Boolean = false,
 ) {

@@ -167,10 +167,14 @@ class SettingsRepository(private val context: Context) {
             } else {
                 prefs[Keys.TOKEN_PLAINTEXT] ?: ""
             },
-            darkTheme = if (prefs[Keys.HAS_DARK_THEME] == true) {
-                prefs[Keys.DARK_THEME]
-            } else {
-                null
+            // Dark is the default: only an explicit choice overrides
+            // it. HAS_DARK_THEME absent = never chosen (dark);
+            // false = legacy explicit "follow system"; true with no
+            // DARK_THEME value = explicit "follow system" (current).
+            darkTheme = when (prefs[Keys.HAS_DARK_THEME]) {
+                null -> true
+                false -> null
+                true -> prefs[Keys.DARK_THEME]
             },
             isbnLookupEnabled = prefs[Keys.ISBN_LOOKUP] ?: false,
         )
@@ -291,7 +295,9 @@ class SettingsRepository(private val context: Context) {
     suspend fun saveDarkTheme(dark: Boolean?) {
         context.dataStore.edit { prefs ->
             if (dark == null) {
-                prefs[Keys.HAS_DARK_THEME] = false
+                // Explicit follow-system, distinct from never chosen
+                // (which defaults to dark).
+                prefs[Keys.HAS_DARK_THEME] = true
                 prefs.remove(Keys.DARK_THEME)
             } else {
                 prefs[Keys.HAS_DARK_THEME] = true

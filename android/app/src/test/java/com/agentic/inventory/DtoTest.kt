@@ -140,6 +140,17 @@ class DtoTest {
     fun `base url normalisation`() {
         assertEquals("http://192.168.1.10:8471/api/v1/",
             normaliseBaseUrl("192.168.1.10:8471"))
+        // Bare IP/host: default server port assumed.
+        assertEquals("http://192.168.1.10:8471/api/v1/",
+            normaliseBaseUrl("192.168.1.10"))
+        assertEquals("http://nas.local:8471/api/v1/",
+            normaliseBaseUrl("nas.local"))
+        // https without a port stays 443 (TLS proxy), explicit
+        // ports are never rewritten.
+        assertEquals("https://inv.example.com/api/v1/",
+            normaliseBaseUrl("https://inv.example.com"))
+        assertEquals("http://192.168.1.10:9000/api/v1/",
+            normaliseBaseUrl("192.168.1.10:9000"))
         assertEquals("http://192.168.1.10:8471/api/v1/",
             normaliseBaseUrl("http://192.168.1.10:8471/"))
         assertEquals("https://inv.example.com/api/v1/",

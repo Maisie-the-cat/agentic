@@ -94,12 +94,12 @@ fun SetupScreen(
         OutlinedTextField(
             value = url,
             onValueChange = { url = it },
-            label = { Text("Server address") },
-            placeholder = { Text("http://192.168.1.10:8471") },
+            label = { Text("Server IP address") },
+            placeholder = { Text("192.168.1.10") },
             singleLine = true,
             isError = !urlValid,
             supportingText = if (!urlValid) {
-                { Text("Enter an address like http://192.168.1.10:8471") }
+                { Text("Enter an IP like 192.168.1.10 (port 8471 assumed), or a full address") }
             } else {
                 null
             },
@@ -126,9 +126,9 @@ fun SetupScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        if (message != null) {
+        message?.let { text ->
             Spacer(Modifier.height(Spacing.lg))
-            Text(message, style = MaterialTheme.typography.bodyLarge)
+            Text(text, style = MaterialTheme.typography.bodyLarge)
         }
 
         Spacer(Modifier.height(Spacing.xl))

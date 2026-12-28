@@ -103,12 +103,12 @@ fun SettingsScreen(
             OutlinedTextField(
                 value = url,
                 onValueChange = { url = it },
-                label = { Text("Server address") },
-                placeholder = { Text("http://192.168.1.10:8471") },
+                label = { Text("Server IP address") },
+                placeholder = { Text("192.168.1.10") },
                 singleLine = true,
                 isError = !urlValid,
                 supportingText = if (!urlValid) {
-                    { Text("Enter an address like http://192.168.1.10:8471") }
+                    { Text("Enter an IP like 192.168.1.10 (port 8471 assumed), or a full address") }
                 } else {
                     null
                 },
@@ -169,14 +169,14 @@ fun SettingsScreen(
             }
 
             SectionTitle("Appearance")
-            ThemeOption("Follow system", settings.darkTheme == null) {
-                viewModel.setDarkTheme(null)
+            ThemeOption("Dark (default)", settings.darkTheme == true) {
+                viewModel.setDarkTheme(true)
             }
             ThemeOption("Light (warm cream)", settings.darkTheme == false) {
                 viewModel.setDarkTheme(false)
             }
-            ThemeOption("Dark", settings.darkTheme == true) {
-                viewModel.setDarkTheme(true)
+            ThemeOption("Follow system", settings.darkTheme == null) {
+                viewModel.setDarkTheme(null)
             }
 
             SectionTitle("Barcode lookup")

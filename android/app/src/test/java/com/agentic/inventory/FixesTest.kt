@@ -121,7 +121,9 @@ class ActionQueueTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `queued actions run in order and none are dropped`() = runTest {
-        val queue = ActionQueue(backgroundScope)
+        // Not backgroundScope: advanceUntilIdle() deliberately does not
+        // run background-scope tasks, so the queue would never drain.
+        val queue = ActionQueue(this)
         val order = mutableListOf<Int>()
         queue.enqueue { order += 1 }
         queue.enqueue { order += 2 }
