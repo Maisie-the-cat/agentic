@@ -1,7 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Compose provides the real theme; this only styles the launch window. -->
-    <style name="Theme.AgenticInventory" parent="android:Theme.Material.NoActionBar">
+    <!--
+      Compose provides the real theme; this only styles the launch
+      window — and, on API 26–27, the biometric prompt. There
+      androidx.biometric has no platform prompt to delegate to and
+      shows its own fingerprint dialog, built with AppCompat's
+      AlertDialog, which throws ("You need to use a Theme.AppCompat
+      theme") unless the activity theme descends from Theme.AppCompat.
+      The platform Material theme used before therefore crashed the
+      app lock on API 26–27. API 28+ uses the platform prompt and
+      keeps the platform theme (values-v28/themes.xml).
+    -->
+    <style name="Theme.AgenticInventory" parent="Theme.AppCompat.NoActionBar">
         <item name="android:windowBackground">#F7F2E9</item>
         <item name="android:statusBarColor">#F7F2E9</item>
         <item name="android:navigationBarColor">#F7F2E9</item>

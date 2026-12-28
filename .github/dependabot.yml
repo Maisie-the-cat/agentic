@@ -1,0 +1,42 @@
+# Dependabot: weekly update PRs for each ecosystem in the repo.
+# Note: the staticcheck/govulncheck pins in ci.yml are `go run
+# pkg@version` invocations, which Dependabot cannot see — bump those
+# manually (see the comment in ci.yml).
+version: 2
+updates:
+  # Go server module (server/go.mod).
+  - package-ecosystem: gomod
+    directory: /server
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(server)"
+    groups:
+      go-minor-patch:
+        update-types: [minor, patch]
+
+  # Android Gradle version catalog + wrapper (android/).
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(android)"
+    groups:
+      gradle-minor-patch:
+        update-types: [minor, patch]
+
+  # GitHub Actions (pinned to SHAs in the workflows; Dependabot updates
+  # the SHA and its version comment together).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(ci)"

@@ -37,6 +37,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,6 +69,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ScanScreen(
+    // False while the app lock is up over this screen: the camera
+    // preview/analyser are not composed at all then, so nothing
+    // is captured or looked up behind the lock screen.
+    active: Boolean = true,
     viewModel: ScanViewModel,
     onBack: () -> Unit,
     onExistingItem: (Long) -> Unit,
@@ -80,24 +86,36 @@ fun ScanScreen(
                 PackageManager.PERMISSION_GRANTED
         )
     }
-    var manualCode by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf<String?>(null) }
+    var manualCode by rememberSaveable { mutableStateOf("") }
+    var status by rememberSaveable { mutableStateOf<String?>(null) }
     val handled = remember { AtomicBoolean(false) }
+    val activeNow by rememberUpdatedState(active)
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> hasCameraPermission = granted }
 
-    LaunchedEffect(Unit) {
-        if (!hasCameraPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
+    LaunchedEffect(active) {
+        if (active && !hasCameraPermission) {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
     }
 
-    fun handleCode(raw: String) {
-        val code = Barcode.normalise(raw)
+    fun handleCode(raw: String, format: String? = null) {
+        if (!activeNow) return
+        val code = Barcode.normaliseForFormat(raw, format)
         if (code.isEmpty() || code.length > 100) return
         if (!handled.compareAndSet(false, true)) return
         status = "Found $code — checking your library…"
-        viewModel.lookup(code) { result ->
+        viewModel.lookup(code, format) { result ->
+            // Locked while the lookup was in flight: do not
+            // navigate underneath the lock screen. The code can
+            // be scanned again after unlocking.
+            if (!activeNow) {
+                handled.set(false)
+                status = null
+                return@lookup
+            }
             when (result) {
                 is Outcome.Ok -> {
                     val existing = result.value
@@ -136,7 +154,14 @@ fun ScanScreen(
                 .padding(padding)
                 .padding(horizontal = Spacing.lg)
         ) {
-            if (hasCameraPermission) {
+            if (!active) {
+                Text(
+                    "Camera paused while the app is locked.",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(Spacing.md))
+            } else if (hasCameraPermission) {
                 Text(
                     "Point the camera at the barcode on the back of the book, case or box.",
                     style = MaterialTheme.typography.bodyLarge,
@@ -144,7 +169,7 @@ fun ScanScreen(
                 )
                 Spacer(Modifier.height(Spacing.md))
                 CameraPreview(
-                    onBarcode = { handleCode(it) },
+                    onBarcode = { code, format -> handleCode(code, format) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(340.dp)
@@ -203,7 +228,10 @@ fun ScanScreen(
 }
 
 @Composable
-private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modifier) {
+private fun CameraPreview(
+    onBarcode: (String, String?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
@@ -226,12 +254,19 @@ private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modi
     val cameraProviderRef = remember {
         java.util.concurrent.atomic.AtomicReference<ProcessCameraProvider?>(null)
     }
+    // In-flight guard + dispose race: ML Kit processing is async, so
+    // without this every frame queues a scan, and disposing could
+    // close the scanner/executor under a running analysis (or bind
+    // the camera after the screen is gone).
+    val gate = remember { AnalyserGate() }
 
     DisposableEffect(Unit) {
         onDispose {
-            cameraProviderRef.get()?.unbindAll()
-            scanner.close()
-            executor.shutdown()
+            gate.dispose {
+                cameraProviderRef.get()?.unbindAll()
+                scanner.close()
+                executor.shutdown()
+            }
         }
     }
 
@@ -258,6 +293,7 @@ private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modi
                             "You can type the barcode below instead."
                         return@addListener
                     }
+                if (gate.isDisposed) return@addListener
                 cameraProviderRef.set(cameraProvider)
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
@@ -267,7 +303,7 @@ private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modi
                     .build()
                     .also { analysis ->
                         analysis.setAnalyzer(executor) { imageProxy ->
-                            analyseFrame(scanner, imageProxy, onBarcode)
+                            analyseFrame(scanner, imageProxy, gate, onBarcode)
                         }
                     }
                 runCatching {
@@ -287,6 +323,35 @@ private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modi
     )
 }
 
+/**
+ * Coordinates the camera analyser with disposal. One frame in flight
+ * at a time; disposal while a frame is processing defers closing the
+ * scanner/executor until that frame completes, and suppresses its
+ * result.
+ */
+private class AnalyserGate {
+    private val inFlight = AtomicBoolean(false)
+    @Volatile private var disposed = false
+    @Volatile private var onDisposed: (() -> Unit)? = null
+
+    val isDisposed: Boolean get() = disposed
+
+    /** True if this frame may be analysed (none already in flight). */
+    fun tryAcquire(): Boolean = !disposed && inFlight.compareAndSet(false, true)
+
+    fun release() {
+        inFlight.set(false)
+        if (disposed) onDisposed?.invoke()
+    }
+
+    fun dispose(action: () -> Unit) {
+        disposed = true
+        onDisposed = action
+        if (!inFlight.get()) action()
+        // else release() runs it when the frame completes.
+    }
+}
+
 // CameraX marks ImageProxy.image @ExperimentalGetImage; the opt-in is
 // declared project-wide in app/lint.xml (Kotlin @OptIn alone does not
 // satisfy lint for this Java marker).
@@ -294,17 +359,49 @@ private fun CameraPreview(onBarcode: (String) -> Unit, modifier: Modifier = Modi
 private fun analyseFrame(
     scanner: com.google.mlkit.vision.barcode.BarcodeScanner,
     imageProxy: ImageProxy,
-    onBarcode: (String) -> Unit,
+    gate: AnalyserGate,
+    onBarcode: (String, String?) -> Unit,
 ) {
-    val mediaImage = imageProxy.image
-    if (mediaImage == null) {
+    if (!gate.tryAcquire()) {
         imageProxy.close()
         return
     }
+    val mediaImage = imageProxy.image
+    if (mediaImage == null) {
+        imageProxy.close()
+        gate.release()
+        return
+    }
     val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-    scanner.process(image)
-        .addOnSuccessListener { barcodes ->
-            barcodes.firstNotNullOfOrNull { it.rawValue }?.let(onBarcode)
+    runCatching { scanner.process(image) }
+        .onFailure {
+            imageProxy.close()
+            gate.release()
         }
-        .addOnCompleteListener { imageProxy.close() }
+        .onSuccess { task ->
+            task.addOnSuccessListener { barcodes ->
+                if (!gate.isDisposed) {
+                    barcodes.firstOrNull { it.rawValue != null }?.let { barcode ->
+                        onBarcode(
+                            barcode.rawValue!!,
+                            formatName(barcode.format),
+                        )
+                    }
+                }
+            }.addOnCompleteListener {
+                imageProxy.close()
+                gate.release()
+            }
+        }
+}
+
+/** ML Kit format constant -> the name Barcode.normaliseForFormat takes. */
+private fun formatName(format: Int): String? = when (format) {
+    MlBarcode.FORMAT_EAN_13 -> "EAN_13"
+    MlBarcode.FORMAT_EAN_8 -> "EAN_8"
+    MlBarcode.FORMAT_UPC_A -> "UPC_A"
+    MlBarcode.FORMAT_UPC_E -> "UPC_E"
+    MlBarcode.FORMAT_CODE_128 -> "CODE_128"
+    MlBarcode.FORMAT_QR_CODE -> "QR_CODE"
+    else -> null
 }

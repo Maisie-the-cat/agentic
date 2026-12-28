@@ -25,6 +25,10 @@ func seedDataDir(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(dir, "photos", "cover.jpg"), []byte("jpeg-bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := conn.Exec(`INSERT INTO photos(item_id,filename,mime,size,created_at)
+		VALUES(1,'cover.jpg','image/jpeg',10,'2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
 	return dir
 }
 
@@ -129,5 +133,25 @@ func TestRestoreRejectsTraversalAndGarbage(t *testing.T) {
 	}
 	if _, err := os.Stat(dest); !os.IsNotExist(err) {
 		t.Fatal("failed restore should not create the data directory")
+	}
+}
+
+func TestParseMDNSFlags(t *testing.T) {
+	t.Setenv("AGENTIC_MDNS", "")
+	t.Setenv("AGENTIC_MDNS_NAME", "")
+	cfg, rest, err := parseFlags("serve", []string{"--mdns", "--mdns-name", "Library"}, true)
+	if err != nil || len(rest) != 0 || cfg.MDNS != "true" || cfg.MDNSName != "Library" {
+		t.Fatalf("--mdns parse: cfg=%+v rest=%v err=%v", cfg, rest, err)
+	}
+	cfg, _, err = parseFlags("serve", []string{"--mdns=false"}, true)
+	if err != nil || cfg.MDNS != "false" {
+		t.Fatalf("--mdns=false parse: cfg=%+v err=%v", cfg, err)
+	}
+	cfg, _, err = parseFlags("serve", nil, true)
+	if err != nil || cfg.MDNS != "" {
+		t.Fatalf("no flag must leave auto: cfg=%+v err=%v", cfg, err)
+	}
+	if _, _, err = parseFlags("serve", []string{"--mdns=maybe"}, true); err == nil {
+		t.Fatal("--mdns=maybe must error")
 	}
 }

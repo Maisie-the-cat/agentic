@@ -1,5 +1,7 @@
 package com.agentic.inventory.ui.screens
 
+import com.agentic.inventory.ui.icons.AppIcons
+
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -11,8 +13,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -31,7 +32,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.agentic.inventory.ui.theme.Spacing
+import com.agentic.inventory.data.api.EXAMPLE_SERVER_ADDRESS
+import com.agentic.inventory.data.api.EXAMPLE_SERVER_IP
 import com.agentic.inventory.data.api.normaliseBaseUrl
+import com.agentic.inventory.ui.components.ServerDiscoverySection
 import com.agentic.inventory.viewmodels.SettingsViewModel
 
 /**
@@ -43,12 +47,16 @@ fun SetupScreen(
     viewModel: SettingsViewModel,
     initialUrl: String,
     initialToken: String,
-    message: String?,
-    busy: Boolean,
     onDone: () -> Unit,
 ) {
     var url by rememberSaveable(initialUrl) { mutableStateOf(initialUrl) }
-    var token by rememberSaveable(initialToken) { mutableStateOf(initialToken) }
+    // The token is deliberately NOT rememberSaveable: saved instance
+    // state is written to disk by the system, and a plaintext token
+    // must not land there. Rotation loses a typed-but-unsaved token;
+    // that is the right trade.
+    var token by remember(initialToken) { mutableStateOf(initialToken) }
+    val message by viewModel.message.collectAsStateWithLifecycle()
+    val busy by viewModel.busy.collectAsStateWithLifecycle()
     val urlValid = url.isBlank() || normaliseBaseUrl(url) != null
 
     Column(
@@ -59,7 +67,7 @@ fun SetupScreen(
     ) {
         Spacer(Modifier.height(Spacing.xxl))
         Icon(
-            Icons.AutoMirrored.Filled.MenuBook,
+            AppIcons.MenuBook,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(56.dp),
@@ -69,7 +77,7 @@ fun SetupScreen(
         Spacer(Modifier.height(Spacing.md))
         Text(
             "Agentic Inventory keeps your books, DVDs and games on a server you own. " +
-                "Point the app at it — for example http://192.168.1.10:8471 on your home " +
+                "Point the app at it — for example $EXAMPLE_SERVER_ADDRESS on your home " +
                 "network — and paste the access token from the server.",
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -89,12 +97,12 @@ fun SetupScreen(
         OutlinedTextField(
             value = url,
             onValueChange = { url = it },
-            label = { Text("Server address") },
-            placeholder = { Text("http://192.168.1.10:8471") },
+            label = { Text("Server IP address") },
+            placeholder = { Text(EXAMPLE_SERVER_IP) },
             singleLine = true,
             isError = !urlValid,
             supportingText = if (!urlValid) {
-                { Text("Enter an address like http://192.168.1.10:8471") }
+                { Text("Enter an IP like $EXAMPLE_SERVER_IP (port 8471 assumed), or a full address") }
             } else {
                 null
             },
@@ -102,6 +110,10 @@ fun SetupScreen(
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth(),
         )
+        Spacer(Modifier.height(Spacing.lg))
+        // Local-network discovery: tapping a found server fills the
+        // address field above. Manual entry always works.
+        ServerDiscoverySection(onSelect = { url = it })
         Spacer(Modifier.height(Spacing.lg))
         OutlinedTextField(
             value = token,
@@ -121,9 +133,9 @@ fun SetupScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        if (message != null) {
+        message?.let { text ->
             Spacer(Modifier.height(Spacing.lg))
-            Text(message, style = MaterialTheme.typography.bodyLarge)
+            Text(text, style = MaterialTheme.typography.bodyLarge)
         }
 
         Spacer(Modifier.height(Spacing.xl))

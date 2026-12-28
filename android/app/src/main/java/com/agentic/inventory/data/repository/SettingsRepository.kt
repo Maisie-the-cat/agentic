@@ -8,9 +8,14 @@ import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.agentic.inventory.data.api.ServerSettings
+import com.agentic.inventory.data.api.normaliseBaseUrl
+import com.agentic.inventory.security.AppLockSettings
+import com.agentic.inventory.security.AppLockTimeout
+import java.security.MessageDigest
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -18,7 +23,10 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 private val Context.dataStore by preferencesDataStore(
     name = "settings",
@@ -109,17 +117,37 @@ class SettingsRepository(private val context: Context) {
         val DARK_THEME = booleanPreferencesKey("dark_theme")
         val ISBN_LOOKUP = booleanPreferencesKey("isbn_lookup_enabled")
         val COVER_PHOTOS = stringPreferencesKey("cover_photos")
+        /** Identity hash of the server+token the local cache belongs to. */
+        val CACHE_OWNER = stringPreferencesKey("cache_owner")
         val HAS_DARK_THEME = booleanPreferencesKey("has_dark_theme")
+        /** Opt-in biometric app lock; absent = off (the default). */
+        val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
+        val APP_LOCK_TIMEOUT_SECONDS =
+            intPreferencesKey("app_lock_timeout_seconds")
+        /** Opt-in crash reporting; absent = off (the default). */
+        val CRASH_REPORTING_ENABLED =
+            booleanPreferencesKey("crash_reporting_enabled")
     }
+
+    /** Serialises read-modify-write sequences (migration, saveServer)
+     *  against each other; DataStore edits alone don't cover those. */
+    private val mutex = Mutex()
+
+    // Decrypting via the Keystore on every DataStore emission (theme
+    // change, cover-photo pick, ...) is wasted work; cache by ciphertext.
+    @Volatile private var decryptCache: Pair<String, String>? = null
 
     private fun decryptToken(stored: String?): String {
         if (stored.isNullOrEmpty()) return ""
+        decryptCache?.let { if (it.first == stored) return it.second }
         // If the Keystore key is gone (e.g. restored backup on a new phone)
         // decryption fails: report "no token" so the user re-pairs, rather
         // than crashing or sending garbage to the server.
-        return runCatching {
+        val decrypted = runCatching {
             TokenCrypto.decrypt(KeystoreKey.get(), Base64.decode(stored, Base64.NO_WRAP))
         }.getOrDefault("")
+        if (decrypted.isNotEmpty()) decryptCache = stored to decrypted
+        return decrypted
     }
 
     private fun encryptToken(token: String): String {
@@ -149,23 +177,29 @@ class SettingsRepository(private val context: Context) {
             } else {
                 prefs[Keys.TOKEN_PLAINTEXT] ?: ""
             },
-            darkTheme = if (prefs[Keys.HAS_DARK_THEME] == true) {
-                prefs[Keys.DARK_THEME]
-            } else {
-                null
+            // Dark is the default: only an explicit choice overrides
+            // it. HAS_DARK_THEME absent = never chosen (dark);
+            // false = legacy explicit "follow system"; true with no
+            // DARK_THEME value = explicit "follow system" (current).
+            darkTheme = when (prefs[Keys.HAS_DARK_THEME]) {
+                null -> true
+                false -> null
+                true -> prefs[Keys.DARK_THEME]
             },
             isbnLookupEnabled = prefs[Keys.ISBN_LOOKUP] ?: false,
         )
-    }
+    }.distinctUntilChanged()
 
-    suspend fun current(): ServerSettings {
+    suspend fun current(): ServerSettings = mutex.withLock { currentLocked() }
+
+    private suspend fun currentLocked(): ServerSettings {
         val current = settings.first()
         // One-time migration of a legacy plaintext token.
         val prefs = context.dataStore.data.first()
         if (prefs[Keys.TOKEN_PLAINTEXT] != null) {
             if (prefs[Keys.TOKEN_ENCRYPTED] == null) {
                 // Migrate: encrypt the plaintext token, remove plaintext.
-                saveServer(current.baseUrl, current.token)
+                saveServerLocked(current.baseUrl, current.token)
             } else {
                 // Encrypted token already exists; just scrub plaintext
                 // without touching it (even if it no longer decrypts,
@@ -187,9 +221,48 @@ class SettingsRepository(private val context: Context) {
             }?.toMap() ?: emptyMap()
     }
 
-    suspend fun saveServer(baseUrl: String, token: String) {
-        val trimmedToken = token.trim()
+    /**
+     * Identity of a server+token pair, for cache scoping. A hash, so the
+     * stored value is not itself a credential. Null when unconfigured.
+     */
+    fun cacheOwnerFor(baseUrl: String, token: String): String? {
+        val base = normaliseBaseUrl(baseUrl) ?: return null
+        if (token.isBlank()) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$base\u0000${token.trim()}".toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    }
+
+    /** Owner identity the Room/cover/Coil caches currently belong to. */
+    suspend fun cacheOwner(): String? =
+        context.dataStore.data.first()[Keys.CACHE_OWNER]
+
+    suspend fun setCacheOwner(owner: String?) {
         context.dataStore.edit { prefs ->
+            if (owner == null) prefs.remove(Keys.CACHE_OWNER)
+            else prefs[Keys.CACHE_OWNER] = owner
+        }
+    }
+
+    /**
+     * Save server+token. Returns true if the server identity changed
+     * (different normalised URL or token): device-local cover-photo
+     * choices belong to the old server's item/photo ids and are cleared
+     * in the same edit; the caller clears Room + image caches.
+     */
+    suspend fun saveServer(baseUrl: String, token: String): Boolean =
+        mutex.withLock { saveServerLocked(baseUrl, token) }
+
+    private suspend fun saveServerLocked(baseUrl: String, token: String): Boolean {
+        val trimmedToken = token.trim()
+        val newOwner = cacheOwnerFor(baseUrl, trimmedToken)
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val oldOwner = cacheOwnerFor(
+                prefs[Keys.BASE_URL] ?: "",
+                decryptToken(prefs[Keys.TOKEN_ENCRYPTED]),
+            )
+            changed = oldOwner != null && oldOwner != newOwner
             prefs[Keys.BASE_URL] = baseUrl.trim()
             if (trimmedToken.isEmpty()) {
                 prefs.remove(Keys.TOKEN_ENCRYPTED)
@@ -197,11 +270,68 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.TOKEN_ENCRYPTED] = encryptToken(trimmedToken)
             }
             prefs.remove(Keys.TOKEN_PLAINTEXT)
+            if (changed) prefs.remove(Keys.COVER_PHOTOS)
         }
+        decryptCache = null
+        return changed
+    }
+
+    suspend fun clearCoverPhotos() {
+        context.dataStore.edit { it.remove(Keys.COVER_PHOTOS) }
     }
 
     suspend fun saveIsbnLookupEnabled(enabled: Boolean) {
         context.dataStore.edit { prefs -> prefs[Keys.ISBN_LOOKUP] = enabled }
+    }
+
+    /**
+     * Opt-in app lock, kept separate from [ServerSettings] (it is a
+     * device-local UI gate, not server configuration). Defaults to
+     * off with a 1-minute background timeout.
+     */
+    val appLockSettings: Flow<AppLockSettings> =
+        context.dataStore.data.map { prefs ->
+            AppLockSettings(
+                enabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
+                timeout = AppLockTimeout.fromSeconds(
+                    prefs[Keys.APP_LOCK_TIMEOUT_SECONDS]
+                ),
+            )
+        }.distinctUntilChanged()
+
+    suspend fun saveAppLockEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.APP_LOCK_ENABLED] = enabled
+        }
+    }
+
+    suspend fun saveAppLockTimeout(timeout: AppLockTimeout) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.APP_LOCK_TIMEOUT_SECONDS] = timeout.seconds
+        }
+    }
+
+    /**
+     * Opt-in local crash reporting (default off), kept separate
+     * from [ServerSettings]: it gates uploading queued crash
+     * reports to the user's own server, nothing else. Turning it
+     * off does not by itself delete already-queued reports — the
+     * reports screen clears the queue when the user switches it
+     * off there, and queued reports can always be deleted without
+     * enabling upload.
+     */
+    val crashReportingEnabled: Flow<Boolean> =
+        context.dataStore.data.map { prefs ->
+            prefs[Keys.CRASH_REPORTING_ENABLED] ?: false
+        }.distinctUntilChanged()
+
+    suspend fun crashReportingEnabledNow(): Boolean =
+        crashReportingEnabled.first()
+
+    suspend fun saveCrashReportingEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.CRASH_REPORTING_ENABLED] = enabled
+        }
     }
 
     /**
@@ -211,7 +341,7 @@ class SettingsRepository(private val context: Context) {
      */
     val coverPhotos: Flow<Map<Long, Long>> = context.dataStore.data.map { prefs ->
         parseCoverPhotos(prefs[Keys.COVER_PHOTOS])
-    }
+    }.distinctUntilChanged()
 
     suspend fun setCoverPhoto(itemId: Long, photoId: Long) {
         context.dataStore.edit { prefs ->
@@ -225,7 +355,9 @@ class SettingsRepository(private val context: Context) {
     suspend fun saveDarkTheme(dark: Boolean?) {
         context.dataStore.edit { prefs ->
             if (dark == null) {
-                prefs[Keys.HAS_DARK_THEME] = false
+                // Explicit follow-system, distinct from never chosen
+                // (which defaults to dark).
+                prefs[Keys.HAS_DARK_THEME] = true
                 prefs.remove(Keys.DARK_THEME)
             } else {
                 prefs[Keys.HAS_DARK_THEME] = true

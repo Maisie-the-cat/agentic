@@ -1,5 +1,7 @@
 package com.agentic.inventory.ui.screens
 
+import com.agentic.inventory.ui.icons.AppIcons
+
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -23,11 +25,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -47,7 +47,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -68,7 +67,9 @@ import com.agentic.inventory.ui.components.ItemPhoto
 import com.agentic.inventory.ui.theme.Spacing
 import com.agentic.inventory.data.api.photoUrl
 import com.agentic.inventory.util.Barcode
+import com.agentic.inventory.data.repository.Outcome
 import com.agentic.inventory.util.Format
+import com.agentic.inventory.util.PhotoProcessing
 import com.agentic.inventory.viewmodels.ItemViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -116,9 +117,40 @@ fun ItemEditScreen(
     var purchaseSource by rememberSaveable { mutableStateOf("") }
     var notes by rememberSaveable { mutableStateOf("") }
     var rating by rememberSaveable { mutableIntStateOf(0) }
-    val tags = remember { mutableStateListOf<String>() }
+    // Tags survive rotation/process death: packed into saveable state
+    // (a SnapshotStateList is not saveable). U+0001 cannot be typed in
+    // the tag field in practice and is stripped on add.
+    var tagsPacked by rememberSaveable { mutableStateOf("") }
+    val tags: List<String> =
+        if (tagsPacked.isEmpty()) emptyList() else tagsPacked.split("\u0001")
+    fun setTags(newTags: List<String>) {
+        tagsPacked = newTags.joinToString("\u0001")
+    }
     var tagInput by rememberSaveable { mutableStateOf("") }
     var pendingPhoto by rememberSaveable { mutableStateOf<String?>(null) }
+
+    var loadError by rememberSaveable(itemId) { mutableStateOf<String?>(null) }
+    var loadRetry by rememberSaveable(itemId) { mutableIntStateOf(0) }
+    // Deleted while editing (or cache cleared by a server change):
+    // the form must not save over a gone item.
+    val deletedWhileEditing = initialised && itemId != null && existing == null
+
+    LaunchedEffect(itemId, loadRetry) {
+        viewModel.clearMessage()
+        if (itemId != null && !initialised) {
+            loadError = null
+            viewModel.refreshItem(itemId) { result ->
+                if (result is Outcome.Err) loadError = result.message
+            }
+            // Never spin forever: if the item still has not loaded
+            // after 15s, say so and offer a retry.
+            kotlinx.coroutines.delay(15_000)
+            if (!initialised && loadError == null) {
+                loadError = "Loading this item timed out. " +
+                    "Check the server connection and try again."
+            }
+        }
+    }
 
     LaunchedEffect(existing) {
         val e = existing
@@ -137,7 +169,7 @@ fun ItemEditScreen(
             purchaseSource = e.purchaseSource ?: ""
             notes = e.notes ?: ""
             rating = e.rating ?: 0
-            tags.clear(); tags.addAll(e.tags)
+            setTags(e.tags)
             initialised = true
         }
     }
@@ -163,28 +195,32 @@ fun ItemEditScreen(
         val cover = meta.coverUrl
         if (cover != null && pendingPhoto == null) {
             scope.launch {
-                runCatching {
-                    withContext(Dispatchers.IO) {
-                        val bytes = java.net.URL(cover).openStream().use { input ->
-                            val out = java.io.ByteArrayOutputStream()
-                            val buffer = ByteArray(64 * 1024)
-                            var total = 0
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                total += read
-                                require(total <= 10 * 1024 * 1024)
-                                out.write(buffer, 0, read)
-                            }
-                            out.toByteArray()
-                        }
-                        val file = java.io.File(
-                            context.cacheDir, "isbn-cover-${System.currentTimeMillis()}.jpg",
-                        )
-                        file.writeBytes(bytes)
-                        file
+                // The cover URL is third-party data: downloadCover
+                // enforces https + host allowlist, redirect checks,
+                // timeouts, size cap and image-type sniffing.
+                val downloaded = IsbnLookup().downloadCover(cover)
+                if (downloaded == null) {
+                    viewModel.reportError(
+                        "The suggested cover image couldn't be fetched " +
+                            "safely, so it was skipped. The other details " +
+                            "were still filled in."
+                    )
+                } else {
+                    val (bytes, mime) = downloaded
+                    val ext = when (mime) {
+                        "image/png" -> "png"
+                        "image/webp" -> "webp"
+                        "image/gif" -> "gif"
+                        else -> "jpg"
                     }
-                }.onSuccess { pendingPhoto = Uri.fromFile(it).toString() }
+                    val file = withContext(Dispatchers.IO) {
+                        java.io.File(
+                            context.cacheDir,
+                            "isbn-cover-${System.currentTimeMillis()}.$ext",
+                        ).apply { writeBytes(bytes) }
+                    }
+                    pendingPhoto = Uri.fromFile(file).toString()
+                }
             }
         }
         suggestionDismissed = true
@@ -215,7 +251,7 @@ fun ItemEditScreen(
         java.time.LocalDate.parse(purchaseDate.trim())
     }.isSuccess
     val formValid = title.isNotBlank() && title.trim().length <= 500 &&
-        priceValid && dateValid && initialised
+        priceValid && dateValid && initialised && !deletedWhileEditing
 
     fun save() {
         if (!formValid) return
@@ -284,11 +320,33 @@ fun ItemEditScreen(
                 Text(message!!, color = MaterialTheme.colorScheme.error)
                 Spacer(Modifier.height(Spacing.md))
             }
-            if (!initialised) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.size(Spacing.sm))
-                    Text("Loading item…")
+            if (deletedWhileEditing) {
+                Text(
+                    "This item no longer exists on the server (it may " +
+                        "have been deleted on another device), so it " +
+                        "can't be edited or saved.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+                Spacer(Modifier.height(Spacing.md))
+            } else if (!initialised) {
+                val error = loadError
+                if (error != null) {
+                    Text(
+                        "Couldn't load this item: $error",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Spacer(Modifier.height(Spacing.sm))
+                    OutlinedButton(onClick = { loadRetry++ }) {
+                        Text("Try again")
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.size(Spacing.sm))
+                        Text("Loading item…")
+                    }
                 }
                 Spacer(Modifier.height(Spacing.md))
             }
@@ -313,7 +371,7 @@ fun ItemEditScreen(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth().height(52.dp),
             ) {
-                Icon(Icons.Filled.AddAPhoto, contentDescription = null)
+                Icon(AppIcons.AddAPhoto, contentDescription = null)
                 Spacer(Modifier.size(Spacing.sm))
                 Text(
                     when {
@@ -439,7 +497,7 @@ fun ItemEditScreen(
                     IconButton(onClick = { rating = if (rating == star) 0 else star }) {
                         Icon(
                             if (star <= rating) Icons.Filled.Star
-                            else Icons.Outlined.StarBorder,
+                            else AppIcons.StarBorder,
                             contentDescription = "Rate $star of 5",
                             tint = MaterialTheme.colorScheme.tertiary,
                             modifier = Modifier.size(32.dp),
@@ -461,7 +519,7 @@ fun ItemEditScreen(
                     tags.forEach { tag ->
                         InputChip(
                             selected = false,
-                            onClick = { tags.remove(tag) },
+                            onClick = { setTags(tags - tag) },
                             label = { Text(tag) },
                             trailingIcon = {
                                 Icon(
@@ -493,7 +551,8 @@ fun ItemEditScreen(
                                 viewModel.reportError("Tags can be at most 100 characters.")
                             tags.size >= 50 ->
                                 viewModel.reportError("An item can have at most 50 tags.")
-                            tags.none { it.equals(t, ignoreCase = true) } -> tags.add(t)
+                            tags.none { it.equals(t, ignoreCase = true) } ->
+                                setTags(tags + t.replace("\u0001", ""))
                         }
                         tagInput = ""
                     },
@@ -594,21 +653,21 @@ private fun <T> PickerField(
 internal data class PhotoData(val bytes: ByteArray, val name: String, val mime: String)
 
 /**
- * Read a picked photo off the main thread, enforcing the server's limits
- * (10 MB, JPEG/PNG/GIF/WebP) before uploading. Failures are reported to
- * the user instead of being swallowed.
+ * Read a picked photo off the main thread and prepare it for upload:
+ * EXIF/GPS stripped (orientation applied), HEIC transcoded to JPEG
+ * where the device can decode it, and anything over the server's
+ * 10 MB limit downscaled to fit. Failures are reported to the user
+ * instead of being swallowed.
  */
 internal suspend fun readPhoto(
     context: android.content.Context,
     uri: Uri,
 ): Result<PhotoData> = withContext(Dispatchers.IO) {
     runCatching {
-        val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
-        require(mime in setOf("image/jpeg", "image/png", "image/gif", "image/webp")) {
-            "Only JPEG, PNG, GIF or WebP photos are accepted (this is $mime)."
-        }
         val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
-            // Read with a cap so a huge file can't OOM the app.
+            // Read with a cap so a huge file can't OOM the app; the cap
+            // is above the upload limit because oversize photos are
+            // downscaled rather than refused.
             val buffer = ByteArray(64 * 1024)
             val out = java.io.ByteArrayOutputStream()
             var total = 0
@@ -616,19 +675,14 @@ internal suspend fun readPhoto(
                 val read = input.read(buffer)
                 if (read < 0) break
                 total += read
-                require(total <= 10 * 1024 * 1024) {
-                    "That photo is over the server's 10 MB limit."
+                require(total <= PhotoProcessing.MAX_READ_BYTES) {
+                    "That photo is too large to process on this phone."
                 }
                 out.write(buffer, 0, read)
             }
             out.toByteArray()
         } ?: error("Couldn't open that photo.")
-        val ext = when (mime) {
-            "image/png" -> "png"
-            "image/webp" -> "webp"
-            "image/gif" -> "gif"
-            else -> "jpg"
-        }
-        PhotoData(bytes, "cover.$ext", mime)
+        val processed = PhotoProcessing.process(bytes).getOrThrow()
+        PhotoData(processed.bytes, processed.name, processed.mime)
     }
 }

@@ -23,10 +23,30 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
+    // Release signing from the environment only (CI secrets, or a
+    // local keystore.properties-free setup): the keystore and its
+    // passwords are never committed. Without these variables the
+    // release build is unsigned, as before.
+    val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    signingConfigs {
+        if (!keystorePath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "agentic"
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // R8 + resource shrinking: the extended-icons and ML Kit
-            // dependencies make an unshrunk APK needlessly large.
+            if (!keystorePath.isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // R8 + resource shrinking: ML Kit makes an unshrunk APK
+            // needlessly large.
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -61,15 +81,22 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
-    implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material.icons.extended)
+    implementation(libs.androidx.compose.material.icons.core)
 
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
 
     implementation(libs.androidx.datastore.preferences)
+
+    // Opt-in biometric app lock (BiometricPrompt with device-credential
+    // fallback). The library's manifest declares USE_BIOMETRIC, so the
+    // app manifest needs no extra permission entry.
+    implementation(libs.androidx.biometric)
+    // Theme.AppCompat parent for the pre-API-28 biometric dialog
+    // (res/values/themes.xml); no AppCompatActivity is used.
+    implementation(libs.androidx.appcompat)
 
     // Retrofit + OkHttp + kotlinx.serialization: small, well-maintained, and
     // the converter shares the same Json config as the DTOs/tests. (Ktor was

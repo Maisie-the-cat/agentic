@@ -1,5 +1,7 @@
 package com.agentic.inventory.ui.screens
 
+import com.agentic.inventory.ui.icons.AppIcons
+
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,13 +22,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.DropdownMenu
@@ -88,7 +86,7 @@ fun LibraryScreen(
                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 ) {
-                    Icon(Icons.Filled.QrCodeScanner, contentDescription = "Scan a barcode")
+                    Icon(AppIcons.QrCodeScanner, contentDescription = "Scan a barcode")
                 }
                 Spacer(Modifier.height(Spacing.md))
                 FloatingActionButton(onClick = onAddClick) {
@@ -118,7 +116,7 @@ fun LibraryScreen(
                     )
                     Spacer(Modifier.height(Spacing.md))
                     if (offline) {
-                        OfflineBanner()
+                        OfflineBanner(onRetry = { viewModel.refresh() })
                         Spacer(Modifier.height(Spacing.md))
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -145,7 +143,7 @@ fun LibraryScreen(
                         )
                         Box {
                             IconButton(onClick = { sortMenuOpen = true }) {
-                                Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort items")
+                                Icon(AppIcons.Sort, contentDescription = "Sort items")
                             }
                             DropdownMenu(
                                 expanded = sortMenuOpen,
@@ -174,8 +172,8 @@ fun LibraryScreen(
                         }
                         IconButton(onClick = { viewModel.toggleGrid() }) {
                             Icon(
-                                if (filter.grid) Icons.AutoMirrored.Filled.ViewList
-                                else Icons.Filled.GridView,
+                                if (filter.grid) AppIcons.ViewList
+                                else AppIcons.GridView,
                                 contentDescription = if (filter.grid) "Show as list" else "Show as grid",
                             )
                         }

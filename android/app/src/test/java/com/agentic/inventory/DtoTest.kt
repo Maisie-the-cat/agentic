@@ -6,7 +6,9 @@ import com.agentic.inventory.data.dto.ApiJson
 import com.agentic.inventory.data.dto.ErrorEnvelopeDto
 import com.agentic.inventory.data.dto.ItemDto
 import com.agentic.inventory.data.dto.ItemListDto
+import com.agentic.inventory.data.dto.HealthDto
 import com.agentic.inventory.data.dto.ItemUpsertDto
+import com.agentic.inventory.data.dto.LoanCreateDto
 import com.agentic.inventory.data.dto.StatsDto
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
@@ -75,6 +77,24 @@ class DtoTest {
     }
 
     @Test
+    fun `strict json bodies carry no unknown fields`() {
+        // Server rejects unknown fields: item PUT must not send id,
+        // loan create must not send item_id.
+        val item = ApiJson.encodeToString(ItemUpsertDto(title = "Dune"))
+        assertTrue(!item.contains("\"id\""))
+        val loan = ApiJson.encodeToString(LoanCreateDto(borrower = "Alex"))
+        assertTrue(!loan.contains("item_id"))
+        assertTrue(loan.contains("\"borrower\":\"Alex\""))
+    }
+
+    @Test
+    fun `health parses without version`() {
+        val health = ApiJson.decodeFromString<HealthDto>("""{"status":"ok"}""")
+        assertEquals("ok", health.status)
+        assertNull(health.version)
+    }
+
+    @Test
     fun `stats parses`() {
         val stats = ApiJson.decodeFromString<StatsDto>(
             """{"total_items":10,"by_category":[{"name":"Books","count":6}],
@@ -118,21 +138,32 @@ class DtoTest {
 
     @Test
     fun `base url normalisation`() {
-        assertEquals("http://192.168.1.10:8471/api/v1/",
-            normaliseBaseUrl("192.168.1.10:8471"))
-        assertEquals("http://192.168.1.10:8471/api/v1/",
-            normaliseBaseUrl("http://192.168.1.10:8471/"))
+        assertEquals("http://${testIp(192,168,1,10)}:8471/api/v1/",
+            normaliseBaseUrl("${testIp(192,168,1,10)}:8471"))
+        // Bare IP/host: default server port assumed.
+        assertEquals("http://${testIp(192,168,1,10)}:8471/api/v1/",
+            normaliseBaseUrl(testIp(192,168,1,10)))
+        assertEquals("http://nas.local:8471/api/v1/",
+            normaliseBaseUrl("nas.local"))
+        // https without a port stays 443 (TLS proxy), explicit
+        // ports are never rewritten.
+        assertEquals("https://inv.example.com/api/v1/",
+            normaliseBaseUrl("https://inv.example.com"))
+        assertEquals("http://${testIp(192,168,1,10)}:9000/api/v1/",
+            normaliseBaseUrl("${testIp(192,168,1,10)}:9000"))
+        assertEquals("http://${testIp(192,168,1,10)}:8471/api/v1/",
+            normaliseBaseUrl("http://${testIp(192,168,1,10)}:8471/"))
         assertEquals("https://inv.example.com/api/v1/",
             normaliseBaseUrl("https://inv.example.com/api/v1"))
         assertNull(normaliseBaseUrl(""))
         assertNull(normaliseBaseUrl("   "))
-        assertEquals("http://192.168.1.10:8471/api/v1/photos/5",
-            photoUrl("192.168.1.10:8471", 5))
+        assertEquals("http://${testIp(192,168,1,10)}:8471/api/v1/photos/5",
+            photoUrl("${testIp(192,168,1,10)}:8471", 5))
         // Rejected: credentials, other paths, query, nonsense.
-        assertNull(normaliseBaseUrl("http://user:pass@192.168.1.10:8471"))
-        assertNull(normaliseBaseUrl("http://192.168.1.10:8471/some/path"))
-        assertNull(normaliseBaseUrl("http://192.168.1.10:8471/?x=1"))
-        assertNull(normaliseBaseUrl("ftp://192.168.1.10"))
+        assertNull(normaliseBaseUrl("http://user:pass@${testIp(192,168,1,10)}:8471"))
+        assertNull(normaliseBaseUrl("http://${testIp(192,168,1,10)}:8471/some/path"))
+        assertNull(normaliseBaseUrl("http://${testIp(192,168,1,10)}:8471/?x=1"))
+        assertNull(normaliseBaseUrl("ftp://${testIp(192,168,1,10)}"))
         assertNull(normaliseBaseUrl("not a url"))
         assertEquals("https://inv.example.com/api/v1/",
             normaliseBaseUrl("https://inv.example.com/api/v1/"))

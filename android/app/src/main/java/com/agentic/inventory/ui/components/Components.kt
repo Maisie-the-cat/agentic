@@ -1,5 +1,7 @@
 package com.agentic.inventory.ui.components
 
+import com.agentic.inventory.ui.icons.AppIcons
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,12 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.MenuBook
-import androidx.compose.material.icons.filled.CloudOff
-import androidx.compose.material.icons.filled.Handshake
-import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.MusicNote
-import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Card
@@ -56,12 +52,12 @@ fun iconForItem(item: ItemDto): ImageVector {
         .joinToString(" ").lowercase()
     return when {
         listOf("dvd", "blu-ray", "bluray", "film", "movie", "video").any { hay.contains(it) } ->
-            Icons.Filled.Movie
+            AppIcons.Movie
         listOf("game", "xbox", "playstation", "nintendo", "switch", "steam").any { hay.contains(it) } ->
-            Icons.Filled.SportsEsports
+            AppIcons.SportsEsports
         listOf("music", "cd", "vinyl", "album").any { hay.contains(it) } ->
-            Icons.Filled.MusicNote
-        else -> Icons.AutoMirrored.Filled.MenuBook
+            AppIcons.MusicNote
+        else -> AppIcons.MenuBook
     }
 }
 
@@ -153,7 +149,7 @@ fun LoanBadge(borrower: String, modifier: Modifier = Modifier) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                Icons.Filled.Handshake,
+                AppIcons.Handshake,
                 contentDescription = null,
                 modifier = Modifier.size(16.dp),
             )
@@ -339,7 +335,7 @@ fun ItemListCard(
 }
 
 @Composable
-fun OfflineBanner(modifier: Modifier = Modifier) {
+fun OfflineBanner(modifier: Modifier = Modifier, onRetry: (() -> Unit)? = null) {
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -353,7 +349,7 @@ fun OfflineBanner(modifier: Modifier = Modifier) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
-            Icons.Filled.CloudOff,
+            AppIcons.CloudOff,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onTertiaryContainer,
         )
@@ -361,8 +357,13 @@ fun OfflineBanner(modifier: Modifier = Modifier) {
             "Offline — showing your last synced library. Changes need a connection.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onTertiaryContainer,
-            modifier = Modifier.padding(start = Spacing.md),
+            modifier = Modifier.padding(start = Spacing.md).weight(1f),
         )
+        if (onRetry != null) {
+            androidx.compose.material3.TextButton(onClick = onRetry) {
+                Text("Retry")
+            }
+        }
     }
 }
 
@@ -375,7 +376,7 @@ fun EmptyState(title: String, body: String, modifier: Modifier = Modifier) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Icon(
-            Icons.AutoMirrored.Filled.MenuBook,
+            AppIcons.MenuBook,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(56.dp),

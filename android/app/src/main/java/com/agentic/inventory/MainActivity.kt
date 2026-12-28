@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.agentic.inventory
 
+import com.agentic.inventory.ui.icons.AppIcons
+
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import android.os.SystemClock
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.MenuBook
-import androidx.compose.material.icons.filled.BarChart
-import androidx.compose.material.icons.filled.Handshake
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -23,12 +27,24 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -38,19 +54,28 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.navArgument
 import androidx.room.Room
+import androidx.room.withTransaction
 import coil.Coil
 import coil.ImageLoader
+import com.agentic.inventory.crash.CrashReporter
 import com.agentic.inventory.data.api.ApiProvider
+import com.agentic.inventory.data.api.SharedHttpClient
+import com.agentic.inventory.data.api.guardedNetworkInterceptor
 import com.agentic.inventory.data.api.ServerSettings
 import com.agentic.inventory.data.db.InventoryDatabase
 import com.agentic.inventory.data.repository.InventoryRepository
 import com.agentic.inventory.data.repository.SettingsRepository
+import com.agentic.inventory.security.AppLockAuth
+import com.agentic.inventory.security.AppLockAvailability
+import com.agentic.inventory.security.AppLockScreen
+import com.agentic.inventory.security.AppLockSettings
 import com.agentic.inventory.ui.screens.CategoriesScreen
 import com.agentic.inventory.ui.screens.ItemDetailScreen
 import com.agentic.inventory.ui.screens.ItemEditScreen
 import com.agentic.inventory.ui.screens.LibraryScreen
 import com.agentic.inventory.ui.screens.LoansScreen
 import com.agentic.inventory.ui.screens.LocationsScreen
+import com.agentic.inventory.ui.screens.ReportsScreen
 import com.agentic.inventory.ui.screens.ScanScreen
 import com.agentic.inventory.ui.screens.SettingsScreen
 import com.agentic.inventory.ui.screens.SetupScreen
@@ -65,8 +90,11 @@ import com.agentic.inventory.viewmodels.ScanViewModel
 import com.agentic.inventory.viewmodels.SettingsViewModel
 import com.agentic.inventory.viewmodels.StatsViewModel
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
+import kotlinx.coroutines.withContext
 
 class InventoryApplication : Application() {
     lateinit var container: AppContainer
@@ -77,48 +105,117 @@ class InventoryApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         val settingsRepository = SettingsRepository(this)
+        // Crash capture first, so early startup crashes are queued
+        // too. Reports are scrubbed and queued locally; they upload
+        // only if the user opted in (Settings -> Crash reports).
+        val crashReporter = CrashReporter.create(this) {
+            settingsRepository.current()
+        }
+        crashReporter.install()
         apiProvider = ApiProvider { settingsRepository.current() }
         val db = Room.databaseBuilder(this, InventoryDatabase::class.java, "inventory.db")
             .fallbackToDestructiveMigration()
             .build()
-        val repository = InventoryRepository(db.items(), db.categories(), db.locations(), apiProvider)
+        val repository = InventoryRepository(
+            db.items(), db.categories(), db.locations(), apiProvider,
+            cacheIdentity = {
+                val current = settingsRepository.current()
+                settingsRepository.cacheOwnerFor(current.baseUrl, current.token)
+            },
+            storedCacheIdentity = { settingsRepository.cacheOwner() },
+            storeCacheIdentity = { settingsRepository.setCacheOwner(it) },
+            clearExternalCaches = {
+                // Cover choices and Coil's memory/disk image caches
+                // belong to the previous server's ids/photos.
+                settingsRepository.clearCoverPhotos()
+                withContext(Dispatchers.IO) {
+                    val loader = Coil.imageLoader(this@InventoryApplication)
+                    loader.memoryCache?.clear()
+                    loader.diskCache?.clear()
+                }
+            },
+            runInTransaction = { block -> db.withTransaction { block() } },
+        )
         container = AppContainer(
             settingsRepository = settingsRepository,
             repository = repository,
             exportDir = File(cacheDir, "exports"),
+            crashReporter = crashReporter,
         )
 
         // Coil loads photos from GET /api/v1/photos/{id}, which needs the
-        // same Bearer token as the API. The interceptor reads the token the
-        // ApiProvider last used; it is refreshed on every API call/sync.
+        // same Bearer token as the API. Host check and token come from
+        // one atomic credentials snapshot, so a server change can never
+        // pair the new host with the old token (or vice versa). The
+        // client shares the app-wide OkHttp pool, and cleartext is
+        // restricted to the configured server origin.
         Coil.setImageLoader(
             ImageLoader.Builder(this)
                 .okHttpClient {
-                    OkHttpClient.Builder()
+                    SharedHttpClient.newBuilder()
                         .addInterceptor { chain ->
-                            val token = apiProvider.currentToken
-                            // Only ever send the token to the configured
-                            // server's photo endpoint, nowhere else.
-                            val request = if (
-                                token.isNotBlank() &&
-                                apiProvider.isOwnPhotoUrl(chain.request().url.toString())
-                            ) {
+                            val header = apiProvider.photoAuthHeader(
+                                chain.request().url.toString()
+                            )
+                            val request = if (header != null) {
                                 chain.request().newBuilder()
-                                    .header("Authorization", "Bearer $token")
+                                    .header("Authorization", header)
                                     .build()
                             } else {
                                 chain.request()
                             }
                             chain.proceed(request)
                         }
+                        .addNetworkInterceptor(
+                            guardedNetworkInterceptor {
+                                apiProvider.allowedHttpOrigin()
+                            }
+                        )
                         .build()
                 }
                 .build()
         )
+
+        // Offline-banner recovery: when connectivity returns, resync
+        // (which clears the offline flag on success) instead of leaving
+        // the banner up until the user manually refreshes.
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        appScope.launch {
+            runCatching {
+                if (settingsRepository.current().isConfigured) {
+                    // Lambda, not a sampled Boolean: the opt-in is
+                    // re-checked before every queued report.
+                    crashReporter.uploadQueued {
+                        settingsRepository.crashReportingEnabledNow()
+                    }
+                }
+            }
+        }
+        runCatching {
+            val connectivity =
+                getSystemService(ConnectivityManager::class.java)
+            connectivity?.registerDefaultNetworkCallback(
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        appScope.launch {
+                            if (settingsRepository.current().isConfigured) {
+                                repository.sync()
+                            }
+                        }
+                    }
+
+                    override fun onLost(network: Network) {
+                        repository.noteConnectivityLost()
+                    }
+                }
+            )
+        }
     }
 }
 
-class MainActivity : ComponentActivity() {
+// FragmentActivity (a ComponentActivity subclass) because
+// androidx.biometric's BiometricPrompt requires one.
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -126,17 +223,235 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by app.container.settingsRepository.settings
                 .collectAsStateWithLifecycle(initialValue = null)
-            val dark = settings?.darkTheme ?: isSystemInDarkTheme()
+            val appLock by app.container.settingsRepository.appLockSettings
+                .collectAsStateWithLifecycle(initialValue = null)
+            // Null settings = still loading; dark is the default, so
+            // start dark rather than flashing light. Explicit
+            // follow-system arrives as darkTheme == null in settings.
+            val loaded = settings
+            val dark = if (loaded == null) true
+                else loaded.darkTheme ?: isSystemInDarkTheme()
             InventoryTheme(darkTheme = dark) {
                 val current = settings
-                if (current == null) {
+                val lockSettings = appLock
+                if (current == null || lockSettings == null) {
+                    // Wait for the app-lock choice too: composing the
+                    // inventory before it loads would flash the
+                    // library on a locked start.
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
                     }
                 } else {
-                    InventoryApp(app.container, current)
+                    AppLockGate(app.container, lockSettings, this@MainActivity) { locked ->
+                        InventoryApp(app.container, current, locked)
+                    }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Opt-in app-lock gate around the whole UI (setup included: Settings
+ * holds the server token). Locked on cold start when enabled, and
+ * re-locked after the chosen timeout in the background. When the
+ * device cannot authenticate at all (no enrolment, no hardware, the
+ * prompt cannot be shown) the lock screen explains and lets the user
+ * continue instead of locking them out.
+ */
+@Composable
+private fun AppLockGate(
+    container: AppContainer,
+    lockSettings: AppLockSettings,
+    activity: FragmentActivity,
+    content: @Composable (locked: Boolean) -> Unit,
+) {
+    val session = container.appLockSession
+    val unlocked by session.unlocked.collectAsStateWithLifecycle()
+    val lockError by session.error.collectAsStateWithLifecycle()
+    val locked = lockSettings.enabled && !unlocked
+
+    // Availability is re-checked, not sampled once when the lock
+    // engages: enrolment can be removed (or added) while the lock
+    // screen is up — the user cancels the prompt, goes to Android
+    // Settings, changes the screen lock and returns. A stale
+    // AVAILABLE would leave them facing a prompt that can only
+    // error, with no Continue; a stale unavailable would offer
+    // Continue after they just enrolled. Rechecked on foreground,
+    // on resume, before every prompt and after every prompt error.
+    var availability by remember {
+        mutableStateOf(
+            if (locked) AppLockAuth.availability(activity)
+            else AppLockAvailability.AVAILABLE
+        )
+    }
+    var promptFailedToShow by remember { mutableStateOf(false) }
+    var promptErrored by remember { mutableStateOf(false) }
+
+    fun refreshAvailability() {
+        if (!locked) return
+        val fresh = AppLockAuth.availability(activity)
+        // A lockout after failed attempts can report as
+        // temporarily unavailable; that must not turn into the
+        // Continue bypass in the same lock episode. The user
+        // waits, or uses the device credential in the prompt.
+        if (promptErrored &&
+            fresh == AppLockAvailability.TEMPORARILY_UNAVAILABLE &&
+            availability == AppLockAvailability.AVAILABLE
+        ) {
+            return
+        }
+        availability = fresh
+    }
+
+    LaunchedEffect(locked) {
+        if (locked) {
+            promptFailedToShow = false
+            promptErrored = false
+            availability = AppLockAuth.availability(activity)
+        }
+    }
+
+    // Background/foreground timing. Rotation also stops/starts the
+    // activity; isChangingConfigurations keeps that from counting as
+    // backgrounding (which would re-lock on every rotate with the
+    // "Immediately" timeout). The system prompt / device-credential
+    // screen stopping the activity is harmless: while locked there
+    // is no unlocked session to time out, and enabling the lock only
+    // persists after a successful prompt.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, lockSettings, locked) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP ->
+                    if (!activity.isChangingConfigurations) {
+                        session.onBackground(SystemClock.elapsedRealtime())
+                    }
+                Lifecycle.Event.ON_START -> {
+                    session.onForeground(
+                        lockSettings, SystemClock.elapsedRealtime(),
+                    )
+                    refreshAvailability()
+                }
+                Lifecycle.Event.ON_RESUME -> refreshAvailability()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // While app lock is enabled, keep the window out of screenshots
+    // and the recents thumbnail (the thumbnail is captured while
+    // unlocked, as the app backgrounds, so flagging only once locked
+    // would be too late). Cleared when the setting is turned off.
+    SideEffect {
+        if (lockSettings.enabled) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    fun prompt() {
+        if (session.promptInFlight) return
+        // Recheck before prompting: if enrolment was removed
+        // since the lock engaged, show Continue instead of a
+        // prompt that can only fail.
+        val fresh = AppLockAuth.availability(activity)
+        if (fresh != AppLockAvailability.AVAILABLE &&
+            !(promptErrored &&
+                fresh == AppLockAvailability.TEMPORARILY_UNAVAILABLE)
+        ) {
+            availability = fresh
+            return
+        }
+        session.promptInFlight = true
+        session.setError(null)
+        val shown = AppLockAuth.authenticate(
+            activity = activity,
+            title = "Unlock Agentic Inventory",
+            subtitle = "Use your fingerprint, face, or screen lock",
+            onSuccess = {
+                session.promptInFlight = false
+                session.markUnlocked()
+            },
+            onError = { message ->
+                session.promptInFlight = false
+                promptErrored = true
+                session.setError(message)
+                // Enrolment may have been removed under us; if
+                // authentication is now impossible, the lock
+                // screen switches to explain + Continue.
+                refreshAvailability()
+            },
+        )
+        if (!shown) {
+            session.promptInFlight = false
+            promptFailedToShow = true
+        }
+    }
+
+    // Prompt once automatically when the lock engages; if the user
+    // cancels or it errors, stay locked with an Unlock button rather
+    // than re-prompting in a loop.
+    LaunchedEffect(locked, availability) {
+        if (locked && availability == AppLockAvailability.AVAILABLE) {
+            prompt()
+        }
+    }
+
+    // Back while locked must not navigate the inventory underneath
+    // (it stays composed) or pop the scan screen etc. Background
+    // the task instead, like a system lock screen.
+    BackHandler(enabled = locked) {
+        activity.moveTaskToBack(true)
+    }
+
+    // The inventory stays composed under an opaque lock screen, so
+    // navigation and any half-typed edit survive a timeout lock.
+    // While locked it is unreachable: touches are consumed before
+    // they reach it, its semantics are cleared (screen readers see
+    // only the lock screen) and it cannot take focus.
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .then(
+                    if (locked) {
+                        Modifier
+                            .clearAndSetSemantics { }
+                            .focusGroup()
+                            .focusProperties { canFocus = false }
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent(
+                                            PointerEventPass.Initial
+                                        ).changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                    } else {
+                        Modifier
+                    }
+                )
+        ) {
+            content(locked)
+        }
+        if (locked) {
+            AppLockScreen(
+                availability = availability,
+                promptFailedToShow = promptFailedToShow,
+                error = lockError,
+                onUnlockClick = { prompt() },
+                // Cannot authenticate on this device right now:
+                // explain (the screen does) and let the user in for
+                // this session. The setting stays on, so the lock
+                // works again once a screen lock/biometric exists;
+                // they can also turn it off in Settings once inside.
+                onContinueClick = { session.markUnlocked() },
+            )
         }
     }
 }
@@ -150,6 +465,7 @@ private object Routes {
     const val SCAN = "scan"
     const val CATEGORIES = "categories"
     const val LOCATIONS = "locations"
+    const val REPORTS = "reports"
     const val ITEM = "item/{id}"
     const val EDIT = "edit/{id}" // id = -1 for new
     const val EDIT_PREFILL = "new-item?barcode={barcode}"
@@ -161,38 +477,29 @@ private object Routes {
 }
 
 @Composable
-private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
+private fun InventoryApp(
+    container: AppContainer,
+    settings: ServerSettings,
+    appLockLocked: Boolean,
+) {
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
 
+    // Library stays activity-scoped (its filter state should survive
+    // tab switches and it carries no transient error message). Every
+    // other ViewModel is scoped to its navigation entry below, so a
+    // stale error/busy state from one item or screen cannot leak into
+    // the next.
     val libraryVm: LibraryViewModel = viewModel(
         factory = container.factory { LibraryViewModel(it.repository) }
     )
-    val itemVm: ItemViewModel = viewModel(
-        factory = container.factory { ItemViewModel(it.repository) }
-    )
-    val loansVm: LoansViewModel = viewModel(
-        factory = container.factory { LoansViewModel(it.repository) }
-    )
-    val statsVm: StatsViewModel = viewModel(
-        factory = container.factory { StatsViewModel(it.repository) }
-    )
-    val settingsVm: SettingsViewModel = viewModel(
-        factory = container.factory {
-            SettingsViewModel(it.settingsRepository, it.repository, it.exportDir)
-        }
-    )
-    val manageVm: ManageViewModel = viewModel(
-        factory = container.factory { ManageViewModel(it.repository) }
-    )
-    val scanVm: ScanViewModel = viewModel(
-        factory = container.factory { ScanViewModel(it.repository) }
-    )
 
-    // Sync on launch (and whenever the server config changes).
+    // Sync on launch (and whenever the server config changes). The
+    // repository gate serialises this against writes/other syncs, and
+    // its cache-scope check clears a previous server's cache first.
     LaunchedEffect(settings.baseUrl, settings.token) {
-        if (settings.isConfigured) libraryVm.refresh()
+        if (settings.isConfigured) container.repository.sync()
     }
 
     val startDestination = remember {
@@ -202,8 +509,7 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
         setOf(Routes.LIBRARY, Routes.LOANS, Routes.STATS, Routes.SETTINGS)
     val coverPhotos by container.settingsRepository.coverPhotos
         .collectAsStateWithLifecycle(initialValue = emptyMap())
-    val settingsMessage by settingsVm.message.collectAsStateWithLifecycle()
-    val settingsBusy by settingsVm.busy.collectAsStateWithLifecycle()
+    val coverScope = androidx.compose.runtime.rememberCoroutineScope()
 
     Scaffold(
         bottomBar = {
@@ -213,20 +519,20 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                         selected = currentRoute == Routes.LIBRARY,
                         onClick = { navController.navigateTop(Routes.LIBRARY) },
                         icon = {
-                            Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null)
+                            Icon(AppIcons.MenuBook, contentDescription = null)
                         },
                         label = { Text("Library") },
                     )
                     NavigationBarItem(
                         selected = currentRoute == Routes.LOANS,
                         onClick = { navController.navigateTop(Routes.LOANS) },
-                        icon = { Icon(Icons.Filled.Handshake, contentDescription = null) },
+                        icon = { Icon(AppIcons.Handshake, contentDescription = null) },
                         label = { Text("Loans") },
                     )
                     NavigationBarItem(
                         selected = currentRoute == Routes.STATS,
                         onClick = { navController.navigateTop(Routes.STATS) },
-                        icon = { Icon(Icons.Filled.BarChart, contentDescription = null) },
+                        icon = { Icon(AppIcons.BarChart, contentDescription = null) },
                         label = { Text("Stats") },
                     )
                     NavigationBarItem(
@@ -244,13 +550,17 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
             startDestination = startDestination,
             modifier = Modifier.padding(padding),
         ) {
-            composable(Routes.SETUP) {
+            composable(Routes.SETUP) { entry ->
+                val settingsVm: SettingsViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory {
+                        SettingsViewModel(it.settingsRepository, it.repository, it.exportDir)
+                    },
+                )
                 SetupScreen(
                     viewModel = settingsVm,
                     initialUrl = settings.baseUrl,
                     initialToken = settings.token,
-                    message = settingsMessage,
-                    busy = settingsBusy,
                     onDone = {
                         navController.navigate(Routes.LIBRARY) {
                             popUpTo(Routes.SETUP) { inclusive = true }
@@ -268,28 +578,71 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                     onScanClick = { navController.navigate(Routes.SCAN) },
                 )
             }
-            composable(Routes.LOANS) {
+            composable(Routes.LOANS) { entry ->
+                val loansVm: LoansViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory { LoansViewModel(it.repository) },
+                )
                 LoansScreen(
                     viewModel = loansVm,
                     onItemClick = { navController.navigate(Routes.item(it)) },
                 )
             }
-            composable(Routes.STATS) { StatsScreen(statsVm) }
-            composable(Routes.SETTINGS) {
+            composable(Routes.STATS) { entry ->
+                val statsVm: StatsViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory { StatsViewModel(it.repository) },
+                )
+                StatsScreen(statsVm)
+            }
+            composable(Routes.SETTINGS) { entry ->
+                val settingsVm: SettingsViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory {
+                        SettingsViewModel(it.settingsRepository, it.repository, it.exportDir)
+                    },
+                )
                 SettingsScreen(
                     viewModel = settingsVm,
+                    appLockSession = container.appLockSession,
                     onManageCategories = { navController.navigate(Routes.CATEGORIES) },
                     onManageLocations = { navController.navigate(Routes.LOCATIONS) },
+                    onOpenReports = { navController.navigate(Routes.REPORTS) },
                 )
             }
-            composable(Routes.CATEGORIES) {
+            composable(Routes.REPORTS) {
+                ReportsScreen(
+                    settingsRepository = container.settingsRepository,
+                    crashReporter = container.crashReporter,
+                    onBack = { navController.popBackStack() },
+                )
+            }
+            composable(Routes.CATEGORIES) { entry ->
+                val manageVm: ManageViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory { ManageViewModel(it.repository) },
+                )
                 CategoriesScreen(manageVm) { navController.popBackStack() }
             }
-            composable(Routes.LOCATIONS) {
+            composable(Routes.LOCATIONS) { entry ->
+                val manageVm: ManageViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory { ManageViewModel(it.repository) },
+                )
                 LocationsScreen(manageVm) { navController.popBackStack() }
             }
-            composable(Routes.SCAN) {
+            composable(Routes.SCAN) { entry ->
+                val scanVm: ScanViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory { ScanViewModel(it.repository) },
+                )
                 ScanScreen(
+                    // Camera must stop while the app lock is up:
+                    // the inventory stays composed under the lock
+                    // screen, so without this the preview/analyser
+                    // would keep running (and could navigate on a
+                    // scanned code) behind it.
+                    active = !appLockLocked,
                     viewModel = scanVm,
                     onBack = { navController.popBackStack() },
                     onExistingItem = { id ->
@@ -309,6 +662,10 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                 arguments = listOf(navArgument("id") { type = NavType.LongType }),
             ) { entry ->
                 val id = entry.arguments?.getLong("id") ?: return@composable
+                val itemVm: ItemViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory { ItemViewModel(it.repository) },
+                )
                 ItemDetailScreen(
                     itemId = id,
                     viewModel = itemVm,
@@ -316,9 +673,7 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                     coverPhotoId = coverPhotos[id],
                     onSetCover = { photoId ->
                         // Device-local cover preference (server has none).
-                        kotlinx.coroutines.CoroutineScope(
-                            kotlinx.coroutines.Dispatchers.IO
-                        ).launch {
+                        coverScope.launch {
                             container.settingsRepository.setCoverPhoto(id, photoId)
                         }
                     },
@@ -331,6 +686,10 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                 arguments = listOf(navArgument("id") { type = NavType.LongType }),
             ) { entry ->
                 val id = entry.arguments?.getLong("id") ?: -1L
+                val itemVm: ItemViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory { ItemViewModel(it.repository) },
+                )
                 ItemEditScreen(
                     itemId = id.takeIf { it >= 0 },
                     prefillBarcode = null,
@@ -355,6 +714,10 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                     }
                 ),
             ) { entry ->
+                val itemVm: ItemViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory { ItemViewModel(it.repository) },
+                )
                 ItemEditScreen(
                     itemId = null,
                     prefillBarcode = entry.arguments?.getString("barcode"),

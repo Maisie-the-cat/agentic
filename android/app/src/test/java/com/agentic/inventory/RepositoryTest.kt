@@ -33,10 +33,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.serialization.json.Json
 import kotlinx.coroutines.test.runTest
 import okhttp3.MultipartBody
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -66,6 +66,10 @@ private class FakeItemDao : ItemDao {
         }
     }
     override suspend fun clear() { state.value = emptyList() }
+    override suspend fun allOnce(): List<ItemEntity> = state.value
+    override suspend fun deleteByIds(ids: List<Long>) {
+        state.value = state.value.filterNot { it.id in ids }
+    }
     override suspend fun replaceAll(items: List<ItemEntity>) { state.value = items }
 }
 
@@ -80,6 +84,10 @@ private class FakeCategoryDao : CategoryDao {
         state.value = state.value.filterNot { it.id == id }
     }
     override suspend fun clear() { state.value = emptyList() }
+    override suspend fun allOnce(): List<CategoryEntity> = state.value
+    override suspend fun deleteByIds(ids: List<Long>) {
+        state.value = state.value.filterNot { it.id in ids }
+    }
     override suspend fun replaceAll(items: List<CategoryEntity>) { state.value = items }
 }
 
@@ -99,12 +107,18 @@ private class FakeLocationDao : LocationDao {
         }
     }
     override suspend fun clear() { state.value = emptyList() }
+    override suspend fun allOnce(): List<LocationEntity> = state.value
+    override suspend fun deleteByIds(ids: List<Long>) {
+        state.value = state.value.filterNot { it.id in ids }
+    }
     override suspend fun replaceAll(items: List<LocationEntity>) { state.value = items }
 }
 
 private class FakeApi(
     var itemsPages: List<ItemListDto> = listOf(ItemListDto(emptyList(), 0)),
     var failWith: Throwable? = null,
+    /** First N items() calls report a wrong total (library changing). */
+    var tornCalls: Int = 0,
 ) : InventoryApi {
     private fun maybeFail() { failWith?.let { throw it } }
     override suspend fun health() = HealthDto("ok")
@@ -117,9 +131,22 @@ private class FakeApi(
         val filtered = if (q == null) all else all.filter {
             it.title.contains(q, true) || it.barcode == q || it.isbn == q
         }
-        return ItemListDto(filtered.drop(offset).take(limit), filtered.size.toLong())
+        val total = if (tornCalls > 0) {
+            tornCalls--
+            filtered.size.toLong() + 5
+        } else {
+            filtered.size.toLong()
+        }
+        return ItemListDto(filtered.drop(offset).take(limit), total)
     }
-    override suspend fun createItem(body: ItemUpsertDto): ItemDto {
+    val createItemKeys = mutableListOf<String?>()
+    var failNextCreate = false
+    override suspend fun createItem(body: ItemUpsertDto, idempotencyKey: String?): ItemDto {
+        createItemKeys += idempotencyKey
+        if (failNextCreate) {
+            failNextCreate = false
+            throw IOException("response lost")
+        }
         maybeFail()
         return ItemDto(id = 99, title = body.title, categoryId = body.categoryId, tags = body.tags)
     }
@@ -130,28 +157,33 @@ private class FakeApi(
     override suspend fun updateItem(id: Long, body: ItemUpsertDto) =
         ItemDto(id = id, title = body.title)
     override suspend fun deleteItem(id: Long) { maybeFail() }
-    override suspend fun uploadPhoto(id: Long, file: MultipartBody.Part) = PhotoDto(5, id)
+    override suspend fun uploadPhoto(id: Long, file: MultipartBody.Part, idempotencyKey: String?) =
+        PhotoDto(5, id)
     override suspend fun deletePhoto(id: Long) { maybeFail() }
     override suspend fun categories() = listOf(CategoryDto(1, "Books", null, "#175E63"))
-    override suspend fun createCategory(body: CategoryUpsertDto) = CategoryDto(2, body.name)
+    override suspend fun createCategory(body: CategoryUpsertDto, idempotencyKey: String?) =
+        CategoryDto(2, body.name)
     override suspend fun updateCategory(id: Long, body: CategoryUpsertDto) =
         CategoryDto(id, body.name)
     override suspend fun deleteCategory(id: Long, force: Boolean?) { maybeFail() }
     override suspend fun locations() = listOf(LocationDto(1, "Shelf"))
-    override suspend fun createLocation(body: LocationUpsertDto) = LocationDto(2, body.name)
+    override suspend fun createLocation(body: LocationUpsertDto, idempotencyKey: String?) =
+        LocationDto(2, body.name)
     override suspend fun updateLocation(id: Long, body: LocationUpsertDto) =
         LocationDto(id, body.name)
     override suspend fun deleteLocation(id: Long, force: Boolean?) { maybeFail() }
     override suspend fun tags() = listOf(TagDto(1, "sci-fi", 2))
-    override suspend fun createTag(body: TagCreateDto) = TagDto(2, body.name, 0)
+    override suspend fun createTag(body: TagCreateDto, idempotencyKey: String?) =
+        TagDto(2, body.name, 0)
     override suspend fun deleteTag(id: Long) { maybeFail() }
-    override suspend fun loanItem(id: Long, body: LoanCreateDto) =
+    override suspend fun loanItem(id: Long, body: LoanCreateDto, idempotencyKey: String?) =
         LoanDto(1, id, body.borrower, dueAt = body.dueAt)
     override suspend fun returnLoan(id: Long) = LoanDto(id, 7, "Alex", returnedAt = "2026-12-15")
-    override suspend fun loans(active: Boolean?) = emptyList<LoanDto>()
+    override suspend fun loans(active: Boolean?, limit: Int?, offset: Int?) =
+        emptyList<LoanDto>()
     override suspend fun stats(): StatsDto { maybeFail(); return StatsDto(totalItems = 3) }
     override suspend fun export(format: String): ResponseBody =
-        throw UnsupportedOperationException("not used in tests")
+        "export-body".toResponseBody(null)
 }
 
 private fun repoWith(api: FakeApi): Triple<InventoryRepository, FakeItemDao, FakeCategoryDao> {
@@ -253,6 +285,116 @@ class RepositoryTest {
         assertTrue(big is Outcome.Err)
         val heic = repo.uploadPhoto(1, ByteArray(10), "x.heic", "image/heic")
         assertTrue(heic is Outcome.Err)
+    }
+
+    @Test
+    fun `sync restarts when library changes mid-paging`() = runTest {
+        val many = (1L..3L).map { sampleItem(it, "Book $it") }
+        val api = FakeApi(itemsPages = listOf(ItemListDto(many, 3)), tornCalls = 1)
+        val (repo, itemDao, _) = repoWith(api)
+        val result = repo.sync()
+        assertTrue(result is Outcome.Ok)
+        assertEquals(3, itemDao.state.value.size)
+    }
+
+    @Test
+    fun `findByCode searches beyond first page and isbn forms`() = runTest {
+        // 600 fillers whose titles match the query, target after them:
+        // a limit=20 search would never see the target.
+        val code = "9780441172719"
+        val fillers = (1L..600L).map {
+            sampleItem(it, "Filler $code $it").copy(barcode = "111111111111$it")
+        }
+        val target = sampleItem(999, "Dune").copy(barcode = null, isbn = "0441172717")
+        val api = FakeApi(itemsPages = listOf(ItemListDto(fillers + target, 601)))
+        val (repo, _, _) = repoWith(api)
+        // Scanned as ISBN-13, stored as ISBN-10: still found.
+        val found = repo.findByCode(code)
+        assertTrue(found is Outcome.Ok)
+        assertEquals("Dune", (found as Outcome.Ok).value?.title)
+    }
+
+    @Test
+    fun `export is unique and complete`() = runTest {
+        val (repo, _, _) = repoWith(FakeApi())
+        val dir = java.nio.file.Files.createTempDirectory("export-test").toFile()
+        try {
+            val first = repo.export("json", dir)
+            val second = repo.export("json", dir)
+            assertTrue(first is Outcome.Ok && second is Outcome.Ok)
+            val f1 = (first as Outcome.Ok).value
+            val f2 = (second as Outcome.Ok).value
+            assertTrue(f1.name != f2.name)
+            assertEquals("export-body", f1.readText())
+            assertEquals("export-body", f2.readText())
+            // No temp files left behind.
+            assertTrue(dir.listFiles()!!.none { it.name.endsWith(".tmp") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `cache is cleared when server identity changes`() = runTest {
+        val items = FakeItemDao()
+        val cats = FakeCategoryDao()
+        val locs = FakeLocationDao()
+        var identity: String? = "server-a"
+        var stored: String? = "server-a"
+        var externalClears = 0
+        val api = FakeApi(
+            itemsPages = listOf(ItemListDto(listOf(sampleItem(1, "A Book")), 1))
+        )
+        val repo = InventoryRepository(
+            itemDao = items,
+            categoryDao = cats,
+            locationDao = locs,
+            apiProvider = ApiProvider { ServerSettings("http://localhost:8471", "t") },
+            apiOverride = api,
+            cacheIdentity = { identity },
+            storedCacheIdentity = { stored },
+            storeCacheIdentity = { stored = it },
+            clearExternalCaches = { externalClears++ },
+        )
+        assertTrue(repo.sync() is Outcome.Ok)
+        assertEquals(1, items.state.value.size)
+        assertEquals(0, externalClears)
+
+        // Same identity: no clear on the next sync.
+        assertTrue(repo.sync() is Outcome.Ok)
+        assertEquals(0, externalClears)
+
+        // Identity changes: cache + external caches cleared, then the
+        // new server's data syncs in under the new identity.
+        identity = "server-b"
+        items.state.value = listOf(ItemEntity.fromDto(sampleItem(77, "Old Server Book")))
+        assertTrue(repo.sync() is Outcome.Ok)
+        assertEquals(1, externalClears)
+        assertEquals("server-b", stored)
+        assertEquals(listOf("A Book"), items.state.value.map { it.title })
+
+        // Explicit server-change clear empties everything immediately.
+        repo.onServerChanged()
+        assertTrue(items.state.value.isEmpty())
+        assertEquals(2, externalClears)
+    }
+
+    @Test
+    fun `idempotency key is reused on retry and rotated after success`() = runTest {
+        val api = FakeApi()
+        val (repo, _, _) = repoWith(api)
+        val body = ItemUpsertDto(title = "Retry Book")
+        api.failNextCreate = true
+        assertTrue(repo.createItem(body) is Outcome.Err)
+        assertTrue(repo.createItem(body) is Outcome.Ok)
+        // Same logical create, retried: same key, so the server replays.
+        assertEquals(2, api.createItemKeys.size)
+        assertEquals(api.createItemKeys[0], api.createItemKeys[1])
+        assertTrue(!api.createItemKeys[0].isNullOrBlank())
+        // A later identical create is a new logical operation: fresh key.
+        assertTrue(repo.createItem(body) is Outcome.Ok)
+        assertEquals(3, api.createItemKeys.size)
+        assertTrue(api.createItemKeys[2] != api.createItemKeys[0])
     }
 
     @Test

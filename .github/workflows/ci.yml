@@ -6,7 +6,8 @@ on:
   pull_request:
 
 # Least privilege: CI only reads the repo. (setup-gradle's cache and
-# setup-go's cache use the Actions cache service, not GITHUB_TOKEN write.)
+# setup-go's cache use the Actions cache service, not GITHUB_TOKEN write.
+# CodeQL lives in codeql.yml because it needs security-events: write.)
 permissions:
   contents: read
 
@@ -43,9 +44,79 @@ jobs:
             echo "Unformatted Go files:"; echo "$unformatted"; exit 1
           fi
       - run: go vet ./...
+      # staticcheck/govulncheck are pinned to exact versions compatible
+      # with the module's Go 1.23 (newer staticcheck needs newer Go;
+      # govulncheck v1.1.4 is known to crash under much newer Go, which
+      # CI does not use). Dependabot cannot see `go run pkg@version`
+      # pins, so bump these deliberately, together with go.mod's Go
+      # version. govulncheck queries the Go vulnerability database, so
+      # this step needs network access to vuln.go.dev.
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
       # -race needs cgo/gcc, present on ubuntu-latest. -count=1 defeats
       # the test-result cache so CI always really runs the suite.
       - run: go test -race -count=1 ./...
+
+  # macOS + Homebrew formula. GitHub macOS runners have been cancelled
+  # before for this account, so: this job is deliberately NOT
+  # continue-on-error (a failure or cancellation must stay visible, not
+  # silently green), and it should NOT be added to branch protection as
+  # a required check until it has a track record of actually running.
+  # Whether to keep it if macOS runners keep cancelling is Samuel's call.
+  macos:
+    name: macOS + Homebrew formula
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      # The PR's server code, tested on macOS itself (the formula install
+      # below builds the formula's HEAD, i.e. main on GitHub — see note).
+      - name: Server tests (macOS)
+        working-directory: server
+        run: go vet ./... && go test -count=1 ./...
+      - name: Formula syntax
+        run: ruby -c Formula/agentic.rb
+      # Tap this checkout (two-argument form; the repo is not named
+      # homebrew-*) so the formula under test is the one in this commit.
+      # Caveat, stated plainly: the formula is HEAD-only and its `head`
+      # URL points at GitHub, so `brew install --HEAD` builds main's
+      # server code with this commit's formula. On a push to main those
+      # are the same code; on a PR the formula mechanics are tested but
+      # PR server changes are only covered by the macOS go test above.
+      - name: Tap this checkout and install --HEAD
+        run: |
+          brew tap maisie-the-cat/agentic "$GITHUB_WORKSPACE"
+          brew install --HEAD maisie-the-cat/agentic/agentic
+      - name: brew test + version smoke
+        run: |
+          brew test maisie-the-cat/agentic/agentic
+          agentic version
+      # Exercise the service stanza (launchd plist, log paths, bind):
+      # generate a token first (as the caveats instruct), start, poll the
+      # unauthenticated health endpoint, then always stop the service.
+      - name: brew services smoke test
+        run: |
+          agentic token > /dev/null
+          brew services start agentic
+          trap 'brew services stop agentic || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8471/api/v1/health; then
+              echo; echo "service healthy"; exit 0
+            fi
+            sleep 1
+          done
+          echo "service did not become healthy; logs:"
+          tail -n 50 "$(brew --prefix)/var/log/agentic.log" \
+                     "$(brew --prefix)/var/log/agentic-error.log" || true
+          exit 1
 
   android:
     name: Android
@@ -88,5 +159,50 @@ jobs:
           "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
       # One invocation: unit tests, lint, and the debug APK. lintDebug
       # can fail the build on lint errors — that is intentional.
-      - name: Test, lint and assemble debug APK
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
+      - name: Unit tests
+        run: ./gradlew --no-daemon testDebugUnitTest 2>&1 | tee /tmp/gradle-test.log; test ${PIPESTATUS[0]} -eq 0
+      - name: Lint
+        run: ./gradlew --no-daemon lintDebug
+      - name: Assemble debug APK
+        run: ./gradlew --no-daemon assembleDebug
+      - name: Surface test/lint failures
+        if: failure()
+        run: |
+          for f in $(find app/build -name 'TEST-*.xml' -o -name 'lint-results-debug.txt' 2>/dev/null | head -20); do
+            echo "::group::$f"; grep -E 'failure|error|Error:' "$f" | head -40 | while IFS= read -r line; do echo "::error::$line"; done; echo "::endgroup::"
+          done
+          grep -E 'FAILED|FAILURE|error:|e: file|Exception|AssertionError|expected|but was' /tmp/gradle-test.log 2>/dev/null | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+      # Release/R8 build, signed when keystore secrets exist (below).
+      # Signed release when the keystore secrets are configured
+      # (ANDROID_KEYSTORE_BASE64 / _PASSWORD / ANDROID_KEY_ALIAS /
+      # ANDROID_KEY_PASSWORD in repo Actions secrets). The keystore
+      # is decoded to a temp file outside the checkout and deleted
+      # afterwards; without the secrets this stays an unsigned R8
+      # build and says so.
+      - name: Assemble release APK (R8, signed if secrets present)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+            trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; release APK will be unsigned"
+          fi
+          ./gradlew --no-daemon assembleRelease
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "release APK: $APK"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)
+            "$APKSIGNER" verify --verbose --print-certs "$APK"
+          fi
+      # Instrumented tests: there is no androidTest source set yet, so
+      # this currently only proves the androidTest compile classpath
+      # resolves; it starts compiling real tests the moment any are
+      # added. It does not run them (no emulator in CI).
+      - name: Compile instrumented tests
+        run: ./gradlew --no-daemon compileDebugAndroidTestKotlin

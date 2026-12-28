@@ -1,5 +1,7 @@
 package com.agentic.inventory.ui.screens
 
+import com.agentic.inventory.ui.icons.AppIcons
+
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -21,11 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.AddAPhoto
-import androidx.compose.material.icons.filled.Handshake
-import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -103,12 +101,15 @@ fun ItemDetailScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> if (uri != null) uploadFrom(uri) }
 
-    var cameraUri by remember { mutableStateOf<Uri?>(null) }
+    // Saveable: rotating (or the system reclaiming the activity) while
+    // the camera app is in front must not lose where the photo went.
+    var cameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
     val cameraLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture()
     ) { success ->
-        val uri = cameraUri
+        val uri = cameraUriString?.let { Uri.parse(it) }
         if (success && uri != null) uploadFrom(uri)
+        cameraUriString = null
     }
 
     fun launchCamera() {
@@ -117,7 +118,7 @@ fun ItemDetailScreen(
         val uri = androidx.core.content.FileProvider.getUriForFile(
             context, context.packageName + ".fileprovider", file,
         )
-        cameraUri = uri
+        cameraUriString = uri.toString()
         cameraLauncher.launch(uri)
     }
     val item by viewModel.item(itemId).collectAsStateWithLifecycle()
@@ -127,7 +128,10 @@ fun ItemDetailScreen(
     var showDelete by rememberSaveable { mutableStateOf(false) }
     var showLend by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(itemId) { viewModel.refreshItem(itemId) }
+    LaunchedEffect(itemId) {
+        viewModel.clearMessage()
+        viewModel.refreshItem(itemId)
+    }
 
     Scaffold(
         topBar = {
@@ -139,11 +143,15 @@ fun ItemDetailScreen(
                     }
                 },
                 actions = {
+                    // No edit/delete for an item that is gone (deleted
+                    // on the server / another device).
+                    if (item != null) {
                     IconButton(onClick = { onEdit(itemId) }) {
                         Icon(Icons.Filled.Edit, contentDescription = "Edit item")
                     }
                     IconButton(onClick = { showDelete = true }) {
                         Icon(Icons.Filled.Delete, contentDescription = "Delete item")
+                    }
                     }
                 },
             )
@@ -288,7 +296,7 @@ fun ItemDetailScreen(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(1f).height(52.dp),
                 ) {
-                    Icon(Icons.Filled.AddAPhoto, contentDescription = null)
+                    Icon(AppIcons.AddAPhoto, contentDescription = null)
                     Spacer(Modifier.size(Spacing.sm))
                     Text("Add photo")
                 }
@@ -298,7 +306,7 @@ fun ItemDetailScreen(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(1f).height(52.dp),
                 ) {
-                    Icon(Icons.Filled.PhotoCamera, contentDescription = null)
+                    Icon(AppIcons.PhotoCamera, contentDescription = null)
                     Spacer(Modifier.size(Spacing.sm))
                     Text("Take photo")
                 }
@@ -356,7 +364,7 @@ fun ItemDetailScreen(
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth().height(52.dp),
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = null)
+                            Icon(AppIcons.KeyboardReturn, contentDescription = null)
                             Spacer(Modifier.size(Spacing.sm))
                             Text("Mark returned")
                         }
@@ -369,7 +377,7 @@ fun ItemDetailScreen(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                 ) {
-                    Icon(Icons.Filled.Handshake, contentDescription = null)
+                    Icon(AppIcons.Handshake, contentDescription = null)
                     Spacer(Modifier.size(Spacing.sm))
                     Text("Lend this out")
                 }

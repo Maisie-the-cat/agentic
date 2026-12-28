@@ -1,0 +1,87 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Weekly, so newly published queries run against unchanged code.
+  schedule:
+    - cron: "27 4 * * 1"
+
+# CodeQL needs to upload results to code scanning; everything else is
+# read-only. Kept in its own workflow so ci.yml stays contents: read.
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Go: manual, because go.mod is in server/, not the repo
+          # root where autobuild would look first.
+          - language: go
+            build-mode: manual
+          # Kotlin needs a real build (build-mode none analyses Java
+          # only, and this app has no Java sources), so the Android
+          # build below runs manually between init and analyze.
+          - language: java-kotlin
+            build-mode: manual
+    steps:
+      # Actions pinned to full commit SHAs, as in ci.yml.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.language == 'go'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          queries: security-extended
+      # --- manual build: go (mirrors ci.yml's server job)
+      - if: matrix.language == 'go'
+        name: Build Go server for CodeQL extraction
+        working-directory: server
+        run: go build ./...
+      # --- manual build, java-kotlin only (mirrors ci.yml's android job)
+      - if: matrix.language == 'java-kotlin'
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - if: matrix.language == 'java-kotlin'
+        name: Ensure Android SDK platform 35
+        working-directory: android
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+      - if: matrix.language == 'java-kotlin'
+        name: Build Android app for CodeQL extraction
+        working-directory: android
+        run: ./gradlew --no-daemon assembleDebug
+      # --- end manual build
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: "/language:${{ matrix.language }}"

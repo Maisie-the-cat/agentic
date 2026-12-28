@@ -45,13 +45,35 @@ class IsbnLookupTest {
             {"items":[{"volumeInfo":{"title":"Dune",
               "authors":["Frank Herbert"],"publisher":"Ace",
               "publishedDate":"2005-08-01",
-              "imageLinks":{"thumbnail":"http://books.example/cover.jpg"}}}]}
+              "imageLinks":{"thumbnail":"http://books.google.com/cover.jpg"}}}]}
             """.trimIndent()
         )
         assertEquals("Dune", meta?.title)
         assertEquals("Frank Herbert", meta?.author)
         assertEquals("2005", meta?.year)
-        assertEquals("https://books.example/cover.jpg", meta?.coverUrl)
+        assertEquals("https://books.google.com/cover.jpg", meta?.coverUrl)
+    }
+
+    @Test
+    fun `cover url allowlist rejects lan file and http`() {
+        assertTrue(IsbnLookup.isAllowedCoverUrl("https://covers.openlibrary.org/b/id/1-L.jpg"))
+        assertTrue(IsbnLookup.isAllowedCoverUrl("https://books.google.com/cover.jpg"))
+        assertEquals(false, IsbnLookup.isAllowedCoverUrl("http://covers.openlibrary.org/x.jpg"))
+        assertEquals(false, IsbnLookup.isAllowedCoverUrl("https://${testIp(192,168,1,10)}/x.jpg"))
+        assertEquals(false, IsbnLookup.isAllowedCoverUrl("https://${testIp(169,254,169,254)}/latest/meta-data"))
+        assertEquals(false, IsbnLookup.isAllowedCoverUrl("file:///etc/passwd"))
+        assertEquals(false, IsbnLookup.isAllowedCoverUrl("https://covers.openlibrary.org.evil.example/x.jpg"))
+        assertEquals(false, IsbnLookup.isAllowedMetadataUrl("https://evil.example/isbn.json"))
+    }
+
+    @Test
+    fun `google books drops non-allowlisted cover`() {
+        val meta = IsbnLookup.parseGoogleBooks(
+            """{"items":[{"volumeInfo":{"title":"Dune",
+              "imageLinks":{"thumbnail":"https://${testIp(192,168,1,5)}/cover.jpg"}}}]}"""
+        )
+        assertEquals("Dune", meta?.title)
+        assertNull(meta?.coverUrl)
     }
 
     @Test

@@ -7,6 +7,8 @@ Single-binary Go server (`server/`), SQLite storage, JSON over HTTP.
 ```sh
 agentic serve                     # 127.0.0.1:8471, loopback only
 agentic serve --addr 0.0.0.0:8471 # LAN opt-in (e.g. for the Android app)
+agentic serve --addr 0.0.0.0:8471 --mdns=false
+                                  # LAN without mDNS advertising
 agentic serve --data-dir DIR      # default: ~/.local/share/agentic (Linux),
                                   # ~/Library/Application Support/agentic (macOS)
 agentic token                     # generate/rotate API token (printed once)
@@ -23,9 +25,41 @@ SHA-256 hash is stored. `agentic token` rotates it and immediately
 invalidates the previous token. `AGENTIC_TOKEN` in the environment
 overrides the stored token while set.
 `agentic backup` refuses to overwrite an existing destination file.
+`agentic restore` requires the server stopped; the backup is staged
+and validated (SQLite integrity + schema) before anything is moved.
+If the data directory already contains a database it refuses unless
+`--force` is given, in which case the previous data directory is
+renamed aside to `<data-dir>.pre-restore-<YYYYMMDD-HHMMSS>` (never
+deleted). The API token from the backup applies after restore.
 `AGENTIC_ADDR` and `AGENTIC_DATA_DIR` set the defaults that
 `--addr`/`--data-dir` override. Binding a non-loopback address or
 setting a short `AGENTIC_TOKEN` (<16 chars) logs a warning.
+
+### Local-network discovery (mDNS/DNS-SD)
+
+When bound to a non-loopback address, the server advertises
+`_agentic._tcp` over mDNS (RFC 6762/6763) so clients on the same
+network can find it without knowing its IP. The loopback-only
+default never advertises, and neither does a hostname bind that
+resolves to loopback: auto is decided from the address actually
+bound, not the configured string. `--mdns` forces advertising on and
+`--mdns=false` forces it off (`AGENTIC_MDNS` likewise; unset means
+auto as just described). `--mdns-name NAME` / `AGENTIC_MDNS_NAME`
+sets the instance name (default `agentic on <hostname>`).
+
+Records published: PTR `_agentic._tcp.local` → instance, SRV
+(instance → `agentic-<hostname>.local:<port>`), TXT
+(`txtvers=1`, `proto=http`, `path=/api/v1`, `version=<version>`),
+and A records for the published IPv4 addresses (the bound address,
+or the machine's LAN addresses for a wildcard bind). No token or
+inventory data is ever advertised; discovery only saves typing the
+address, and authentication is unchanged. Advertising is
+IPv4-only, implemented on Linux and macOS, and best-effort: if the
+multicast socket cannot be opened or announced, the server logs a
+warning and serves on. A specific IPv6-only bind publishes nothing
+(there is no IPv4 address clients could use). On shutdown a TTL-0
+goodbye is sent so clients drop the service promptly. The Android
+app discovers via NSD (`NsdManager`) on its setup screen.
 
 > The token is the only authentication and traffic is plain HTTP. Only expose
 > the server on a network you trust (home LAN, Tailscale, …), never directly
@@ -45,11 +79,58 @@ Errors are JSON with a stable machine-readable code:
 {"error": {"code": "validation", "message": "title is required"}}
 ```
 
-Codes: `unauthorized` (401), `not_found` (404), `validation` / `bad_json`
-(400), `conflict` (409), `too_large` (413), `unsupported_media` (415),
-`method_not_allowed` (405, with `Allow`), `rate_limited` (429, after 30
-failed auth attempts from one IP within a minute; see `Retry-After`),
-`internal` (500). No CORS headers are sent (native client, not a browser).
+| HTTP | `code` | When |
+|---|---|---|
+| 400 | `validation` | Field/query validation failed (message says which) |
+| 400 | `bad_json` | Malformed JSON, unknown field, or more than one JSON value |
+| 401 | `unauthorized` | Missing/invalid bearer token (`WWW-Authenticate` header set) |
+| 404 | `not_found` | Unknown route, or no such resource (a non-numeric/non-positive `{id}` is also 404, not 400) |
+| 405 | `method_not_allowed` | Right path, wrong method (`Allow` header lists the valid ones) |
+| 409 | `conflict` | Duplicate category name, category/location in use, already on loan, loan already returned, photo limit reached |
+| 413 | `too_large` | Body over its cap (1 MiB JSON, 128 KiB crash report, 32 MiB import, 10 MiB photo) or photo dimensions over the limit |
+| 415 | `unsupported_media` | Photo is not a valid JPEG/PNG/GIF/WebP |
+| 429 | `rate_limited` | Auth limiter tripped (below), or crash-report upload limit; `Retry-After` says how long to wait |
+| 500 | `internal` | Server error; details are logged, not returned |
+
+(`GET /health` is the exception: 503 with `{"status":"error",...}`,
+not the error envelope, when the database is unreachable.)
+
+**Auth rate limiting.** Only *failed* authentication attempts count:
+30 failures from one source IP within a sliding 60-second window
+trips the limiter, after which every request from that IP — even one
+with the correct token — gets 429 until old failures age out of the
+window. A successful authentication clears that IP's failure history,
+so normal use never trips it. The IP is the TCP peer address by default. Behind a reverse proxy,
+pass `--trusted-proxies <CIDRs>` (or `AGENTIC_TRUSTED_PROXIES`) naming
+only your proxy addresses; then `X-Forwarded-For` is walked
+right-to-left past trusted hops to find the client. Without it,
+`X-Forwarded-For` is ignored and proxied clients share one bucket.
+Never list a network you do not control — a client that can spoof
+the header could evade the limiter. `GET /health`
+is exempt.
+
+**Strict JSON.** Request bodies must contain exactly one JSON value,
+and unknown fields are rejected with 400 `bad_json` rather than
+silently ignored — a misspelled field name is an error, not a no-op.
+Send only the fields documented for each endpoint. (This includes
+import: send back an export document as-is.)
+
+**Idempotency.** `POST` creates (items, categories, locations, tags,
+loans, photo upload, import) accept an `Idempotency-Key` header.
+(Crash-report upload instead de-duplicates on its
+`client_report_id` field; see below.)
+Send a UUID per logical operation and reuse it verbatim on retry:
+a replay returns the original response with
+`Idempotency-Replayed: true` instead of creating a duplicate.
+The same key with a different body is 409 `idempotency_conflict`.
+Keys are retained 7 days and cleared by import.
+
+Category and tag names are unique under Unicode simple case-folding
+(`Éclair` and `éclair` collide). Photo uploads have EXIF/XMP/comment
+metadata stripped before storage, so stored bytes may differ from
+the uploaded file.
+
+No CORS headers are sent (native client, not a browser).
 JSON/CSV responses are gzipped when the client sends
 `Accept-Encoding: gzip`. Every response carries `X-Request-Id`.
 
@@ -59,7 +140,7 @@ Base URL below: `http://127.0.0.1:8471/api/v1`. Examples assume
 ## Health
 
 ```
-GET /health            → 200 {"status":"ok","version":"dev"}   (no auth)
+GET /health            → 200 {"status":"ok"}   (no auth, no version)
                       → 503 {"status":"error",...} if the DB is unreachable
 ```
 
@@ -126,10 +207,21 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   http://127.0.0.1:8471/api/v1/items
 ```
 
-Validation: title required (≤500 chars); other strings length-capped;
-`rating` integer 0–5; `purchase_price_cents` ≥ 0; `purchase_date` `YYYY-MM-DD` or
-RFC 3339; `category_id`/`location_id` must exist; ≤50 tags of ≤100 chars.
-JSON bodies are capped at 1 MB.
+Validation (lengths are in characters/runes, after trimming
+whitespace; exceeding any cap is 400 `validation`):
+
+| Field | Cap |
+|---|---|
+| `title` (required), `creator`, `purchase_source` | 500 |
+| `format`, `platform`, `condition` | 200 |
+| `barcode`, `isbn` | 100 |
+| `notes` | 10000 |
+| `tags` | ≤50 tags, each 1–100 |
+
+`rating` integer 0–5 (or null); `purchase_price_cents` 0–100,000,000,000 (or null);
+`purchase_date` `YYYY-MM-DD` or RFC 3339 (or empty);
+`category_id`/`location_id` must exist if given. JSON bodies are
+capped at 1 MiB (413 `too_large` over that).
 
 ### Photos
 
@@ -140,7 +232,7 @@ DELETE /photos/{id}         → 204
 ```
 
 JPEG/PNG/GIF/WebP only (checked by decoding the image header, not the
-filename), 10 MB max, at most 100 photos per item, dimensions at most
+filename), 10 MiB max, at most 100 photos per item, dimensions at most
 20000px per side / 60 megapixels. Files live under `<data-dir>/photos/`.
 `GET /photos/{id}` sends an `ETag` and
 `Cache-Control: private, max-age=31536000, immutable` (photo content
@@ -156,8 +248,9 @@ curl -H "Authorization: Bearer $TOKEN" -F file=@cover.jpg \
 ## Categories
 
 Seeded on first run only: Books, DVDs, Games, Music, Other (deleting
-them all does not bring them back). `color` must be empty or a hex
-colour (`#rgb`, `#rrggbb` or `#aarrggbb`).
+them all does not bring them back). `name` required, ≤200 chars;
+`icon` ≤100 chars; `color` must be empty or a hex colour (`#rgb`,
+`#rrggbb` or `#aarrggbb`).
 
 ```
 GET    /categories        → 200 [{"id":1,"name":"Books","icon":"book","color":"#4e79a7","created_at":"..."}]
@@ -169,7 +262,8 @@ DELETE /categories/{id}?force=true → 204, clearing category_id on those items
 
 ## Locations
 
-Locations may nest via `parent_id` (cycles are rejected).
+Locations may nest via `parent_id` (cycles are rejected). `name`
+required, ≤200 chars; `notes` ≤2000 chars.
 
 ```
 GET    /locations         → 200 [{"id":1,"name":"Shelf A","parent_id":null,"notes":""}]
@@ -187,7 +281,8 @@ POST   /tags        {"name":"sci-fi"} → 201, or 200 with the existing tag
 DELETE /tags/{id}   → 204 (also removes it from all items)
 ```
 
-Tags are normally managed through item create/update (`"tags": [...]`).
+Tag `name` is 1–100 chars. Tags are normally managed through item
+create/update (`"tags": [...]`).
 
 ## Loans
 
@@ -200,6 +295,8 @@ GET  /loans?active=true   → only unreturned; active=false → only returned
 GET  /loans?limit=100&offset=0 → optional pagination (limit max 1000)
 ```
 
+`borrower` is required, ≤200 chars; `notes` ≤2000 chars; `due_at`
+is `YYYY-MM-DD` or RFC 3339 (or empty/null).
 Loan object: `{"id","item_id","item_title","borrower","loaned_at",
 "due_at","returned_at","notes"}` (`item_title` always present;
 `due_at`/`returned_at` nullable; an empty `due_at` is stored as null).
@@ -237,15 +334,121 @@ JSON format (`version: 1`):
 }
 ```
 
-Import bodies are capped at 32 MB. The whole document is validated
+CSV columns, in order (header row included; `category`/`location`
+are names, not IDs; `purchase_price_cents`/`rating` are empty when
+null; `tags` are joined with `;`; no photo or loan data):
+
+```
+id,title,creator,category,format,platform,condition,location,barcode,isbn,purchase_price_cents,purchase_date,purchase_source,rating,tags,notes,created_at,updated_at
+```
+
+Downloads carry `Content-Disposition: attachment` with filename
+`agentic-export.json` or `agentic-items.csv`. An unknown `format`
+is 400 `validation`. CSV cells starting with `=`, `+`, `-`, `@`, tab
+or carriage return are prefixed with a single quote so spreadsheets
+cannot execute them as formulas.
+
+> **Warning — import deletes your photos.** Photo files are not
+> embedded in JSON, so import clears all photo records **and deletes
+> the photo files from disk**, and ignores the `photos` field. Take
+> an `agentic backup file.tar.gz` first if you want them back.
+
+Import bodies are capped at 32 MiB. The whole document is validated
 before anything changes (duplicate IDs/names, dangling references,
-location cycles, more than one active loan per item, field lengths);
-an invalid import is a 400 and leaves existing data untouched. Import
-is transactional and **replaces** categories, locations, tags
-(including tags no item uses), items and loans, preserving IDs.
-Photo *files* are not embedded in JSON, so import clears photo
-records **and deletes the photo files** and ignores the `photos`
-field — use `agentic backup file.tar.gz` for a complete copy
-including photos. The API token is not part of export/import.
-CSV export prefixes cells starting with `=`, `+`, `-` or `@` with a
-single quote so spreadsheets cannot execute them as formulas.
+location cycles, more than one active loan per item, the same field
+length caps as the individual endpoints, at most 100000 rows in each
+of categories/locations/tags/items/loans); an invalid import is a
+400 `validation` and leaves existing data untouched. Import is
+transactional and **replaces** categories, locations, tags
+(including tags no item uses), items and loans, preserving IDs
+(an ID of 0/absent gets a fresh ID). The API token is not part of
+export/import. On success:
+
+```
+POST /import → 200 {
+  "imported": {"categories": 5, "locations": 3, "tags": 12,
+               "items": 42, "loans": 4},
+  "note": "photo files are not part of JSON import; existing photo records and files were cleared"
+}
+```
+
+## Crash reports (opt-in, local only)
+
+A dedicated reports section for opt-in crash reporting from the
+Android client. Reporting is **off by default** in the app; when
+the user turns it on, reports queued on the phone upload to this
+server — the user's own machine — and nowhere else. There is no
+third-party crash service and no telemetry. All four endpoints
+require the bearer token like everything else.
+
+```
+POST   /crash-reports        → 201 report (200 if client_report_id already stored)
+GET    /crash-reports?limit=50&offset=0
+                             → 200 {"crash_reports": [summaries], "total": N}
+GET    /crash-reports/{id}   → 200 report (with stack_trace) | 404
+DELETE /crash-reports/{id}   → 204 | 404
+```
+
+Create body (strict JSON; only `occurred_at` and `stack_trace`
+are required):
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"client_report_id":"11111111-2222-3333-4444-555555555555",
+       "occurred_at":"2026-12-28T10:15:00Z","app_version":"0.1.0",
+       "android_version":"Android 15 (SDK 35)","device_model":"Pixel 8",
+       "exception_type":"java.lang.IllegalStateException",
+       "stack_trace":"java.lang.IllegalStateException: boom\n\tat ..."}' \
+  http://127.0.0.1:8471/api/v1/crash-reports
+```
+
+Report object: `{"id","client_report_id","occurred_at",
+"created_at","app_version","android_version","device_model",
+"exception_type","stack_trace"}`. `occurred_at` is the client's
+crash time (RFC 3339, normalised to UTC; more than 24 hours in
+the future or before 2020 is 400 `validation`); `created_at` is
+the server receipt time. List summaries omit `stack_trace` so a
+page never ships hundreds of traces; `limit` defaults to 50 and
+is clamped to 500, `offset` defaults to 0. Newest first.
+
+Limits and privacy:
+
+- Body capped at 128 KiB (413 `too_large`); `stack_trace` at
+  32768 characters; `app_version`/`android_version` at 100,
+  `device_model`/`exception_type` at 200 (400 `validation`).
+- Uploads are rate-limited per source IP to 30 stored reports
+  per hour (authenticated requests only; invalid uploads and
+  replays of an already-stored `client_report_id` do not count):
+  429 `rate_limited` with `Retry-After` in seconds. The client
+  keeps its queue and retries on a later launch.
+- `client_report_id` (optional, ≤64 chars of letters/digits/
+  `-`/`_`) is a random per-report id the client generates so a
+  retried upload after a lost response returns the original
+  report with 200 instead of duplicating it. It identifies the
+  report, not the user or device.
+- **Scrubbing, defence in depth.** The client scrubs before
+  queueing and the server scrubs again before storage, redacting
+  recognised credential shapes even if a client sends one:
+  `Authorization`/`Bearer` values, `token=`/
+  `password:`/`api_key=`-style fields (including camelCase
+  keys such as `authToken`/`userPassword`, multiword
+  passphrase values, JSON-style fields and URL query
+  parameters), credentials embedded in URLs
+  (`scheme://user:pass@host`), home-directory paths
+  (`/home/<user>/`, `/Users/<user>/`, `C:\Users\<user>\`),
+  Android shared-storage paths, email addresses, JWTs and long
+  hex strings (the token shape) are replaced with `[redacted]`.
+  Scrubbing is pattern-based and cannot be perfect — an error
+  message embedding personal data in some other shape can still
+  get through — which is why reporting is opt-in and reports are
+  deletable. Control characters are stripped.
+- **Retention.** At most the newest 500 reports are kept, and
+  reports older than 90 days (by receipt time) are pruned.
+  Pruning is opportunistic — on report create, list and get —
+  not a background job, so a report can outlive 90 days if nobody
+  touches these endpoints, but it is deleted on next access.
+- Crash reports are **not** part of export/import: an inventory
+  export never carries them, and an import neither deletes nor
+  resurrects them. They are in the database (schema v3 table
+  `crash_reports`), so a database backup includes them; delete
+  reports first if you do not want them in a backup you share.
