@@ -171,7 +171,7 @@ jobs:
           for f in $(find app/build -name 'TEST-*.xml' -o -name 'lint-results-debug.txt' 2>/dev/null | head -20); do
             echo "::group::$f"; grep -E 'failure|error|Error:' "$f" | head -40 | while IFS= read -r line; do echo "::error::$line"; done; echo "::endgroup::"
           done
-          tail -n 80 /tmp/gradle-test.log 2>/dev/null | while IFS= read -r line; do echo "::error::$line"; done
+          grep -E 'FAILED|FAILURE|error:|e: file|Exception|AssertionError|expected|but was' /tmp/gradle-test.log 2>/dev/null | head -40 | while IFS= read -r line; do echo "::error::$line"; done
       # Release/R8 build. There is no signing config, so this produces
       # an unsigned APK: it proves R8 minification + resource shrinking
       # (and lintVitalRelease) succeed, not that a shippable signed APK
