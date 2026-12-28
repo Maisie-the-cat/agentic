@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.agentic.inventory.ui.components.SectionTitle
 import com.agentic.inventory.ui.theme.Spacing
+import com.agentic.inventory.data.api.EXAMPLE_SERVER_IP
 import com.agentic.inventory.data.api.normaliseBaseUrl
 import com.agentic.inventory.security.AppLockAuth
 import com.agentic.inventory.security.AppLockAvailability
@@ -139,6 +140,9 @@ fun SettingsScreen(
             },
             onError = { error ->
                 appLockBusy = false
+                // Enrolment may have changed under the prompt;
+                // refresh so the explanation below is current.
+                appLockAvailability = AppLockAuth.availability(context)
                 appLockMessage = "$error App lock stays off."
             },
         )
@@ -189,11 +193,11 @@ fun SettingsScreen(
                 value = url,
                 onValueChange = { url = it },
                 label = { Text("Server IP address") },
-                placeholder = { Text("192.168.1.10") },
+                placeholder = { Text(EXAMPLE_SERVER_IP) },
                 singleLine = true,
                 isError = !urlValid,
                 supportingText = if (!urlValid) {
-                    { Text("Enter an IP like 192.168.1.10 (port 8471 assumed), or a full address") }
+                    { Text("Enter an IP like $EXAMPLE_SERVER_IP (port 8471 assumed), or a full address") }
                 } else {
                     null
                 },

@@ -2,6 +2,8 @@
 package com.agentic.inventory
 
 import com.agentic.inventory.crash.CrashReportClient
+import com.agentic.inventory.crash.CrashReportDto
+import com.agentic.inventory.crash.CrashReportUploadDto
 import com.agentic.inventory.crash.CrashReporter
 import com.agentic.inventory.crash.CrashScrubber
 import java.nio.file.Files
@@ -18,7 +20,7 @@ class CrashScrubberTest {
         val secretToken = "a1".repeat(24) // 48 hex, token-shaped
         val stack = listOf(
             "java.io.IOException: failed for Authorization: Bearer $secretToken",
-            "url http://samuel:hunter2pass@192.168.1.10:8471/api/v1/items?token=abc123secret&x=1",
+            "url http://samuel:hunter2pass@${testIp(192,168,1,10)}:8471/api/v1/items?token=abc123secret&x=1",
             """body {"token": "jsonsecret", "password": "jsonpass", "title": "Dune"}""",
             "config token=kvsecret password: colonpass api_key=keysecret",
             "at /home/samuel/projects/agentic/Main.kt:10 and /Users/samuel/dev/Main.kt:11",
@@ -43,7 +45,7 @@ class CrashScrubberTest {
         }
         // Diagnostics survive scrubbing.
         for (kept in listOf(
-            "MainActivity.kt:42", "192.168.1.10:8471", "Dune",
+            "MainActivity.kt:42", "${testIp(192,168,1,10)}:8471", "Dune",
             "[redacted]", "[redacted-email]",
         )) {
             assertTrue("scrubbed text lost $kept:\n$scrubbed", kept in scrubbed)
@@ -115,13 +117,143 @@ class CrashScrubberTest {
             assertFalse("queuedsecret" in pending[0].report.stackTrace)
             assertTrue("[redacted]" in pending[0].report.stackTrace)
 
-            val result = reporter.uploadQueued(enabled = false)
+            val result = reporter.uploadQueued { false }
             assertEquals(0, result.uploaded)
             assertEquals(1, result.remaining)
             assertEquals(1, reporter.pendingCount())
 
             assertEquals(1, reporter.clearQueued())
             assertEquals(0, reporter.pendingCount())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `scrubs camelCase keys and multiword values`() {
+        val text = listOf(
+            "{\"accessToken\":\"camel secret words\"," +
+                "\"clientSecret\":\"shh secret\"," +
+                "\"apiKey\":\"key secret\",\"title\":\"Dune\"}",
+            "password: correct horse battery staple",
+            "api key = spaced key value",
+            "'authToken': 'single quoted secret'",
+            "refreshToken=refreshvalue&x=1",
+        ).joinToString("\n")
+
+        val scrubbed = CrashScrubber.scrub(text)
+
+        for (leaked in listOf(
+            "camel secret", "shh secret", "key secret",
+            "correct horse", "battery staple", "spaced key value",
+            "single quoted", "refreshvalue",
+        )) {
+            assertFalse("scrubbed text leaks $leaked:\n$scrubbed", leaked in scrubbed)
+        }
+        for (kept in listOf("Dune", "x=1", "[redacted]")) {
+            assertTrue("scrubbed text lost $kept:\n$scrubbed", kept in scrubbed)
+        }
+    }
+
+    /** Fake upload client: no network, identity/opt-in scriptable. */
+    private class FakeCrashClient(
+        var identity: String?,
+        private val onUpload: () -> Unit = {},
+    ) : CrashReportClient({
+        throw AssertionError("settings must not be read by the fake")
+    }) {
+        var uploads = 0
+        val expectedBases = mutableListOf<String?>()
+
+        override suspend fun serverIdentity(): String? = identity
+
+        override suspend fun upload(
+            report: CrashReportUploadDto,
+            expectedBase: String?,
+        ): CrashReportDto {
+            uploads++
+            expectedBases.add(expectedBase)
+            onUpload()
+            return CrashReportDto(id = uploads.toLong())
+        }
+    }
+
+    private fun reporterWith(client: CrashReportClient, dir: java.io.File) =
+        CrashReporter(
+            queueDir = dir,
+            client = client,
+            appVersion = { "0.1.0" },
+            androidVersion = { "Android 15 (SDK 35)" },
+            deviceModel = { "Pixel 8" },
+        )
+
+    @Test
+    fun `upload stops when opt-in is turned off mid-run`() = runTest {
+        val dir = Files.createTempDirectory("crash-queue").toFile()
+        try {
+            var enabled = true
+            val client = FakeCrashClient(identity = "http://server/api/v1/") {
+                enabled = false
+            }
+            val reporter = reporterWith(client, dir)
+            reporter.enqueue(Thread.currentThread(), IllegalStateException("one"))
+            reporter.enqueue(Thread.currentThread(), IllegalStateException("two"))
+
+            val result = reporter.uploadQueued { enabled }
+
+            assertEquals(1, result.uploaded)
+            assertEquals(1, client.uploads)
+            assertEquals(1, result.remaining)
+            assertTrue(result.error!!.contains("turned off"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `upload stops when the server changes mid-run`() = runTest {
+        val dir = Files.createTempDirectory("crash-queue").toFile()
+        try {
+            lateinit var client: FakeCrashClient
+            client = FakeCrashClient(identity = "http://one/api/v1/") {
+                client.identity = "http://two/api/v1/"
+            }
+            val reporter = reporterWith(client, dir)
+            reporter.enqueue(Thread.currentThread(), IllegalStateException("one"))
+            reporter.enqueue(Thread.currentThread(), IllegalStateException("two"))
+
+            val result = reporter.uploadQueued { true }
+
+            assertEquals(1, result.uploaded)
+            assertEquals(1, client.uploads)
+            assertEquals(listOf("http://one/api/v1/"), client.expectedBases)
+            assertEquals(1, result.remaining)
+            assertTrue(result.error!!.contains("server changed"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `fresh queue tmp is not pruned but stale tmp is`() = runTest {
+        val dir = Files.createTempDirectory("crash-queue").toFile()
+        try {
+            val reporter = reporterWith(
+                FakeCrashClient(identity = null), dir,
+            )
+            val fresh = java.io.File(dir, "123-fresh.json.tmp")
+            fresh.writeText("{}")
+            val stale = java.io.File(dir, "124-stale.json.tmp")
+            stale.writeText("{}")
+            stale.setLastModified(
+                System.currentTimeMillis() -
+                    CrashReporter.TMP_MAX_AGE_MS - 60_000,
+            )
+
+            reporter.pendingCount()
+
+            assertTrue("in-flight tmp must survive pruning", fresh.exists())
+            assertFalse("orphaned tmp must be pruned", stale.exists())
         } finally {
             dir.deleteRecursively()
         }

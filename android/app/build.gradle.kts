@@ -94,6 +94,9 @@ dependencies {
     // fallback). The library's manifest declares USE_BIOMETRIC, so the
     // app manifest needs no extra permission entry.
     implementation(libs.androidx.biometric)
+    // Theme.AppCompat parent for the pre-API-28 biometric dialog
+    // (res/values/themes.xml); no AppCompatActivity is used.
+    implementation(libs.androidx.appcompat)
 
     // Retrofit + OkHttp + kotlinx.serialization: small, well-maintained, and
     // the converter shares the same Json config as the DTOs/tests. (Ktor was

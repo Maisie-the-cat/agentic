@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.fragment.app.FragmentActivity
@@ -182,9 +183,11 @@ class InventoryApplication : Application() {
         appScope.launch {
             runCatching {
                 if (settingsRepository.current().isConfigured) {
-                    crashReporter.uploadQueued(
+                    // Lambda, not a sampled Boolean: the opt-in is
+                    // re-checked before every queued report.
+                    crashReporter.uploadQueued {
                         settingsRepository.crashReportingEnabledNow()
-                    )
+                    }
                 }
             }
         }
@@ -239,8 +242,8 @@ class MainActivity : FragmentActivity() {
                         CircularProgressIndicator()
                     }
                 } else {
-                    AppLockGate(app.container, lockSettings, this@MainActivity) {
-                        InventoryApp(app.container, current)
+                    AppLockGate(app.container, lockSettings, this@MainActivity) { locked ->
+                        InventoryApp(app.container, current, locked)
                     }
                 }
             }
@@ -261,12 +264,53 @@ private fun AppLockGate(
     container: AppContainer,
     lockSettings: AppLockSettings,
     activity: FragmentActivity,
-    content: @Composable () -> Unit,
+    content: @Composable (locked: Boolean) -> Unit,
 ) {
     val session = container.appLockSession
     val unlocked by session.unlocked.collectAsStateWithLifecycle()
     val lockError by session.error.collectAsStateWithLifecycle()
     val locked = lockSettings.enabled && !unlocked
+
+    // Availability is re-checked, not sampled once when the lock
+    // engages: enrolment can be removed (or added) while the lock
+    // screen is up — the user cancels the prompt, goes to Android
+    // Settings, changes the screen lock and returns. A stale
+    // AVAILABLE would leave them facing a prompt that can only
+    // error, with no Continue; a stale unavailable would offer
+    // Continue after they just enrolled. Rechecked on foreground,
+    // on resume, before every prompt and after every prompt error.
+    var availability by remember {
+        mutableStateOf(
+            if (locked) AppLockAuth.availability(activity)
+            else AppLockAvailability.AVAILABLE
+        )
+    }
+    var promptFailedToShow by remember { mutableStateOf(false) }
+    var promptErrored by remember { mutableStateOf(false) }
+
+    fun refreshAvailability() {
+        if (!locked) return
+        val fresh = AppLockAuth.availability(activity)
+        // A lockout after failed attempts can report as
+        // temporarily unavailable; that must not turn into the
+        // Continue bypass in the same lock episode. The user
+        // waits, or uses the device credential in the prompt.
+        if (promptErrored &&
+            fresh == AppLockAvailability.TEMPORARILY_UNAVAILABLE &&
+            availability == AppLockAvailability.AVAILABLE
+        ) {
+            return
+        }
+        availability = fresh
+    }
+
+    LaunchedEffect(locked) {
+        if (locked) {
+            promptFailedToShow = false
+            promptErrored = false
+            availability = AppLockAuth.availability(activity)
+        }
+    }
 
     // Background/foreground timing. Rotation also stops/starts the
     // activity; isChangingConfigurations keeps that from counting as
@@ -276,17 +320,20 @@ private fun AppLockGate(
     // is no unlocked session to time out, and enabling the lock only
     // persists after a successful prompt.
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, lockSettings) {
+    DisposableEffect(lifecycleOwner, lockSettings, locked) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP ->
                     if (!activity.isChangingConfigurations) {
                         session.onBackground(SystemClock.elapsedRealtime())
                     }
-                Lifecycle.Event.ON_START ->
+                Lifecycle.Event.ON_START -> {
                     session.onForeground(
                         lockSettings, SystemClock.elapsedRealtime(),
                     )
+                    refreshAvailability()
+                }
+                Lifecycle.Event.ON_RESUME -> refreshAvailability()
                 else -> Unit
             }
         }
@@ -306,16 +353,19 @@ private fun AppLockGate(
         }
     }
 
-    // Re-checked each time the gate locks: enrolment may have been
-    // added/removed since the last episode.
-    val availability = remember(locked) {
-        if (locked) AppLockAuth.availability(activity)
-        else AppLockAvailability.AVAILABLE
-    }
-    var promptFailedToShow by remember(locked) { mutableStateOf(false) }
-
     fun prompt() {
         if (session.promptInFlight) return
+        // Recheck before prompting: if enrolment was removed
+        // since the lock engaged, show Continue instead of a
+        // prompt that can only fail.
+        val fresh = AppLockAuth.availability(activity)
+        if (fresh != AppLockAvailability.AVAILABLE &&
+            !(promptErrored &&
+                fresh == AppLockAvailability.TEMPORARILY_UNAVAILABLE)
+        ) {
+            availability = fresh
+            return
+        }
         session.promptInFlight = true
         session.setError(null)
         val shown = AppLockAuth.authenticate(
@@ -328,7 +378,12 @@ private fun AppLockGate(
             },
             onError = { message ->
                 session.promptInFlight = false
+                promptErrored = true
                 session.setError(message)
+                // Enrolment may have been removed under us; if
+                // authentication is now impossible, the lock
+                // screen switches to explain + Continue.
+                refreshAvailability()
             },
         )
         if (!shown) {
@@ -340,10 +395,17 @@ private fun AppLockGate(
     // Prompt once automatically when the lock engages; if the user
     // cancels or it errors, stay locked with an Unlock button rather
     // than re-prompting in a loop.
-    LaunchedEffect(locked) {
+    LaunchedEffect(locked, availability) {
         if (locked && availability == AppLockAvailability.AVAILABLE) {
             prompt()
         }
+    }
+
+    // Back while locked must not navigate the inventory underneath
+    // (it stays composed) or pop the scan screen etc. Background
+    // the task instead, like a system lock screen.
+    BackHandler(enabled = locked) {
+        activity.moveTaskToBack(true)
     }
 
     // The inventory stays composed under an opaque lock screen, so
@@ -375,7 +437,7 @@ private fun AppLockGate(
                     }
                 )
         ) {
-            content()
+            content(locked)
         }
         if (locked) {
             AppLockScreen(
@@ -415,7 +477,11 @@ private object Routes {
 }
 
 @Composable
-private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
+private fun InventoryApp(
+    container: AppContainer,
+    settings: ServerSettings,
+    appLockLocked: Boolean,
+) {
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
@@ -571,6 +637,12 @@ private fun InventoryApp(container: AppContainer, settings: ServerSettings) {
                     factory = container.factory { ScanViewModel(it.repository) },
                 )
                 ScanScreen(
+                    // Camera must stop while the app lock is up:
+                    // the inventory stays composed under the lock
+                    // screen, so without this the preview/analyser
+                    // would keep running (and could navigate on a
+                    // scanned code) behind it.
+                    active = !appLockLocked,
                     viewModel = scanVm,
                     onBack = { navController.popBackStack() },
                     onExistingItem = { id ->

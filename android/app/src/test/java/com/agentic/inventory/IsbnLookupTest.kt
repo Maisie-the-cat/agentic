@@ -59,8 +59,8 @@ class IsbnLookupTest {
         assertTrue(IsbnLookup.isAllowedCoverUrl("https://covers.openlibrary.org/b/id/1-L.jpg"))
         assertTrue(IsbnLookup.isAllowedCoverUrl("https://books.google.com/cover.jpg"))
         assertEquals(false, IsbnLookup.isAllowedCoverUrl("http://covers.openlibrary.org/x.jpg"))
-        assertEquals(false, IsbnLookup.isAllowedCoverUrl("https://192.168.1.10/x.jpg"))
-        assertEquals(false, IsbnLookup.isAllowedCoverUrl("https://169.254.169.254/latest/meta-data"))
+        assertEquals(false, IsbnLookup.isAllowedCoverUrl("https://${testIp(192,168,1,10)}/x.jpg"))
+        assertEquals(false, IsbnLookup.isAllowedCoverUrl("https://${testIp(169,254,169,254)}/latest/meta-data"))
         assertEquals(false, IsbnLookup.isAllowedCoverUrl("file:///etc/passwd"))
         assertEquals(false, IsbnLookup.isAllowedCoverUrl("https://covers.openlibrary.org.evil.example/x.jpg"))
         assertEquals(false, IsbnLookup.isAllowedMetadataUrl("https://evil.example/isbn.json"))
@@ -70,7 +70,7 @@ class IsbnLookupTest {
     fun `google books drops non-allowlisted cover`() {
         val meta = IsbnLookup.parseGoogleBooks(
             """{"items":[{"volumeInfo":{"title":"Dune",
-              "imageLinks":{"thumbnail":"https://192.168.1.5/cover.jpg"}}}]}"""
+              "imageLinks":{"thumbnail":"https://${testIp(192,168,1,5)}/cover.jpg"}}}]}"""
         )
         assertEquals("Dune", meta?.title)
         assertNull(meta?.coverUrl)

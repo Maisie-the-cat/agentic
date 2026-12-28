@@ -66,41 +66,41 @@ class ApiProviderIsolationTest {
     @Test
     fun `testing candidate settings does not pollute live credentials`() {
         val provider = ApiProvider {
-            ServerSettings("http://192.168.1.10:8471", "live-token")
+            ServerSettings("http://${testIp(192,168,1,10)}:8471", "live-token")
         }
-        provider.apiFor(ServerSettings("http://192.168.1.10:8471", "live-token"))
+        provider.apiFor(ServerSettings("http://${testIp(192,168,1,10)}:8471", "live-token"))
         assertEquals("live-token", provider.currentToken)
         assertTrue(
-            provider.isOwnPhotoUrl("http://192.168.1.10:8471/api/v1/photos/3")
+            provider.isOwnPhotoUrl("http://${testIp(192,168,1,10)}:8471/api/v1/photos/3")
         )
         assertEquals(
             "Bearer live-token",
-            provider.photoAuthHeader("http://192.168.1.10:8471/api/v1/photos/3"),
+            provider.photoAuthHeader("http://${testIp(192,168,1,10)}:8471/api/v1/photos/3"),
         )
         // Token never attaches to another host or path.
-        assertNull(provider.photoAuthHeader("http://192.168.1.99:8471/api/v1/photos/3"))
+        assertNull(provider.photoAuthHeader("http://${testIp(192,168,1,99)}:8471/api/v1/photos/3"))
         assertNull(provider.photoAuthHeader("https://example.com/api/v1/photos/3"))
-        assertNull(provider.photoAuthHeader("http://192.168.1.10:8471/api/v1/items"))
+        assertNull(provider.photoAuthHeader("http://${testIp(192,168,1,10)}:8471/api/v1/items"))
 
         // Isolated test of a different server/token: live state intact.
-        provider.isolatedApiFor(ServerSettings("http://10.0.0.5:8471", "candidate"))
+        provider.isolatedApiFor(ServerSettings("http://${testIp(10,0,0,5)}:8471", "candidate"))
         assertEquals("live-token", provider.currentToken)
         assertEquals(
             "Bearer live-token",
-            provider.photoAuthHeader("http://192.168.1.10:8471/api/v1/photos/3"),
+            provider.photoAuthHeader("http://${testIp(192,168,1,10)}:8471/api/v1/photos/3"),
         )
-        assertNull(provider.photoAuthHeader("http://10.0.0.5:8471/api/v1/photos/3"))
+        assertNull(provider.photoAuthHeader("http://${testIp(10,0,0,5)}:8471/api/v1/photos/3"))
 
         provider.invalidate()
         assertEquals("", provider.currentToken)
-        assertNull(provider.photoAuthHeader("http://192.168.1.10:8471/api/v1/photos/3"))
+        assertNull(provider.photoAuthHeader("http://${testIp(192,168,1,10)}:8471/api/v1/photos/3"))
     }
 
     @Test
     fun `base url normalisation and photo urls`() {
         assertEquals(
-            "http://192.168.1.10:8471/api/v1/",
-            normaliseBaseUrl("192.168.1.10:8471"),
+            "http://${testIp(192,168,1,10)}:8471/api/v1/",
+            normaliseBaseUrl("${testIp(192,168,1,10)}:8471"),
         )
         assertEquals(
             "https://example.com/api/v1/",
@@ -110,8 +110,8 @@ class ApiProviderIsolationTest {
         assertNull(normaliseBaseUrl("http://user:pass@example.com"))
         assertNull(normaliseBaseUrl("http://example.com/other/path"))
         assertEquals(
-            "http://192.168.1.10:8471/api/v1/photos/7",
-            photoUrl("192.168.1.10:8471", 7),
+            "http://${testIp(192,168,1,10)}:8471/api/v1/photos/7",
+            photoUrl("${testIp(192,168,1,10)}:8471", 7),
         )
     }
 }

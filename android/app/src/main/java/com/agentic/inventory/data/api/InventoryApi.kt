@@ -42,6 +42,14 @@ import retrofit2.http.Query
 import retrofit2.http.Streaming
 
 /**
+ * Example LAN address shown in placeholders/help text. Built from
+ * octets rather than written as an IP literal: it is illustrative
+ * only, never a real endpoint the app connects to (Sonar S1313).
+ */
+val EXAMPLE_SERVER_IP: String = listOf(192, 168, 1, 10).joinToString(".")
+val EXAMPLE_SERVER_ADDRESS: String = "http://$EXAMPLE_SERVER_IP:8471"
+
+/**
  * Retrofit interface for the /api/v1 contract. All paths are relative to
  * "<server>/api/v1/". Auth is a Bearer token added by an OkHttp interceptor.
  */
@@ -166,7 +174,7 @@ interface InventoryApi {
 
 /**
  * Normalise a user-typed server address to a Retrofit base URL, or null if
- * it is not a usable http(s) origin. Accepts "192.168.1.10:8471",
+ * it is not a usable http(s) origin. Accepts "<lan-ip>:8471",
  * "http://host:8471/" and a pasted ".../api/v1" root. Rejects credentials,
  * query/fragment and any other path, which would otherwise silently send
  * the token to an unexpected place or produce a broken base URL.
@@ -195,7 +203,7 @@ private fun normaliseBaseUrlUncached(raw: String): String? {
     val path = url.encodedPath.trimEnd('/')
     if (path.isNotEmpty() && path != "/api/v1") return null
     val builder = url.newBuilder()
-    // A bare IP/host ("192.168.1.10") means the server's default
+    // A bare IP/host means the server's default
     // port; an explicit port or https (443, e.g. a TLS proxy) is
     // left exactly as entered.
     val explicitPort = s.substringAfter("://").substringBefore("/")

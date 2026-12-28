@@ -175,7 +175,10 @@ fun ReportsScreen(
                                 settingsRepository
                                     .saveCrashReportingEnabled(true)
                                 val result = crashReporter
-                                    .uploadQueued(enabled = true)
+                                    .uploadQueued {
+                                        settingsRepository
+                                            .crashReportingEnabledNow()
+                                    }
                                 result.error ?: if (result.uploaded > 0) {
                                     "Uploaded ${result.uploaded} queued " +
                                         "report(s) to your server."
@@ -283,7 +286,10 @@ fun ReportsScreen(
                             onClick = {
                                 runAction {
                                     val result = crashReporter
-                                        .uploadQueued(enabled = true)
+                                        .uploadQueued {
+                                            settingsRepository
+                                                .crashReportingEnabledNow()
+                                        }
                                     result.error
                                         ?: "Uploaded ${result.uploaded} " +
                                         "report(s); ${result.remaining} " +

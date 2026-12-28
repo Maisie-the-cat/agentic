@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -19,6 +20,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,8 +45,15 @@ import com.agentic.inventory.ui.theme.Spacing
 /**
  * Local-network server discovery (mDNS/DNS-SD via Android NSD),
  * reusable wherever a server address is entered. Found servers are
- * listed by name and address; tapping one calls [onSelect] with an
- * address like "http://192.168.1.10:8471" to fill the address field.
+ * listed by name and address; tapping one asks the user to verify
+ * the address, then calls [onSelect] with it to fill the field.
+ *
+ * mDNS is unauthenticated — anyone on the network can advertise a
+ * server under any name — so the section warns about that up front
+ * and again in the confirmation, and same-name entries at
+ * different addresses are listed distinctly by address. The token
+ * must only be entered once the address is verified as the user's
+ * own server; discovery alone proves nothing about who answered.
  *
  * Searching starts automatically when no runtime permission is
  * needed (or it is already granted). On Android 13+ the nearby
@@ -70,6 +79,7 @@ fun ServerDiscoverySection(
         )
     }
     var permissionDenied by remember { mutableStateOf(false) }
+    var pendingServer by remember { mutableStateOf<DiscoveredServer?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -107,10 +117,24 @@ fun ServerDiscoverySection(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Spacer(Modifier.height(Spacing.xs))
+        Text(
+            "Discovery is not authenticated: anyone on your network " +
+                "can advertise a server with any name. Check the " +
+                "address really is your server's before entering " +
+                "your access token.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.error,
+        )
 
         state.servers.forEach { server ->
-            Spacer(Modifier.height(Spacing.sm))
-            DiscoveredServerCard(server) { onSelect(server.address) }
+            // Keyed by name+host+port: same-name advertisers at
+            // different addresses are distinct entries, shown
+            // distinctly so the user can tell them apart.
+            key(server.key) {
+                Spacer(Modifier.height(Spacing.sm))
+                DiscoveredServerCard(server) { pendingServer = server }
+            }
         }
 
         when {
@@ -173,13 +197,44 @@ fun ServerDiscoverySection(
                 Spacer(Modifier.height(Spacing.sm))
                 Text(
                     "Searching your local network… Make sure the server is " +
-                        "running with LAN access (agentic serve --addr 0.0.0.0:8471) " +
+                        "running with LAN access (agentic serve --addr " +
+                        "${listOf(0, 0, 0, 0).joinToString(".")}:8471) " +
                         "and this phone is on the same Wi-Fi.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
+    }
+
+    pendingServer?.let { server ->
+        AlertDialog(
+            onDismissRequest = { pendingServer = null },
+            title = { Text("Use this server address?") },
+            text = {
+                Text(
+                    "\u201C${server.name}\u201D at ${server.address}.\n\n" +
+                        "Discovery is not authenticated, so this " +
+                        "could be another device on your network " +
+                        "using that name. Only continue if this " +
+                        "address matches your own server — your " +
+                        "access token will be sent to it.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingServer = null
+                        onSelect(server.address)
+                    },
+                ) { Text("Use this address") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingServer = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 

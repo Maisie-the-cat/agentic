@@ -138,32 +138,32 @@ class DtoTest {
 
     @Test
     fun `base url normalisation`() {
-        assertEquals("http://192.168.1.10:8471/api/v1/",
-            normaliseBaseUrl("192.168.1.10:8471"))
+        assertEquals("http://${testIp(192,168,1,10)}:8471/api/v1/",
+            normaliseBaseUrl("${testIp(192,168,1,10)}:8471"))
         // Bare IP/host: default server port assumed.
-        assertEquals("http://192.168.1.10:8471/api/v1/",
-            normaliseBaseUrl("192.168.1.10"))
+        assertEquals("http://${testIp(192,168,1,10)}:8471/api/v1/",
+            normaliseBaseUrl(testIp(192,168,1,10)))
         assertEquals("http://nas.local:8471/api/v1/",
             normaliseBaseUrl("nas.local"))
         // https without a port stays 443 (TLS proxy), explicit
         // ports are never rewritten.
         assertEquals("https://inv.example.com/api/v1/",
             normaliseBaseUrl("https://inv.example.com"))
-        assertEquals("http://192.168.1.10:9000/api/v1/",
-            normaliseBaseUrl("192.168.1.10:9000"))
-        assertEquals("http://192.168.1.10:8471/api/v1/",
-            normaliseBaseUrl("http://192.168.1.10:8471/"))
+        assertEquals("http://${testIp(192,168,1,10)}:9000/api/v1/",
+            normaliseBaseUrl("${testIp(192,168,1,10)}:9000"))
+        assertEquals("http://${testIp(192,168,1,10)}:8471/api/v1/",
+            normaliseBaseUrl("http://${testIp(192,168,1,10)}:8471/"))
         assertEquals("https://inv.example.com/api/v1/",
             normaliseBaseUrl("https://inv.example.com/api/v1"))
         assertNull(normaliseBaseUrl(""))
         assertNull(normaliseBaseUrl("   "))
-        assertEquals("http://192.168.1.10:8471/api/v1/photos/5",
-            photoUrl("192.168.1.10:8471", 5))
+        assertEquals("http://${testIp(192,168,1,10)}:8471/api/v1/photos/5",
+            photoUrl("${testIp(192,168,1,10)}:8471", 5))
         // Rejected: credentials, other paths, query, nonsense.
-        assertNull(normaliseBaseUrl("http://user:pass@192.168.1.10:8471"))
-        assertNull(normaliseBaseUrl("http://192.168.1.10:8471/some/path"))
-        assertNull(normaliseBaseUrl("http://192.168.1.10:8471/?x=1"))
-        assertNull(normaliseBaseUrl("ftp://192.168.1.10"))
+        assertNull(normaliseBaseUrl("http://user:pass@${testIp(192,168,1,10)}:8471"))
+        assertNull(normaliseBaseUrl("http://${testIp(192,168,1,10)}:8471/some/path"))
+        assertNull(normaliseBaseUrl("http://${testIp(192,168,1,10)}:8471/?x=1"))
+        assertNull(normaliseBaseUrl("ftp://${testIp(192,168,1,10)}"))
         assertNull(normaliseBaseUrl("not a url"))
         assertEquals("https://inv.example.com/api/v1/",
             normaliseBaseUrl("https://inv.example.com/api/v1/"))

@@ -37,6 +37,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -68,6 +69,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ScanScreen(
+    // False while the app lock is up over this screen: the camera
+    // preview/analyser are not composed at all then, so nothing
+    // is captured or looked up behind the lock screen.
+    active: Boolean = true,
     viewModel: ScanViewModel,
     onBack: () -> Unit,
     onExistingItem: (Long) -> Unit,
@@ -84,21 +89,33 @@ fun ScanScreen(
     var manualCode by rememberSaveable { mutableStateOf("") }
     var status by rememberSaveable { mutableStateOf<String?>(null) }
     val handled = remember { AtomicBoolean(false) }
+    val activeNow by rememberUpdatedState(active)
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> hasCameraPermission = granted }
 
-    LaunchedEffect(Unit) {
-        if (!hasCameraPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
+    LaunchedEffect(active) {
+        if (active && !hasCameraPermission) {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
     }
 
     fun handleCode(raw: String, format: String? = null) {
+        if (!activeNow) return
         val code = Barcode.normaliseForFormat(raw, format)
         if (code.isEmpty() || code.length > 100) return
         if (!handled.compareAndSet(false, true)) return
         status = "Found $code — checking your library…"
         viewModel.lookup(code, format) { result ->
+            // Locked while the lookup was in flight: do not
+            // navigate underneath the lock screen. The code can
+            // be scanned again after unlocking.
+            if (!activeNow) {
+                handled.set(false)
+                status = null
+                return@lookup
+            }
             when (result) {
                 is Outcome.Ok -> {
                     val existing = result.value
@@ -137,7 +154,14 @@ fun ScanScreen(
                 .padding(padding)
                 .padding(horizontal = Spacing.lg)
         ) {
-            if (hasCameraPermission) {
+            if (!active) {
+                Text(
+                    "Camera paused while the app is locked.",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(Spacing.md))
+            } else if (hasCameraPermission) {
                 Text(
                     "Point the camera at the barcode on the back of the book, case or box.",
                     style = MaterialTheme.typography.bodyLarge,

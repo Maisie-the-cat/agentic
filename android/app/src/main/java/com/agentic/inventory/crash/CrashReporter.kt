@@ -13,6 +13,7 @@ import com.agentic.inventory.data.api.toUserMessage
 import com.agentic.inventory.data.dto.ApiJson
 import com.agentic.inventory.data.dto.ErrorEnvelopeDto
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -116,13 +117,24 @@ class CrashReportHttpException(val code: Int, message: String) :
  * redirects; refusing them means the Authorization header can
  * never be forwarded to another host or downgraded to HTTP).
  */
-class CrashReportClient(
+open class CrashReportClient(
     private val settings: suspend () -> ServerSettings,
 ) {
-    suspend fun upload(report: CrashReportUploadDto): CrashReportDto {
+    /**
+     * Normalised base URL of the currently configured server, or
+     * null if none is configured. Used to pin an upload run to the
+     * server it started with (see [CrashReporter.uploadQueued]).
+     */
+    open suspend fun serverIdentity(): String? =
+        normaliseBaseUrl(settings().baseUrl)
+
+    open suspend fun upload(
+        report: CrashReportUploadDto,
+        expectedBase: String? = null,
+    ): CrashReportDto {
         val body = ApiJson.encodeToString(report)
             .toRequestBody("application/json".toMediaType())
-        val text = execute { base ->
+        val text = execute(expectedBase) { base ->
             Request.Builder().url(base + "crash-reports").post(body)
         }
         return ApiJson.decodeFromString<CrashReportDto>(text)
@@ -151,11 +163,18 @@ class CrashReportClient(
     }
 
     private suspend fun execute(
+        expectedBase: String? = null,
         build: (base: String) -> Request.Builder,
     ): String = withContext(Dispatchers.IO) {
         val current = settings()
         val base = normaliseBaseUrl(current.baseUrl)
             ?: throw ApiException("No server configured. Add one in Settings.")
+        if (expectedBase != null && base != expectedBase) {
+            // The configured server changed after this upload run
+            // was pinned to a server: never send queued reports
+            // (or the token) to the new one unasked.
+            throw CrashServerChangedException()
+        }
         if (current.token.isBlank()) {
             throw ApiException("No server token configured. Add one in Settings.")
         }
@@ -171,7 +190,7 @@ class CrashReportClient(
             .header("Authorization", "Bearer ${current.token}")
             .build()
         client.newCall(request).execute().use { response ->
-            val text = response.body?.string().orEmpty()
+            val text = readBoundedBody(response.body)
             if (!response.isSuccessful) {
                 val serverMessage = runCatching {
                     ApiJson.decodeFromString<ErrorEnvelopeDto>(text)
@@ -186,7 +205,38 @@ class CrashReportClient(
             text
         }
     }
+
+    /**
+     * Read a response body with a hard size cap. The server is the
+     * user's own, but a spoofed/broken endpoint must not be able to
+     * OOM the app with an unbounded list/get response: request one
+     * byte past the cap, and refuse anything larger without
+     * reading the rest.
+     */
+    private fun readBoundedBody(body: okhttp3.ResponseBody?): String {
+        if (body == null) return ""
+        val source = body.source()
+        source.request(MAX_RESPONSE_BYTES + 1L)
+        if (source.buffer.size > MAX_RESPONSE_BYTES) {
+            throw IOException(
+                "Server response too large (over " +
+                    "${MAX_RESPONSE_BYTES / 1024} KiB); refusing to read it."
+            )
+        }
+        // request(cap + 1) only returns short of the cap at EOF,
+        // so the buffer now holds the whole body.
+        return source.buffer.readUtf8()
+    }
+
+    companion object {
+        /** List/get/upload responses are small; 1 MiB is generous. */
+        const val MAX_RESPONSE_BYTES = 1_048_576
+    }
 }
+
+/** The configured server changed mid-upload-run; stop, don't retarget. */
+class CrashServerChangedException :
+    IOException("Server changed during crash-report upload.")
 
 /** One queued, not-yet-uploaded report on this device. */
 data class QueuedCrashReport(
@@ -269,7 +319,13 @@ class CrashReporter(
         queueDir.mkdirs()
         val name = "${occurred.toEpochMilli()}-${report.clientReportId}.json"
         val tmp = File(queueDir, "$name.tmp")
-        tmp.writeText(ApiJson.encodeToString(report))
+        // Write + fsync before the rename, so a power loss cannot
+        // leave a renamed-but-empty queue file behind.
+        FileOutputStream(tmp).use { out ->
+            out.write(ApiJson.encodeToString(report).toByteArray(Charsets.UTF_8))
+            out.flush()
+            runCatching { out.fd.sync() }
+        }
         if (!tmp.renameTo(File(queueDir, name))) {
             tmp.delete()
             return
@@ -282,6 +338,13 @@ class CrashReporter(
         withContext(Dispatchers.IO) {
             pruneQueueFiles()
             queueFiles().mapNotNull { file ->
+                if (file.length() > MAX_QUEUE_FILE_BYTES) {
+                    // Far larger than anything enqueue writes
+                    // (stack capped at MAX_STACK_CHARS): corrupt or
+                    // planted; never read it whole into memory.
+                    file.delete()
+                    return@mapNotNull null
+                }
                 val report = runCatching {
                     ApiJson.decodeFromString<CrashReportUploadDto>(
                         file.readText()
@@ -305,31 +368,86 @@ class CrashReporter(
 
     /** Delete every queued report without uploading. Returns count. */
     suspend fun clearQueued(): Int = withContext(Dispatchers.IO) {
+        pruneQueueFiles()
         queueFiles().count { it.delete() }
     }
 
     /**
-     * Upload queued reports, oldest first — only when [enabled]
-     * (the persisted opt-in). With it off this makes no network
-     * attempt at all. A report the server rejects as invalid
-     * (400/413) is dropped so it cannot block the queue forever;
-     * auth/rate-limit/server/network failures keep the queue for
-     * the next launch. Safe to call on every launch and from the
-     * reports screen; concurrent calls are serialised.
+     * Upload queued reports, oldest first — only while [enabled]
+     * (the persisted opt-in) still says yes. The opt-in and the
+     * configured server are re-checked before *every* report, not
+     * sampled once at the start: turning reporting off (which also
+     * clears the queue) or switching servers mid-run must stop the
+     * remaining reports going out, and must never retarget them to
+     * a server the run did not start with. The server identity is
+     * also passed into each upload, which re-verifies it against
+     * the settings it actually sends to, closing the race between
+     * the check here and the request.
+     *
+     * With reporting off this makes no network attempt at all and
+     * does not even read the server settings. A report the server
+     * rejects as invalid (400/413) is dropped so it cannot block
+     * the queue forever; auth/rate-limit/server/network failures
+     * keep the queue for the next launch. Safe to call on every
+     * launch and from the reports screen; concurrent calls are
+     * serialised.
      */
-    suspend fun uploadQueued(enabled: Boolean): CrashUploadResult {
-        if (!enabled) {
+    suspend fun uploadQueued(
+        enabled: suspend () -> Boolean,
+    ): CrashUploadResult {
+        if (!enabled()) {
             return CrashUploadResult(remaining = pendingCount())
         }
         return uploadMutex.withLock {
             var uploaded = 0
             var dropped = 0
             var error: String? = null
+            var pinnedServer: String? = null
+            var pinned = false
             for (queued in pending()) {
+                // Re-check opt-in before each report.
+                val stillEnabled = try {
+                    enabled()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = e.toUserMessage()
+                    break
+                }
+                if (!stillEnabled) {
+                    error = "Crash reporting was turned off, so " +
+                        "uploading stopped. Queued reports were " +
+                        "not sent."
+                    break
+                }
+                // Re-check the server before each report, and pin
+                // the run to the first server it sees.
+                val server = try {
+                    client.serverIdentity()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = e.toUserMessage()
+                    break
+                }
+                if (!pinned) {
+                    pinnedServer = server
+                    pinned = true
+                } else if (server != pinnedServer) {
+                    error = "The configured server changed, so " +
+                        "uploading stopped rather than sending " +
+                        "queued reports to the new server."
+                    break
+                }
                 try {
-                    client.upload(queued.report)
+                    client.upload(queued.report, expectedBase = pinnedServer)
                     queued.file.delete()
                     uploaded++
+                } catch (e: CrashServerChangedException) {
+                    error = "The configured server changed, so " +
+                        "uploading stopped rather than sending " +
+                        "queued reports to the new server."
+                    break
                 } catch (e: CrashReportHttpException) {
                     if (e.code == 400 || e.code == 413) {
                         queued.file.delete()
@@ -379,8 +497,13 @@ class CrashReporter(
      * crash reports indefinitely.
      */
     private fun pruneQueueFiles() {
-        // Orphaned temp files from a crash mid-enqueue.
+        // Orphaned temp files from a crash mid-enqueue. Only
+        // stale ones: a fresh .tmp may be an enqueue in flight on
+        // the crashing thread right now, and deleting it under
+        // that writer would lose the report at rename time.
+        val tmpCutoff = now().toEpochMilli() - TMP_MAX_AGE_MS
         queueDir.listFiles { f -> f.isFile && f.name.endsWith(".json.tmp") }
+            ?.filter { it.lastModified() in 1 until tmpCutoff }
             ?.forEach { it.delete() }
         val files = queueFiles()
         if (files.isEmpty()) return
@@ -417,6 +540,10 @@ class CrashReporter(
         const val MAX_STACK_CHARS = 32_000
         const val MAX_QUEUED = 20
         const val QUEUE_MAX_AGE_DAYS = 30L
+        /** Queue files are ~32 KiB max; refuse to read larger ones. */
+        const val MAX_QUEUE_FILE_BYTES = 256L * 1024
+        /** A .tmp older than this is orphaned, not in flight. */
+        const val TMP_MAX_AGE_MS = 60L * 60 * 1000
 
         /**
          * Reporter for the running app: queue in app-private
