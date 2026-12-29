@@ -20,7 +20,7 @@ biometric = "1.1.0"
 # transitively at this version by androidx.biometric/activity.
 appcompat = "1.6.1"
 retrofit = "2.11.0"
-okhttp = "4.12.0"
+okhttp = "5.5.1"
 kotlinxSerialization = "1.7.3"
 retrofitSerializationConverter = "1.0.0"
 coil = "2.7.0"
