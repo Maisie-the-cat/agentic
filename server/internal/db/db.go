@@ -110,7 +110,10 @@ func DSN(path string, readOnly bool) string {
 	q.Set("_txlock", "immediate")
 	pragmas := []string{
 		"foreign_keys(1)", "busy_timeout(5000)",
-		"cache_size(-16000)", "temp_store(MEMORY)", "mmap_size(67108864)",
+		// cache_size/mmap_size are PER CONNECTION and the pool holds
+		// up to 4: keep them modest (4 MiB cache, 16 MiB mmap each)
+		// so a small home server does not reserve 4x a large budget.
+		"cache_size(-4000)", "temp_store(MEMORY)", "mmap_size(16777216)",
 	}
 	if !readOnly {
 		// journal_mode/synchronous would write to a read-only file.
@@ -183,6 +186,8 @@ var auxObjects = []struct {
   content_type TEXT NOT NULL DEFAULT '',
   response_body BLOB,
   created_at TEXT NOT NULL,
+  owner_token TEXT NOT NULL DEFAULT '',
+  lease_expires_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (key, method, path)
 )`},
 	{"index", "idx_idempotency_created",
@@ -208,6 +213,14 @@ var auxObjects = []struct {
 // common case (all present) is read-only checks, so startup still
 // takes no write lock.
 func ensureAuxTables(conn *sql.DB) error {
+	// Columns added after the table first shipped (idempotency
+	// owner/lease): add them to an existing table in place. This is
+	// additive with defaults, so older binaries still work and no
+	// schema-version bump (which would make older backups
+	// unrestorable) is needed.
+	if err := ensureIdempotencyColumns(conn); err != nil {
+		return err
+	}
 	var missing []string
 	for _, obj := range auxObjects {
 		var n int
@@ -234,6 +247,42 @@ func ensureAuxTables(conn *sql.DB) error {
 		}
 	}
 	return tx.Commit()
+}
+
+func ensureIdempotencyColumns(conn *sql.DB) error {
+	rows, err := conn.Query(`PRAGMA table_info(idempotency_keys)`)
+	if err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(cols) == 0 {
+		return nil // table missing; aux creation below makes it current
+	}
+	for _, col := range []struct{ name, ddl string }{
+		{"owner_token", `ALTER TABLE idempotency_keys ADD COLUMN owner_token TEXT NOT NULL DEFAULT ''`},
+		{"lease_expires_at", `ALTER TABLE idempotency_keys ADD COLUMN lease_expires_at TEXT NOT NULL DEFAULT ''`},
+	} {
+		if !cols[col.name] {
+			if _, err := conn.Exec(col.ddl); err != nil {
+				return fmt.Errorf("add idempotency_keys.%s: %w", col.name, err)
+			}
+		}
+	}
+	return nil
 }
 
 // Open creates the data directory, opens agentic.db inside it with WAL
@@ -282,6 +331,11 @@ func Open(dataDir string) (*sql.DB, error) {
 	} else if err := migrate(conn); err != nil {
 		conn.Close()
 		return nil, err
+	} else if err := ensureAuxTables(conn); err != nil {
+		// migrations.sql cannot add columns to a pre-existing
+		// idempotency_keys table; ensure the owner/lease columns.
+		conn.Close()
+		return nil, err
 	}
 	// The database holds the API token hash; keep it owner-only even
 	// if it was created under a permissive umask.
@@ -299,6 +353,20 @@ func Open(dataDir string) (*sql.DB, error) {
 // fresh empty inventory (and, for token, printing a token for a
 // database the server is not using).
 func OpenExisting(dataDir string) (*sql.DB, error) {
+	return openExisting(dataDir, false)
+}
+
+// OpenExistingReadOnly is OpenExisting with a read-only connection
+// (mode=ro, single connection): `agentic doctor` cannot write to
+// or checkpoint the database it is only inspecting. (SQLite may
+// still create transient -shm/-wal side files for a WAL database;
+// immutable=1 would avoid that but would ignore uncheckpointed
+// WAL content, which doctor must not do.)
+func OpenExistingReadOnly(dataDir string) (*sql.DB, error) {
+	return openExisting(dataDir, true)
+}
+
+func openExisting(dataDir string, readOnly bool) (*sql.DB, error) {
 	if dataDir == "" {
 		return nil, fmt.Errorf("data directory must not be empty")
 	}
@@ -310,7 +378,15 @@ func OpenExisting(dataDir string) (*sql.DB, error) {
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return nil, fmt.Errorf("%s is not a valid agentic database file", path)
 	}
-	conn, err := openPool(path)
+	var conn *sql.DB
+	if readOnly {
+		conn, err = sql.Open("sqlite", DSN(path, true))
+		if err == nil {
+			conn.SetMaxOpenConns(1)
+		}
+	} else {
+		conn, err = openPool(path)
+	}
 	if err != nil {
 		return nil, err
 	}

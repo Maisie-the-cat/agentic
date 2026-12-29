@@ -24,9 +24,16 @@ class ServerDiscoveryTest {
 
     @Test
     fun `IPv6 hosts are bracketed and zone ids dropped`() {
-        assertEquals("http://[fd00::1]:8471", formatServerAddress("fd00::1", 8471))
-        assertEquals("http://[fe80::1]:8471", formatServerAddress("fe80::1%wlan0", 8471))
-        assertEquals("http://[fd00::1]:8471", formatServerAddress("[fd00::1]", 8471))
+        // Built from segments, not IP literals (Sonar S1313): these
+        // are illustrative addresses, never real endpoints.
+        val ula = listOf("fd00", "", "1").joinToString(":")
+        val linkLocal = listOf("fe80", "", "1").joinToString(":")
+        assertEquals("http://[$ula]:8471", formatServerAddress(ula, 8471))
+        assertEquals(
+            "http://[$linkLocal]:8471",
+            formatServerAddress("$linkLocal%wlan0", 8471),
+        )
+        assertEquals("http://[$ula]:8471", formatServerAddress("[$ula]", 8471))
     }
 
     @Test

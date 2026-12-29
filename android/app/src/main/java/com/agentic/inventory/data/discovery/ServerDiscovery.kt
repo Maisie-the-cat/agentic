@@ -75,11 +75,13 @@ data class DiscoveryState(
  * or publishing servers nobody is looking at any more.
  *
  * mDNS is unauthenticated: any device on the network can advertise
- * this service type under any name. Entries are therefore kept
- * distinct by name+host+port — a second advertiser reusing a name
- * at a different address appears as its own entry rather than
- * silently replacing the first — and the UI warns the user to
- * verify the address before entering their token.
+ * this service type under any name, in any quantity. Entries are
+ * therefore kept distinct by name+host+port — a second advertiser
+ * reusing a name at a different address appears as its own entry
+ * rather than silently replacing the first — counts and name
+ * lengths are capped so a flood of advertisements cannot grow
+ * memory/UI without limit, and the UI warns the user to verify the
+ * address before entering their token.
  */
 class ServerDiscovery(context: Context) {
 
@@ -92,9 +94,23 @@ class ServerDiscovery(context: Context) {
 
     private val lock = Any()
     private val serversByKey = mutableMapOf<String, DiscoveredServer>()
-    // Values are NsdManager.ServiceInfoCallback (API 34+ only);
-    // typed as Any so the class loads on older devices.
-    private val infoCallbacks = mutableMapOf<String, Any>()
+
+    /**
+     * One API-34+ ServiceInfoCallback registration. A list, not a
+     * map by name: same-name advertisers are distinct services and
+     * each gets its own callback (keying by name silently dropped
+     * every same-name advertiser after the first, contradicting the
+     * distinct-entry rule). [serverKey] records which resolved entry
+     * this callback produced, so its onServiceLost removes exactly
+     * that entry, not every entry sharing the name. The callback is
+     * typed Any so the class loads on older devices.
+     */
+    private class InfoCallbackHolder(val name: String) {
+        lateinit var callback: Any
+        var serverKey: String? = null
+    }
+
+    private val infoCallbacks = mutableListOf<InfoCallbackHolder>()
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
     // A resolveService call is in flight. Deliberately NOT cleared
     // by stop(): the platform call is still outstanding, and
@@ -178,17 +194,25 @@ class ServerDiscovery(context: Context) {
 
         override fun onServiceLost(serviceInfo: NsdServiceInfo) {
             val name = serviceInfo.serviceName ?: return
-            val callback: Any?
+            val callbacks: List<Any>
             synchronized(lock) {
                 if (gen != generation) return
-                serversByKey.values.removeAll { it.name == name }
-                callback = infoCallbacks.remove(name)
+                // Only the name is known here, and same-name entries
+                // are distinct: removing every entry with this name
+                // would let one advertiser's disappearance (or a
+                // spoofed goodbye) erase another's entry. Resolved
+                // entries stay until their own callback reports loss
+                // (API 34+) or the session stops; the user verifies
+                // the address before use either way.
+                val holders = infoCallbacks.filter { it.name == name }
+                infoCallbacks.removeAll(holders)
+                callbacks = holders.map { it.callback }
                 publish()
             }
             // Unregister outside the lock: NSD may call back into
             // us, and holding the lock across binder calls invites
             // deadlock with callbacks waiting on it.
-            callback?.let { unregisterInfoCallback(it) }
+            callbacks.forEach { unregisterInfoCallback(it) }
         }
     }
 
@@ -266,7 +290,7 @@ class ServerDiscovery(context: Context) {
             resolveQueue.clear()
             // resolving stays as-is: see its declaration.
             serversByKey.clear()
-            callbacks = infoCallbacks.values.toList()
+            callbacks = infoCallbacks.map { it.callback }
             infoCallbacks.clear()
             listener = currentListener
             currentListener = null
@@ -287,7 +311,8 @@ class ServerDiscovery(context: Context) {
         val type = info.serviceType?.trimEnd('.')
             ?.removeSuffix(".local")?.trimEnd('.')
         return type.equals(AGENTIC_SERVICE_TYPE, ignoreCase = true) &&
-            !info.serviceName.isNullOrBlank()
+            !info.serviceName.isNullOrBlank() &&
+            info.serviceName!!.length <= MAX_NAME_LENGTH
     }
 
     private fun resolve(info: NsdServiceInfo, gen: Int) {
@@ -296,7 +321,10 @@ class ServerDiscovery(context: Context) {
         } else {
             synchronized(lock) {
                 if (!isCurrent(gen)) return
-                if (resolveQueue.none { it.serviceName == info.serviceName }) {
+                // Same-name services queue separately (they may be
+                // distinct advertisers); the queue is capped so an
+                // advertisement flood cannot grow it without limit.
+                if (resolveQueue.size < MAX_PENDING) {
                     resolveQueue.addLast(info)
                 }
             }
@@ -307,14 +335,11 @@ class ServerDiscovery(context: Context) {
     @RequiresApi(34)
     private fun resolveWithCallback(info: NsdServiceInfo, gen: Int) {
         val name = info.serviceName ?: return
+        val holder = InfoCallbackHolder(name)
         val callback = object : NsdManager.ServiceInfoCallback {
             override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
                 synchronized(lock) {
-                    // Only remove our own registration, never a
-                    // newer session's callback for the same name.
-                    if (infoCallbacks[name] === this) {
-                        infoCallbacks.remove(name)
-                    }
+                    infoCallbacks.remove(holder)
                     if (isCurrent(gen)) {
                         publishResolveError(name, "error $errorCode")
                     }
@@ -322,29 +347,30 @@ class ServerDiscovery(context: Context) {
             }
 
             override fun onServiceUpdated(serviceInfo: NsdServiceInfo) =
-                upsert(serviceInfo, gen)
+                upsert(serviceInfo, gen, holder)
 
             override fun onServiceLost() {
                 synchronized(lock) {
                     if (!isCurrent(gen)) return
-                    serversByKey.values.removeAll { it.name == name }
+                    // Exactly this callback's entry, not every
+                    // same-name entry.
+                    holder.serverKey?.let { serversByKey.remove(it) }
                     publish()
                 }
             }
 
             override fun onServiceInfoCallbackUnregistered() = Unit
         }
+        holder.callback = callback
         synchronized(lock) {
-            if (!isCurrent(gen) || infoCallbacks.containsKey(name)) return
-            infoCallbacks[name] = callback
+            if (!isCurrent(gen) || infoCallbacks.size >= MAX_PENDING) return
+            infoCallbacks.add(holder)
         }
         try {
             nsdManager?.registerServiceInfoCallback(info, appContext.mainExecutor, callback)
         } catch (e: Exception) {
             synchronized(lock) {
-                if (infoCallbacks[name] === callback) {
-                    infoCallbacks.remove(name)
-                }
+                infoCallbacks.remove(holder)
                 if (isCurrent(gen)) {
                     publishResolveError(
                         name, e.message ?: e.javaClass.simpleName,
@@ -358,14 +384,10 @@ class ServerDiscovery(context: Context) {
         // registration has happened, unregister for real if this
         // session is no longer current.
         val stillRegistered = synchronized(lock) {
-            isCurrent(gen) && infoCallbacks[name] === callback
+            isCurrent(gen) && holder in infoCallbacks
         }
         if (!stillRegistered) {
-            synchronized(lock) {
-                if (infoCallbacks[name] === callback) {
-                    infoCallbacks.remove(name)
-                }
-            }
+            synchronized(lock) { infoCallbacks.remove(holder) }
             unregisterInfoCallback(callback)
         }
     }
@@ -420,8 +442,14 @@ class ServerDiscovery(context: Context) {
         }
     }
 
-    private fun upsert(info: NsdServiceInfo, gen: Int) {
-        val name = info.serviceName?.takeIf { it.isNotBlank() } ?: return
+    private fun upsert(
+        info: NsdServiceInfo,
+        gen: Int,
+        holder: InfoCallbackHolder? = null,
+    ) {
+        val name = info.serviceName?.takeIf {
+            it.isNotBlank() && it.length <= MAX_NAME_LENGTH
+        } ?: return
         val host = hostAddressOf(info)
         if (host == null || info.port !in 1..65535) {
             synchronized(lock) {
@@ -445,7 +473,13 @@ class ServerDiscovery(context: Context) {
             // must not silently replace the first. The user picks
             // by address, with the UI's verification warning;
             // onServiceLost removes by name when it goes away.
+            if (server.key !in serversByKey &&
+                serversByKey.size >= MAX_SERVERS
+            ) {
+                return // advertisement flood: keep the first entries
+            }
             serversByKey[server.key] = server
+            holder?.serverKey = server.key
             publish(error = null)
         }
     }
@@ -570,5 +604,12 @@ class ServerDiscovery(context: Context) {
         return runCatching {
             SdkExtensions.getExtensionVersion(Build.VERSION_CODES.TIRAMISU) < 7
         }.getOrDefault(true)
+    }
+
+    private companion object {
+        /** Caps against unauthenticated advertisement floods. */
+        const val MAX_SERVERS = 50
+        const val MAX_PENDING = 32
+        const val MAX_NAME_LENGTH = 128
     }
 }

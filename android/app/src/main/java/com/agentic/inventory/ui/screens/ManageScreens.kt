@@ -269,6 +269,11 @@ fun CategoriesScreen(viewModel: ManageViewModel, onBack: () -> Unit) {
 @Composable
 fun LocationsScreen(viewModel: ManageViewModel, onBack: () -> Unit) {
     val locations by viewModel.locations.collectAsStateWithLifecycle()
+    // All paths in one memoised pass, not rebuilt per row.
+    val locationPaths = androidx.compose.runtime.remember(locations) {
+        com.agentic.inventory.viewmodels.ManageViewModel
+            .locationPaths(locations)
+    }
     val message by viewModel.message.collectAsStateWithLifecycle()
     var newName by rememberSaveable { mutableStateOf("") }
     var newNotes by rememberSaveable { mutableStateOf("") }
@@ -327,8 +332,8 @@ fun LocationsScreen(viewModel: ManageViewModel, onBack: () -> Unit) {
                                         location.name,
                                         style = MaterialTheme.typography.titleMedium,
                                     )
-                                    val path = com.agentic.inventory.viewmodels
-                                        .ManageViewModel.locationPath(location, locations)
+                                    val path = locationPaths[location.id]
+                                        ?: location.name
                                     val sub = listOfNotNull(
                                         path.takeIf { it != location.name },
                                         location.notes?.takeIf { it.isNotBlank() },

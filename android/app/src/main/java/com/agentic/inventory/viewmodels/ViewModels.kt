@@ -67,7 +67,13 @@ class AppContainer(
  * simply never happened). [busy] is true while anything is queued or
  * running.
  */
-class ActionQueue(private val scope: CoroutineScope) {
+class ActionQueue(
+    private val scope: CoroutineScope,
+    /** Receives any failure escaping [enqueue]'s block, so a broken
+     *  Outcome contract surfaces as a message instead of crashing
+     *  the app from a viewModelScope launch. */
+    private val onError: (Throwable) -> Unit = {},
+) {
     private val mutex = Mutex()
     private val pending = AtomicInteger(0)
     private val _busy = MutableStateFlow(false)
@@ -80,6 +86,10 @@ class ActionQueue(private val scope: CoroutineScope) {
             mutex.withLock {
                 try {
                     block()
+                } catch (t: kotlinx.coroutines.CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    onError(t)
                 } finally {
                     if (pending.decrementAndGet() == 0) _busy.value = false
                 }
@@ -124,9 +134,15 @@ class LibraryViewModel(private val repo: InventoryRepository) : ViewModel() {
     @OptIn(FlowPreview::class)
     private val debouncedQuery = _query.debounce(250).distinctUntilChanged()
 
+    // Haystacks are built once per items emission, not rebuilt for
+    // every item on every keystroke/filter change.
+    private val itemsWithHaystacks = repo.items.map { items ->
+        items.map { it to haystackOf(it) }
+    }
+
     val visibleItems: StateFlow<List<ItemDto>> =
-        combine(repo.items, _filter, debouncedQuery) { items, f, q ->
-            filterAndSort(items, f.copy(query = q))
+        combine(itemsWithHaystacks, _filter, debouncedQuery) { items, f, q ->
+            filterAndSortWithHaystacks(items, f.copy(query = q))
         }.flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -170,51 +186,68 @@ class LibraryViewModel(private val repo: InventoryRepository) : ViewModel() {
          * Multi-word queries AND their terms (matching the server's FTS),
          * and search covers notes/location/category as well as title etc.
          */
-        fun filterAndSort(items: List<ItemDto>, f: LibraryFilter): List<ItemDto> {
+        fun haystackOf(item: ItemDto): String =
+            listOfNotNull(
+                item.title, item.creator, item.barcode, item.isbn,
+                item.platform, item.format, item.categoryName,
+                item.locationName, item.notes,
+            ).joinToString(" ").lowercase(Locale.ROOT) +
+                " " + item.tags.joinToString(" ").lowercase(Locale.ROOT)
+
+        fun filterAndSort(items: List<ItemDto>, f: LibraryFilter): List<ItemDto> =
+            filterAndSortWithHaystacks(items.map { it to haystackOf(it) }, f)
+
+        // Not an overload of filterAndSort: List<ItemDto> and
+        // List<Pair<ItemDto, String>> erase to the same JVM
+        // signature, which is a platform declaration clash.
+        fun filterAndSortWithHaystacks(
+            items: List<Pair<ItemDto, String>>,
+            f: LibraryFilter,
+        ): List<ItemDto> {
             val terms = f.query.trim().lowercase(Locale.ROOT)
                 .split(Regex("\\s+")).filter { it.isNotEmpty() }
-            val filtered = items.filter { item ->
+            val filtered = items.filter { (item, haystack) ->
                 if (f.categoryId != null && item.categoryId != f.categoryId) {
                     return@filter false
                 }
                 if (f.loanedOnly && item.activeLoan == null) return@filter false
-                if (terms.isEmpty()) return@filter true
-                val haystack = listOfNotNull(
-                    item.title, item.creator, item.barcode, item.isbn,
-                    item.platform, item.format, item.categoryName,
-                    item.locationName, item.notes,
-                ).joinToString(" ").lowercase(Locale.ROOT) +
-                    " " + item.tags.joinToString(" ").lowercase(Locale.ROOT)
-                terms.all { haystack.contains(it) }
-            }
-            // Title/id tie-breakers keep ordering stable between syncs.
-            return when (f.sort) {
-                SortOrder.TITLE -> filtered.sortedWith(
-                    compareBy({ it.title.lowercase(Locale.ROOT) }, { it.id })
+                terms.isEmpty() || terms.all { haystack.contains(it) }
+            }.map { it.first }
+            // Lowercase titles once, not per comparison; title/id
+            // tie-breakers keep ordering stable between syncs.
+            val titled = filtered.map { it to it.title.lowercase(Locale.ROOT) }
+            val sorted = when (f.sort) {
+                SortOrder.TITLE -> titled.sortedWith(
+                    compareBy({ it.second }, { it.first.id })
                 )
-                SortOrder.TITLE_DESC -> filtered.sortedWith(
-                    compareByDescending<ItemDto> { it.title.lowercase(Locale.ROOT) }
-                        .thenBy { it.id }
+                SortOrder.TITLE_DESC -> titled.sortedWith(
+                    compareByDescending<Pair<ItemDto, String>> { it.second }
+                        .thenBy { it.first.id }
                 )
-                SortOrder.RECENT -> filtered.sortedWith(
-                    compareByDescending<ItemDto> { it.createdAt ?: "" }.thenBy { it.id }
+                SortOrder.RECENT -> titled.sortedWith(
+                    compareByDescending<Pair<ItemDto, String>> {
+                        it.first.createdAt ?: ""
+                    }.thenBy { it.first.id }
                 )
-                SortOrder.CREATOR -> filtered.sortedWith(
+                SortOrder.CREATOR -> titled.sortedWith(
                     compareBy(
-                        { (it.creator ?: "").lowercase(Locale.ROOT) },
-                        { it.title.lowercase(Locale.ROOT) },
-                        { it.id },
+                        { (it.first.creator ?: "").lowercase(Locale.ROOT) },
+                        { it.second },
+                        { it.first.id },
                     )
                 )
-                SortOrder.RATING -> filtered.sortedWith(
-                    compareByDescending<ItemDto> { it.rating ?: 0 }
-                        .thenBy { it.title.lowercase(Locale.ROOT) }.thenBy { it.id }
+                SortOrder.RATING -> titled.sortedWith(
+                    compareByDescending<Pair<ItemDto, String>> {
+                        it.first.rating ?: 0
+                    }.thenBy { it.second }.thenBy { it.first.id }
                 )
-                SortOrder.VALUE -> filtered.sortedWith(
-                    compareByDescending<ItemDto> { it.purchasePriceCents ?: 0 }
-                        .thenBy { it.title.lowercase(Locale.ROOT) }.thenBy { it.id }
+                SortOrder.VALUE -> titled.sortedWith(
+                    compareByDescending<Pair<ItemDto, String>> {
+                        it.first.purchasePriceCents ?: 0
+                    }.thenBy { it.second }.thenBy { it.first.id }
                 )
             }
+            return sorted.map { it.first }
         }
     }
 }
@@ -222,7 +255,9 @@ class LibraryViewModel(private val repo: InventoryRepository) : ViewModel() {
 class ItemViewModel(private val repo: InventoryRepository) : ViewModel() {
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
-    private val queue = ActionQueue(viewModelScope)
+    private val queue = ActionQueue(viewModelScope) { t ->
+        _message.value = t.message ?: "Something went wrong."
+    }
     val busy: StateFlow<Boolean> = queue.busy
 
     val categories: StateFlow<List<CategoryDto>> =
@@ -243,23 +278,46 @@ class ItemViewModel(private val repo: InventoryRepository) : ViewModel() {
     }
 
     fun refreshItem(id: Long, onResult: (Outcome<ItemDto>) -> Unit = {}) {
-        viewModelScope.launch { onResult(repo.refreshItem(id)) }
+        viewModelScope.launch {
+            try {
+                onResult(repo.refreshItem(id))
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                onResult(Outcome.Err(t.message ?: "Something went wrong."))
+            }
+        }
     }
     fun clearMessage() { _message.value = null }
 
-    private fun <T> run(onOk: (T) -> Unit = {}, block: suspend () -> Outcome<T>) {
+    private fun <T> run(
+        onOk: (T) -> Unit = {},
+        onErr: (Outcome.Err) -> Unit = {},
+        block: suspend () -> Outcome<T>,
+    ) {
         // Queued, not dropped, if another write is in flight; the
         // callback always runs.
         queue.enqueue {
             when (val r = block()) {
                 is Outcome.Ok -> onOk(r.value)
-                is Outcome.Err -> _message.value = r.message
+                is Outcome.Err -> {
+                    _message.value = r.message
+                    onErr(r)
+                }
             }
         }
     }
 
-    fun save(id: Long?, body: ItemUpsertDto, onSaved: (ItemDto) -> Unit) =
-        run(onSaved) { if (id == null) repo.createItem(body) else repo.updateItem(id, body) }
+    fun save(
+        id: Long?,
+        body: ItemUpsertDto,
+        expectedUpdatedAt: String? = null,
+        onConflict: () -> Unit = {},
+        onSaved: (ItemDto) -> Unit,
+    ) = run(onSaved, { err -> if (err.httpCode == 409) onConflict() }) {
+        if (id == null) repo.createItem(body)
+        else repo.updateItem(id, body, expectedUpdatedAt)
+    }
 
     fun delete(id: Long, onDeleted: () -> Unit) =
         run({ onDeleted() }) { repo.deleteItem(id) }
@@ -310,6 +368,10 @@ class LoansViewModel(private val repo: InventoryRepository) : ViewModel() {
                     is Outcome.Ok -> { _loans.value = r.value; _error.value = null }
                     is Outcome.Err -> _error.value = r.message
                 }
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                _error.value = t.message ?: "Something went wrong."
             } finally {
                 _loading.value = false
             }
@@ -325,6 +387,10 @@ class LoansViewModel(private val repo: InventoryRepository) : ViewModel() {
                     is Outcome.Ok -> refresh()
                     is Outcome.Err -> _error.value = r.message
                 }
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                _error.value = t.message ?: "Something went wrong."
             } finally {
                 _returning.update { it - loan.id }
             }
@@ -359,6 +425,10 @@ class StatsViewModel(private val repo: InventoryRepository) : ViewModel() {
                     _error.value = r.message
                 }
             }
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                _error.value = t.message ?: "Something went wrong."
             } finally {
                 _loading.value = false
             }
@@ -383,7 +453,9 @@ class SettingsViewModel(
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
-    private val queue = ActionQueue(viewModelScope)
+    private val queue = ActionQueue(viewModelScope) { t ->
+        _message.value = t.message ?: "Something went wrong."
+    }
     val busy: StateFlow<Boolean> = queue.busy
 
     fun clearMessage() { _message.value = null }
@@ -408,19 +480,26 @@ class SettingsViewModel(
     ) {
         queue.enqueue {
             var synced = false
-            val changed = settingsRepo.saveServer(baseUrl, token)
-            if (changed) {
-                // Different server/account: the old library, cover
-                // choices and image caches must not show under it.
-                repo.onServerChanged()
-            }
-            when (val r = repo.sync()) {
-                is Outcome.Ok -> {
-                    _message.value = "Saved and synced."
-                    synced = true
+            try {
+                val changed = settingsRepo.saveServer(baseUrl, token)
+                if (changed) {
+                    // Different server/account: the old library, cover
+                    // choices and image caches must not show under it.
+                    repo.onServerChanged()
                 }
-                is Outcome.Err ->
-                    _message.value = "Saved, but sync failed: ${r.message}"
+                when (val r = repo.sync()) {
+                    is Outcome.Ok -> {
+                        _message.value = "Saved and synced."
+                        synced = true
+                    }
+                    is Outcome.Err ->
+                        _message.value = "Saved, but sync failed: ${r.message}"
+                }
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                _message.value =
+                    "Couldn't save: ${t.message ?: "something went wrong"}"
             }
             onSaved(synced)
         }
@@ -465,7 +544,9 @@ class ManageViewModel(private val repo: InventoryRepository) : ViewModel() {
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
-    private val queue = ActionQueue(viewModelScope)
+    private val queue = ActionQueue(viewModelScope) { t ->
+        _message.value = t.message ?: "Something went wrong."
+    }
     val busy: StateFlow<Boolean> = queue.busy
 
     fun clearMessage() { _message.value = null }
@@ -477,7 +558,7 @@ class ManageViewModel(private val repo: InventoryRepository) : ViewModel() {
                 is Outcome.Err -> _message.value = r.message
             }
         }
-    }
+    } // ActionQueue.onError covers contract-breaking throws
 
     fun addCategory(name: String, color: String?, onAdded: () -> Unit = {}) =
         run({ onAdded() }) {
@@ -531,13 +612,15 @@ class ManageViewModel(private val repo: InventoryRepository) : ViewModel() {
         run { repo.deleteLocation(id, force) }
 
     companion object {
-        /** All descendant ids of [id] (children, grandchildren, ...). */
+        /** All descendant ids of [id] (children, grandchildren, ...).
+         *  Children map built once: O(n), not a full scan per node. */
         fun descendantIds(id: Long, locations: List<LocationDto>): Set<Long> {
+            val children = locations.groupBy { it.parentId }
             val result = mutableSetOf<Long>()
             val queue = ArrayDeque(listOf(id))
             while (queue.isNotEmpty()) {
                 val current = queue.removeFirst()
-                locations.filter { it.parentId == current }.forEach { child ->
+                children[current].orEmpty().forEach { child ->
                     if (result.add(child.id)) queue.add(child.id)
                 }
             }
@@ -556,16 +639,33 @@ class ManageViewModel(private val repo: InventoryRepository) : ViewModel() {
         }
 
         /** "House / Living room / Shelf A" path for display. */
-        fun locationPath(location: LocationDto, locations: List<LocationDto>): String {
+        fun locationPath(location: LocationDto, locations: List<LocationDto>): String =
+            locationPaths(locations)[location.id] ?: location.name
+
+        /**
+         * Paths for every location in one memoised pass, instead of
+         * rebuilding the id map per row (O(n^2) in the list UI).
+         * Cycles in server data terminate via the visiting set.
+         */
+        fun locationPaths(locations: List<LocationDto>): Map<Long, String> {
             val byId = locations.associateBy { it.id }
-            val names = mutableListOf<String>()
-            var current: LocationDto? = location
-            val seen = mutableSetOf<Long>()
-            while (current != null && seen.add(current.id)) {
-                names += current.name
-                current = current.parentId?.let { byId[it] }
+            val memo = mutableMapOf<Long, String>()
+            fun path(id: Long, visiting: MutableSet<Long>): String {
+                memo[id]?.let { return it }
+                val loc = byId[id] ?: return ""
+                if (!visiting.add(id)) return loc.name // cycle: stop
+                val parent = loc.parentId?.takeIf { it in byId }
+                val result = if (parent == null) {
+                    loc.name
+                } else {
+                    path(parent, visiting) + " / " + loc.name
+                }
+                visiting.remove(id)
+                memo[id] = result
+                return result
             }
-            return names.reversed().joinToString(" / ")
+            locations.forEach { path(it.id, mutableSetOf()) }
+            return memo
         }
     }
 }
@@ -592,6 +692,12 @@ class ScanViewModel(private val repo: InventoryRepository) : ViewModel() {
         queue.enqueue {
             try {
                 onResult(repo.findByCode(code, format))
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                // Never leave the scan screen waiting on a callback
+                // that will not come.
+                onResult(Outcome.Err(t.message ?: "Something went wrong."))
             } finally {
                 synchronized(inFlight) { inFlight.remove(code) }
             }

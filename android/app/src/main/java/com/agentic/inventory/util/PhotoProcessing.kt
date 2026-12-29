@@ -47,8 +47,10 @@ data class ProcessedPhoto(val bytes: ByteArray, val name: String, val mime: Stri
  *
  * - EXIF (including GPS) is stripped by decoding and re-encoding; the
  *   EXIF orientation is applied to the pixels first so the photo does
- *   not end up sideways. GIFs are passed through untouched (they carry
- *   no EXIF/GPS and re-encoding would kill animation).
+ *   not end up sideways. GIFs keep their animation (re-encoding would
+ *   kill it) but comment/plain-text/application extensions — which
+ *   can carry arbitrary metadata — are stripped block by block; only
+ *   the looping extension is kept.
  * - HEIC/HEIF is transcoded to JPEG where the device can decode it
  *   (most Android 10+ devices); where it cannot, the error says so
  *   plainly instead of uploading a type the server rejects.
@@ -82,7 +84,9 @@ object PhotoProcessing {
                 "That GIF is over the server's 10 MB limit and GIFs " +
                     "can't be shrunk without losing animation."
             }
-            return@runCatching ProcessedPhoto(raw, "cover.gif", mime)
+            val stripped = GifMetadata.strip(raw)
+                ?: error("That GIF couldn't be read — it may be corrupt.")
+            return@runCatching ProcessedPhoto(stripped, "cover.gif", mime)
         }
 
         val bitmap = decode(raw, mime)
@@ -127,15 +131,25 @@ object PhotoProcessing {
         error("unreachable")
     }
 
+    /** Power-of-two sample size so the decoded bitmap's longest side
+     *  is at most [maxDimension]. Pure; unit-tested. (The previous
+     *  condition stopped one doubling early and could decode an
+     *  ~8192px bitmap.) */
+    fun sampleSizeFor(width: Int, height: Int, maxDimension: Int): Int {
+        var sample = 1
+        while (max(width, height) / sample > maxDimension) sample *= 2
+        return sample
+    }
+
     private fun decode(raw: ByteArray, mime: String): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
-        var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >=
-            MAX_DECODE_DIMENSION
-        ) {
-            sample *= 2
+        require(bounds.outWidth > 0 && bounds.outHeight > 0) {
+            "That photo couldn't be read — it may be corrupt."
         }
+        val sample = sampleSizeFor(
+            bounds.outWidth, bounds.outHeight, MAX_DECODE_DIMENSION,
+        )
         val options = BitmapFactory.Options().apply { inSampleSize = sample }
         return BitmapFactory.decodeByteArray(raw, 0, raw.size, options)
             ?: error(
@@ -180,5 +194,106 @@ object PhotoProcessing {
         val out = ByteArrayOutputStream()
         check(bitmap.compress(format, quality, out)) { "Couldn't encode that photo." }
         return out.toByteArray()
+    }
+}
+
+/**
+ * Strip metadata-bearing GIF extensions without touching frames.
+ * Pure byte work, unit-tested. Keeps: header, logical screen
+ * descriptor, global/local colour tables, graphic control
+ * extensions, image descriptors + data, the NETSCAPE2.0/ANIMEXTS
+ * looping application extension, and the trailer. Drops comment,
+ * plain-text and every other application extension (XMP and friends
+ * live there). Returns null on malformed input rather than passing
+ * unexamined bytes through.
+ */
+object GifMetadata {
+    fun strip(raw: ByteArray): ByteArray? {
+        if (raw.size < 14) return null
+        if (raw.decodeToString(0, 6) !in setOf("GIF87a", "GIF89a")) return null
+        val out = ByteArrayOutputStream(raw.size)
+        var pos = 0
+        fun need(n: Int): Boolean = pos + n <= raw.size
+        fun copy(n: Int): Boolean {
+            if (!need(n)) return false
+            out.write(raw, pos, n); pos += n; return true
+        }
+        fun skip(n: Int): Boolean {
+            if (!need(n)) return false
+            pos += n; return true
+        }
+        fun u8(at: Int): Int = raw[at].toInt() and 0xFF
+        // Sub-block chain: size byte + that many bytes, ending size 0.
+        // Copies or skips the whole chain; false if it runs off the end.
+        fun subBlocks(copyIt: Boolean): Boolean {
+            while (true) {
+                if (!need(1)) return false
+                val size = u8(pos)
+                if (copyIt) { if (!copy(1 + size)) return false }
+                else if (!skip(1 + size)) return false
+                if (size == 0) return true
+            }
+        }
+        fun colourTableSize(packed: Int): Int =
+            if (packed and 0x80 != 0) 3 * (1 shl ((packed and 0x07) + 1)) else 0
+
+        if (!copy(6)) return null // header
+        if (!need(7)) return null
+        val packed = u8(pos + 4)
+        if (!copy(7)) return null // logical screen descriptor
+        if (!copy(colourTableSize(packed))) return null
+
+        while (true) {
+            if (!need(1)) return null
+            when (u8(pos)) {
+                0x3B -> { // trailer
+                    out.write(0x3B)
+                    return out.toByteArray()
+                }
+                0x21 -> { // extension
+                    if (!need(2)) return null
+                    when (u8(pos + 1)) {
+                        0xF9 -> { // graphic control: keep verbatim
+                            if (!copy(2) || !subBlocks(copyIt = true)) return null
+                        }
+                        0xFF -> { // application: keep only looping
+                            if (!need(3)) return null
+                            val blockSize = u8(pos + 2)
+                            if (!need(3 + blockSize)) return null
+                            val app = raw.decodeToString(
+                                pos + 3, pos + 3 + blockSize,
+                            )
+                            if (app.startsWith("NETSCAPE2.0") ||
+                                app.startsWith("ANIMEXTS")
+                            ) {
+                                if (!copy(3 + blockSize) ||
+                                    !subBlocks(copyIt = true)
+                                ) return null
+                            } else {
+                                if (!skip(3 + blockSize) ||
+                                    !subBlocks(copyIt = false)
+                                ) return null
+                            }
+                        }
+                        // Comment (0xFE), plain text (0x01), anything
+                        // else: drop the whole extension.
+                        else -> {
+                            if (!skip(2) || !subBlocks(copyIt = false)) {
+                                return null
+                            }
+                        }
+                    }
+                }
+                0x2C -> { // image descriptor + data: keep
+                    if (!need(10)) return null
+                    val imagePacked = u8(pos + 9)
+                    if (!copy(10)) return null
+                    if (!copy(colourTableSize(imagePacked))) return null
+                    if (!copy(1)) return null // LZW minimum code size
+                    if (!subBlocks(copyIt = true)) return null
+                }
+                else -> return null
+            }
+        }
     }
 }

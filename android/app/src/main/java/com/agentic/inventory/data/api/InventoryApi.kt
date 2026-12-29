@@ -27,6 +27,10 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.buffer
 import retrofit2.HttpException
 import retrofit2.Retrofit
 import retrofit2.http.Body
@@ -244,7 +248,51 @@ val SharedHttpClient: OkHttpClient = OkHttpClient.Builder()
 /** "scheme://host:port" for [url]. */
 fun originOf(url: HttpUrl): String = "${url.scheme}://${url.host}:${url.port}"
 
-private data class OriginTag(val scheme: String, val host: String)
+data class OriginTag(val scheme: String, val host: String, val port: Int)
+
+/** Tag a request with its origin so [guardedNetworkInterceptor] can
+ *  strip Authorization if a redirect leaves that exact origin. */
+fun okhttp3.Request.Builder.tagOrigin(url: HttpUrl): okhttp3.Request.Builder =
+    tag(OriginTag::class.java, OriginTag(url.scheme, url.host, url.port))
+
+/**
+ * Response-body size cap. The server is the user's own, but a
+ * spoofed/broken endpoint (or a redirect target) must not be able to
+ * OOM the app with an unbounded JSON/error body that Retrofit then
+ * reads whole. Streaming export is exempt (it is written to a file
+ * in chunks and can legitimately be large).
+ */
+fun boundedResponseInterceptor(maxBytes: Long): Interceptor =
+    Interceptor { chain ->
+        val response = chain.proceed(chain.request())
+        val body = response.body ?: return@Interceptor response
+        if (response.request.url.encodedPath.endsWith("/export")) {
+            return@Interceptor response
+        }
+        val capped = object : ResponseBody() {
+            override fun contentType() = body.contentType()
+            override fun contentLength() = body.contentLength()
+            override fun source(): BufferedSource =
+                object : ForwardingSource(body.source()) {
+                    private var total = 0L
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        val read = super.read(sink, byteCount)
+                        if (read > 0) {
+                            total += read
+                            if (total > maxBytes) {
+                                throw IOException(
+                                    "Server response too large (over " +
+                                        "${maxBytes / (1024 * 1024)} MiB); " +
+                                        "refusing to read it."
+                                )
+                            }
+                        }
+                        return read
+                    }
+                }.buffer()
+        }
+        response.newBuilder().body(capped).build()
+    }
 
 /**
  * Network interceptor enforcing two rules on *every* hop, redirects
@@ -256,10 +304,12 @@ private data class OriginTag(val scheme: String, val host: String)
  *    the LAN address is user-typed and cannot be pinned in XML, so this
  *    is where the scoping actually happens.
  * 2. The Authorization header is stripped if a redirect leaves the
- *    original host or downgrades https -> http, so the token can never
- *    be forwarded somewhere weaker than where it was first sent.
- *    (OkHttp already strips on cross-host redirects; the downgrade
- *    case is the gap this closes.)
+ *    original origin — scheme, host *or port* — so the token can
+ *    never be forwarded to another service on the same host (a
+ *    different port is a different origin and may be a different,
+ *    untrusted process), or downgraded https -> http. (OkHttp
+ *    already strips on cross-host redirects; same-host port/scheme
+ *    changes are the gap this closes.)
  */
 fun guardedNetworkInterceptor(allowedHttpOrigin: () -> String?): Interceptor =
     Interceptor { chain ->
@@ -273,7 +323,8 @@ fun guardedNetworkInterceptor(allowedHttpOrigin: () -> String?): Interceptor =
         }
         val tag = request.tag(OriginTag::class.java)
         if (tag != null && request.header("Authorization") != null &&
-            (url.host != tag.host || (tag.scheme == "https" && url.scheme == "http"))
+            (url.scheme != tag.scheme || url.host != tag.host ||
+                url.port != tag.port)
         ) {
             request = request.newBuilder().removeHeader("Authorization").build()
         }
@@ -295,6 +346,11 @@ class ApiProvider(
     @Volatile private var live: Credentials? = null
     @Volatile private var cachedKey: String? = null
     @Volatile private var cachedApi: InventoryApi? = null
+    // One isolated (test-connection) client cached by key, so repeated
+    // tests do not mint a new OkHttpClient/interceptor chain (holding
+    // a candidate token) every time.
+    @Volatile private var isolatedKey: String? = null
+    @Volatile private var isolatedApi: InventoryApi? = null
 
     /** Latest token, also read by Coil's image loader interceptor. */
     val currentToken: String get() = live?.token ?: ""
@@ -311,6 +367,8 @@ class ApiProvider(
         live = null
         cachedKey = null
         cachedApi = null
+        isolatedKey = null
+        isolatedApi = null
     }
 
     private fun isOwnPhotoUrl(creds: Credentials, url: String): Boolean {
@@ -356,8 +414,17 @@ class ApiProvider(
      * cannot pollute the running app's auth (photos, sync) if the user
      * then cancels out of Settings.
      */
-    fun isolatedApiFor(s: ServerSettings): InventoryApi =
-        build(s, updateLive = false)
+    @Synchronized
+    fun isolatedApiFor(s: ServerSettings): InventoryApi {
+        val base = normaliseBaseUrl(s.baseUrl)
+            ?: throw ApiException("No server configured. Add one in Settings.")
+        val key = base + "|" + s.token
+        isolatedApi?.let { if (isolatedKey == key) return it }
+        val api = build(s, updateLive = false)
+        isolatedKey = key
+        isolatedApi = api
+        return api
+    }
 
     private fun build(s: ServerSettings, updateLive: Boolean): InventoryApi {
         val base = normaliseBaseUrl(s.baseUrl)
@@ -375,16 +442,16 @@ class ApiProvider(
                 val original = chain.request()
                 val builder = original.newBuilder()
                     .header("Accept", "application/json")
-                    .tag(
-                        OriginTag::class.java,
-                        OriginTag(original.url.scheme, original.url.host),
-                    )
+                    .tagOrigin(original.url)
                 if (s.token.isNotBlank()) {
                     builder.header("Authorization", "Bearer ${s.token}")
                 }
                 chain.proceed(builder.build())
             }
             .addNetworkInterceptor(guardedNetworkInterceptor { allowedHttp })
+            // 32 MiB: a 500-item page with long notes fits easily;
+            // anything bigger is a broken/spoofed endpoint.
+            .addNetworkInterceptor(boundedResponseInterceptor(32L * 1024 * 1024))
             .build()
         val api = Retrofit.Builder()
             .baseUrl(base)
@@ -421,7 +488,13 @@ fun Throwable.toUserMessage(): String = when (this) {
     is ApiException -> message ?: "Something went wrong."
     is HttpException -> {
         val serverMessage = runCatching {
-            val body = response()?.errorBody()?.string()
+            // Bounded: never read an unbounded error body whole just
+            // to show a message. 64 KiB is far beyond any real error.
+            val source = response()?.errorBody()?.source()
+            val body = source?.let {
+                it.request(64L * 1024 + 1)
+                it.buffer.readUtf8(minOf(it.buffer.size, 64L * 1024))
+            }
             if (body.isNullOrBlank()) null
             else ApiJson.decodeFromString<ErrorEnvelopeDto>(body).error?.message
         }.getOrNull()

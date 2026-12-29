@@ -46,10 +46,10 @@ const (
 	maxStackTraceRunes  = 32768
 	// Retention: reports older than this (by server receipt time)
 	// are pruned, and at most this many are kept, newest first.
-	// Pruning is opportunistic — on report create, list and get —
-	// rather than a background sweeper; there is no timer in the
-	// server, so a report can outlive 90 days if nobody touches
-	// the reports endpoints, but it is deleted on next access.
+	// Pruning runs on create and at most hourly on reads (reads
+	// filter expired/overflow rows in the query instead of issuing
+	// a DELETE per GET); there is no background sweeper, so a
+	// report can outlive 90 days if nobody touches the endpoints.
 	crashReportRetention = 90 * 24 * time.Hour
 	maxCrashReportsKept  = 500
 	// Upload rate limit per source IP (authenticated requests
@@ -348,6 +348,21 @@ func pruneCrashReports(ctx context.Context, q querier, nowT time.Time) error {
 	return err
 }
 
+// maybePruneCrashReports prunes at most once an hour per server
+// on read paths. Create always prunes (it is already writing).
+func (s *Server) maybePruneCrashReports(ctx context.Context, nowT time.Time) {
+	s.mu.Lock()
+	if nowT.Sub(s.lastCrashPrune) < time.Hour {
+		s.mu.Unlock()
+		return
+	}
+	s.lastCrashPrune = nowT
+	s.mu.Unlock()
+	if err := pruneCrashReports(ctx, s.DB, nowT); err != nil {
+		s.logger().Warn("pruning crash reports failed", "err", err)
+	}
+}
+
 func scanCrashReport(row interface{ Scan(...any) error }) (*models.CrashReport, error) {
 	var r models.CrashReport
 	err := row.Scan(&r.ID, &r.ClientReportID, &r.OccurredAt, &r.CreatedAt,
@@ -391,6 +406,14 @@ func (s *Server) createCrashReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	// Prune BEFORE the insert/replay lookup: pruning afterwards
+	// could delete the very report a replay is about to return,
+	// answering 200 for a report that no longer exists. An expired
+	// replay target is pruned here and then re-inserted as new.
+	if err := pruneCrashReports(ctx, tx, nowT); err != nil {
+		s.fail(w, err)
+		return
+	}
 	// client_report_id makes a retried upload (response lost after
 	// the server stored it) return the original report instead of
 	// a duplicate. The partial unique index only covers non-empty
@@ -437,9 +460,14 @@ func (s *Server) createCrashReport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := pruneCrashReports(ctx, tx, nowT); err != nil {
-		s.fail(w, err)
-		return
+	if inserted > 0 {
+		// Enforce the count cap for the row just added. A replay
+		// adds nothing and must not prune (it could delete the
+		// replayed report itself).
+		if err := pruneCrashReports(ctx, tx, nowT); err != nil {
+			s.fail(w, err)
+			return
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		s.fail(w, err)
@@ -462,15 +490,14 @@ func (s *Server) listCrashReports(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	// Opportunistic retention (see crashReportRetention). A prune
-	// failure must not hide the reports that exist, so log and
-	// continue rather than failing the list.
-	if err := pruneCrashReports(ctx, s.DB, time.Now().UTC()); err != nil {
-		s.logger().Warn("pruning crash reports failed", "err", err)
-	}
+	nowT := time.Now().UTC()
+	s.maybePruneCrashReports(ctx, nowT)
+	cutoff := nowT.Add(-crashReportRetention).Format(time.RFC3339)
 	var total int
 	if err := s.DB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM crash_reports`).Scan(&total); err != nil {
+		`SELECT COUNT(*) FROM (SELECT id FROM crash_reports
+		 WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?)`,
+		cutoff, maxCrashReportsKept).Scan(&total); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -479,8 +506,9 @@ func (s *Server) listCrashReports(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.DB.QueryContext(ctx,
 		`SELECT id, client_report_id, occurred_at, created_at, app_version,
 		        android_version, device_model, exception_type
-		 FROM crash_reports ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-		limit, offset)
+		 FROM crash_reports WHERE created_at >= ?
+		 ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+		cutoff, limit, offset)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -532,17 +560,19 @@ func (s *Server) getCrashReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "resource not found")
 		return
 	}
-	// Opportunistic retention, as on create/list: an expired
-	// report must not stay readable by direct id just because
-	// nobody lists or uploads. A prune failure is logged and the
-	// read continues, matching list.
-	if err := pruneCrashReports(r.Context(), s.DB, time.Now().UTC()); err != nil {
-		s.logger().Warn("pruning crash reports failed", "err", err)
-	}
+	// An expired or over-cap report must not stay readable by
+	// direct id: filter in the query (no DELETE per read) and
+	// prune at most hourly.
+	nowT := time.Now().UTC()
+	s.maybePruneCrashReports(r.Context(), nowT)
+	cutoff := nowT.Add(-crashReportRetention).Format(time.RFC3339)
 	report, err := scanCrashReport(s.DB.QueryRowContext(r.Context(),
 		`SELECT id, client_report_id, occurred_at, created_at,
 		        app_version, android_version, device_model, exception_type, stack_trace
-		 FROM crash_reports WHERE id=?`, id))
+		 FROM crash_reports WHERE id=? AND created_at >= ?
+		   AND id IN (SELECT id FROM crash_reports
+		              ORDER BY created_at DESC, id DESC LIMIT ?)`,
+		id, cutoff, maxCrashReportsKept))
 	if err == sql.ErrNoRows {
 		writeErr(w, http.StatusNotFound, "not_found", "resource not found")
 		return

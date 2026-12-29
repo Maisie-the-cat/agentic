@@ -8,9 +8,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
@@ -145,13 +145,15 @@ fun ReportsScreen(
             )
         },
     ) { padding ->
-        Column(
+        // LazyColumn: up to 100 server report cards must not all
+        // compose at once in a scrolling Column.
+        LazyColumn(
             Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
                 .padding(horizontal = Spacing.lg)
         ) {
+          item {
             SectionTitle("Send crash reports to your server")
             Row(
                 Modifier.fillMaxWidth(),
@@ -266,7 +268,9 @@ fun ReportsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(Spacing.sm))
-                pending.forEach { queued ->
+            }
+          }
+          items(pending, key = { it.file.name }) { queued ->
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(Spacing.md)) {
                             MetaRow("Crashed", queued.report.occurredAt)
@@ -279,7 +283,9 @@ fun ReportsScreen(
                         }
                     }
                     Spacer(Modifier.height(Spacing.sm))
-                }
+          }
+          item {
+            if (pending.isNotEmpty()) {
                 Row {
                     if (enabled == true) {
                         Button(
@@ -333,7 +339,9 @@ fun ReportsScreen(
                     )
                     Spacer(Modifier.height(Spacing.sm))
                 }
-                serverReports.forEach { report ->
+            }
+          }
+          items(serverReports, key = { it.id }) { report ->
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(Spacing.md)) {
                             MetaRow("Crashed", report.occurredAt)
@@ -369,9 +377,8 @@ fun ReportsScreen(
                         }
                     }
                     Spacer(Modifier.height(Spacing.sm))
-                }
-            }
-
+          }
+          item {
             selected?.let { report ->
                 SectionTitle("Report #${report.id}")
                 MetaRow("Crashed", report.occurredAt)
@@ -395,6 +402,7 @@ fun ReportsScreen(
             }
 
             Spacer(Modifier.height(Spacing.xxl))
+          }
         }
     }
 

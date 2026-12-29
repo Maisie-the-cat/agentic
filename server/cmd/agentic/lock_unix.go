@@ -30,6 +30,23 @@ func acquireDataDirLock(lockPath string) (*dataDirLock, error) {
 	return &dataDirLock{f: f}, nil
 }
 
+// acquireDataDirSharedLock takes a shared lock: token rotation,
+// backup and doctor hold it so restore (exclusive) cannot swap the
+// data directory mid-operation, while still allowing the running
+// server (which also holds it shared, plus its own exclusive
+// server lock) to keep serving.
+func acquireDataDirSharedLock(lockPath string) (*dataDirLock, error) {
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("data directory is being restored; retry when the restore finishes")
+	}
+	return &dataDirLock{f: f}, nil
+}
+
 func (l *dataDirLock) release() {
 	if l == nil || l.f == nil {
 		return

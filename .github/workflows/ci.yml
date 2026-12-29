@@ -3,11 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
+    # Version tags get the full run, including the signed release APK
+    # (see the android job: signing secrets are only ever exposed on
+    # push/workflow_dispatch, never on pull_request).
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 # Least privilege: CI only reads the repo. (setup-gradle's cache and
 # setup-go's cache use the Actions cache service, not GITHUB_TOKEN write.
-# CodeQL lives in codeql.yml because it needs security-events: write.)
+# CodeQL lives in codeql.yml because it needs security-events: write.
+# upload-artifact needs no extra permission either.)
 permissions:
   contents: read
 
@@ -17,8 +23,56 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Path filtering: on a PR, only run the jobs whose inputs changed
+  # (a docs-only PR runs none of them). Pushes to main, tags and
+  # manual runs always run everything, so main is never left
+  # unverified by a filtering mistake. A skipped job reports as
+  # success, so this is safe with required status checks.
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      server: ${{ steps.filter.outputs.server }}
+      macos: ${{ steps.filter.outputs.macos }}
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "server=true" >> "$GITHUB_OUTPUT"
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
+          echo "Changed files:"; echo "$files"
+          server=false; macos=false; android=false
+          while IFS= read -r f; do
+            case "$f" in
+              server/*) server=true; macos=true ;;
+              android/*) android=true ;;
+              Formula/*) macos=true ;;
+              .github/workflows/ci.yml|.github/actions/*) server=true; macos=true; android=true ;;
+              .github/go-tools/*) server=true ;;
+            esac
+          done < <(printf '%s\n' "$files")
+          echo "server=$server" >> "$GITHUB_OUTPUT"
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          echo "android=$android" >> "$GITHUB_OUTPUT"
+
   server:
     name: Server (Go)
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -30,7 +84,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Go version comes from server/go.mod (currently go 1.23.0) so CI
+      # Go version comes from server/go.mod (currently go 1.26.12) so CI
       # cannot drift from the module's declared version. Note dependencies
       # may still trigger a toolchain download if they require newer Go.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -44,17 +98,26 @@ jobs:
             echo "Unformatted Go files:"; echo "$unformatted"; exit 1
           fi
       - run: go vet ./...
-      # staticcheck/govulncheck are pinned to exact versions compatible
-      # with the module's Go 1.23 (newer staticcheck needs newer Go;
-      # govulncheck v1.1.4 is known to crash under much newer Go, which
-      # CI does not use). Dependabot cannot see `go run pkg@version`
-      # pins, so bump these deliberately, together with go.mod's Go
-      # version. govulncheck queries the Go vulnerability database, so
-      # this step needs network access to vuln.go.dev.
+      # staticcheck/govulncheck versions live in .github/go-tools/go.mod
+      # so Dependabot (gomod ecosystem) can propose bumps; this step
+      # reads the pinned require version and runs exactly that.
+      # staticcheck v0.8.2 (2026.2.2) and govulncheck v1.11.0 both
+      # require Go >= 1.26, matching server/go.mod's 1.26.12; bump
+      # them together with the Go version. govulncheck queries the Go
+      # vulnerability database, so it needs network access to
+      # vuln.go.dev.
       - name: staticcheck
-        run: go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 ./...
+        run: |
+          v="$(awk '$1 == "honnef.co/go/tools" {print $2}' ../.github/go-tools/go.mod)"
+          test -n "$v"
+          echo "staticcheck $v"
+          go run "honnef.co/go/tools/cmd/staticcheck@$v" ./...
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+        run: |
+          v="$(awk '$1 == "golang.org/x/vuln" {print $2}' ../.github/go-tools/go.mod)"
+          test -n "$v"
+          echo "govulncheck $v"
+          go run "golang.org/x/vuln/cmd/govulncheck@$v" ./...
       # -race needs cgo/gcc, present on ubuntu-latest. -count=1 defeats
       # the test-result cache so CI always really runs the suite.
       - run: go test -race -count=1 ./...
@@ -67,6 +130,8 @@ jobs:
   # Whether to keep it if macOS runners keep cancelling is Samuel's call.
   macos:
     name: macOS + Homebrew formula
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -120,6 +185,8 @@ jobs:
 
   android:
     name: Android
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -129,57 +196,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # AGP 8.7.3 (gradle/libs.versions.toml) requires JDK 17; the app
-      # also compiles to JVM 17 bytecode.
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: "17"
-      # The Gradle wrapper (8.9, matching AGP 8.7.3) is committed, so
-      # setup-gradle only needs to provide caching; ./gradlew pins the
-      # Gradle version.
-      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-      # ubuntu-latest ships an Android SDK (ANDROID_HOME) with licences
-      # accepted, but the exact platforms/build-tools vary by image, and
-      # sdkmanager is NOT on PATH (calling it bare exits 127). Resolve it
-      # from ANDROID_HOME/ANDROID_SDK_ROOT. compileSdk/targetSdk are 35,
-      # so make sure that platform and a matching build-tools are present
-      # (no-op if already installed).
-      - name: Ensure Android SDK platform 35
+      # JDK 17 + Gradle cache + SDK platform 35, shared with codeql.yml.
+      - uses: ./.github/actions/setup-android
+      # One Gradle invocation for everything unsigned: unit tests,
+      # lint (lintDebug fails the build on lint errors — intentional),
+      # debug APK, and instrumented-test compilation. There is no
+      # androidTest source set yet, so the last only proves the
+      # androidTest compile classpath resolves; it starts compiling
+      # real tests the moment any are added. Nothing runs on an
+      # emulator. No signing secrets are in this step's environment.
+      - name: Unit tests, lint, debug APK, instrumented-test compile
         run: |
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          echo "SDK_ROOT=$SDK_ROOT"
-          SDKMANAGER="$(command -v sdkmanager || true)"
-          if [ -z "$SDKMANAGER" ]; then
-            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          fi
-          test -x "$SDKMANAGER"
-          "$SDKMANAGER" --list_installed | grep -E 'platforms;android-35|build-tools;35' || true
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
-      # One invocation: unit tests, lint, and the debug APK. lintDebug
-      # can fail the build on lint errors — that is intentional.
-      - name: Unit tests
-        run: ./gradlew --no-daemon testDebugUnitTest 2>&1 | tee /tmp/gradle-test.log; test ${PIPESTATUS[0]} -eq 0
-      - name: Lint
-        run: ./gradlew --no-daemon lintDebug
-      - name: Assemble debug APK
-        run: ./gradlew --no-daemon assembleDebug
-      - name: Surface test/lint failures
-        if: failure()
-        run: |
-          for f in $(find app/build -name 'TEST-*.xml' -o -name 'lint-results-debug.txt' 2>/dev/null | head -20); do
-            echo "::group::$f"; grep -E 'failure|error|Error:' "$f" | head -40 | while IFS= read -r line; do echo "::error::$line"; done; echo "::endgroup::"
-          done
-          grep -E 'FAILED|FAILURE|error:|e: file|Exception|AssertionError|expected|but was' /tmp/gradle-test.log 2>/dev/null | head -40 | while IFS= read -r line; do echo "::error::$line"; done
-      # Release/R8 build, signed when keystore secrets exist (below).
-      # Signed release when the keystore secrets are configured
-      # (ANDROID_KEYSTORE_BASE64 / _PASSWORD / ANDROID_KEY_ALIAS /
-      # ANDROID_KEY_PASSWORD in repo Actions secrets). The keystore
-      # is decoded to a temp file outside the checkout and deleted
-      # afterwards; without the secrets this stays an unsigned R8
-      # build and says so.
-      - name: Assemble release APK (R8, signed if secrets present)
+          set -o pipefail
+          ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug \
+            compileDebugAndroidTestKotlin 2>&1 | tee /tmp/gradle.log
+      # Release/R8 build. Signing secrets are exposed ONLY on trusted
+      # events (push to main, version tags, manual dispatch) — never
+      # on pull_request, where the code being built is unreviewed.
+      # PRs get the unsigned R8 build in the next step instead, which
+      # proves shrinking/obfuscation without touching the keystore.
+      - name: Assemble release APK (signed, trusted events only)
+        id: release-signed
+        if: github.event_name != 'pull_request'
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -191,18 +229,69 @@ jobs:
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
             trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
           else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; release APK will be unsigned"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; release APK will be unsigned and will not be uploaded"
           fi
           ./gradlew --no-daemon assembleRelease
-          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          APK="$(find app/build/outputs/apk/release -name '*.apk' | head -1)"
+          test -n "$APK"
           echo "release APK: $APK"
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)
+            APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)"
             "$APKSIGNER" verify --verbose --print-certs "$APK"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "apk=$GITHUB_WORKSPACE/android/$APK" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
-      # Instrumented tests: there is no androidTest source set yet, so
-      # this currently only proves the androidTest compile classpath
-      # resolves; it starts compiling real tests the moment any are
-      # added. It does not run them (no emulator in CI).
-      - name: Compile instrumented tests
-        run: ./gradlew --no-daemon compileDebugAndroidTestKotlin
+      - name: Assemble release APK (unsigned, pull requests)
+        if: github.event_name == 'pull_request'
+        run: ./gradlew --no-daemon assembleRelease
+      # The signed APK is the deliverable of a main/tag build: keep it
+      # as a workflow artifact instead of building it and throwing it
+      # away. (Artifacts expire; this is not a release channel.)
+      - name: Upload signed release APK
+        if: steps.release-signed.outputs.signed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentic-signed-apk-${{ github.sha }}
+          path: ${{ steps.release-signed.outputs.apk }}
+          if-no-files-found: error
+          retention-days: 30
+      # Surface failures as annotations. Test/lint output is
+      # PR-controlled text, so escape it for the workflow-command
+      # format (% first, then CR/LF) — otherwise a crafted test name
+      # or lint message containing %0A::error::... could inject
+      # workflow commands into the log.
+      - name: Surface test/lint failures
+        if: failure()
+        run: |
+          esc() {
+            local s="$1"
+            s="${s//%/%25}"
+            s="${s//$'\r'/%0D}"
+            s="${s//$'\n'/%0A}"
+            printf '%s' "$s"
+          }
+          find app/build \( -name 'TEST-*.xml' -o -name 'lint-results-debug.txt' \) -print0 2>/dev/null \
+            | head -z -n 20 \
+            | while IFS= read -r -d '' f; do
+                echo "::group::$(esc "$f")"
+                grep -E 'failure|error|Error:' "$f" | head -40 \
+                  | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
+                echo "::endgroup::"
+              done
+          grep -E 'FAILED|FAILURE|error:|e: file|Exception|AssertionError|expected|but was' \
+            /tmp/gradle.log 2>/dev/null | head -40 \
+            | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
+      # Keep the reports themselves for debugging a red run.
+      - name: Upload test/lint reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-reports-${{ github.sha }}
+          path: |
+            android/app/build/reports/
+            android/app/build/test-results/
+            android/app/build/outputs/androidTest-results/
+          if-no-files-found: ignore
+          retention-days: 7

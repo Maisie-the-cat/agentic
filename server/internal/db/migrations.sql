@@ -85,6 +85,8 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   content_type TEXT NOT NULL DEFAULT '',
   response_body BLOB,
   created_at TEXT NOT NULL,
+  owner_token TEXT NOT NULL DEFAULT '',
+  lease_expires_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (key, method, path)
 );
 CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);

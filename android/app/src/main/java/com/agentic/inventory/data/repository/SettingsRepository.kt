@@ -15,8 +15,11 @@ import com.agentic.inventory.data.api.ServerSettings
 import com.agentic.inventory.data.api.normaliseBaseUrl
 import com.agentic.inventory.security.AppLockSettings
 import com.agentic.inventory.security.AppLockTimeout
+import java.security.InvalidKeyException
 import java.security.MessageDigest
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -151,17 +154,34 @@ class SettingsRepository(private val context: Context) {
     }
 
     private fun encryptToken(token: String): String {
-        // If the existing key was invalidated (lock-screen change etc.)
-        // encryption throws: drop it and retry once with a fresh key so
-        // re-pairing works instead of crashing. Any token encrypted
-        // under the old key was already unreadable.
-        val payload = runCatching {
+        // Only a *permanently* invalidated key (lock-screen change
+        // etc.) is dropped and replaced: any token under it was
+        // already unreadable, and re-pairing must work. A transient
+        // Keystore failure must never destroy the key — and with it
+        // the still-valid stored token — so it propagates and the
+        // save fails with the old credential intact.
+        val payload = try {
             TokenCrypto.encrypt(KeystoreKey.get(), token)
-        }.getOrElse {
+        } catch (e: Exception) {
+            if (!isPermanentlyInvalidated(e)) throw e
             KeystoreKey.delete()
             TokenCrypto.encrypt(KeystoreKey.get(), token)
         }
         return Base64.encodeToString(payload, Base64.NO_WRAP)
+    }
+
+    private fun isPermanentlyInvalidated(e: Throwable): Boolean {
+        var cause: Throwable? = e
+        while (cause != null) {
+            if (cause is KeyPermanentlyInvalidatedException ||
+                cause is UnrecoverableKeyException ||
+                cause is InvalidKeyException
+            ) {
+                return true
+            }
+            cause = cause.cause
+        }
+        return false
     }
 
     val settings: Flow<ServerSettings> = context.dataStore.data.map { prefs ->
@@ -246,9 +266,12 @@ class SettingsRepository(private val context: Context) {
 
     /**
      * Save server+token. Returns true if the server identity changed
-     * (different normalised URL or token): device-local cover-photo
-     * choices belong to the old server's item/photo ids and are cleared
-     * in the same edit; the caller clears Room + image caches.
+     * (different normalised URL or token, including first configure /
+     * unconfigure): device-local cover-photo choices and the stored
+     * cache identity are cleared in the same edit, so a process death
+     * before the caller clears Room + image caches cannot resurrect
+     * the old library under the new server; the caller then clears
+     * Room + image caches.
      */
     suspend fun saveServer(baseUrl: String, token: String): Boolean =
         mutex.withLock { saveServerLocked(baseUrl, token) }
@@ -262,7 +285,7 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.BASE_URL] ?: "",
                 decryptToken(prefs[Keys.TOKEN_ENCRYPTED]),
             )
-            changed = oldOwner != null && oldOwner != newOwner
+            changed = oldOwner != newOwner
             prefs[Keys.BASE_URL] = baseUrl.trim()
             if (trimmedToken.isEmpty()) {
                 prefs.remove(Keys.TOKEN_ENCRYPTED)
@@ -270,7 +293,15 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.TOKEN_ENCRYPTED] = encryptToken(trimmedToken)
             }
             prefs.remove(Keys.TOKEN_PLAINTEXT)
-            if (changed) prefs.remove(Keys.COVER_PHOTOS)
+            if (changed) {
+                prefs.remove(Keys.COVER_PHOTOS)
+                // Drop the cache identity in the SAME edit as the new
+                // server/token: if the process dies before the caller
+                // clears Room/Coil, the first cache read after restart
+                // sees stored != current and shows empty, never the
+                // previous server's library under the new server.
+                prefs.remove(Keys.CACHE_OWNER)
+            }
         }
         decryptCache = null
         return changed
@@ -289,10 +320,22 @@ class SettingsRepository(private val context: Context) {
      * device-local UI gate, not server configuration). Defaults to
      * off with a 1-minute background timeout.
      */
+    /**
+     * App-lock enabled is mirrored in a separate SharedPreferences
+     * file: if the DataStore file corrupts and is replaced with
+     * empty preferences, the opt-in must not silently reset to off
+     * (fail open). The mirror is only a fallback when the DataStore
+     * key is absent; an explicit stored value always wins.
+     */
+    private val appLockMirror by lazy {
+        context.getSharedPreferences("app_lock_mirror", Context.MODE_PRIVATE)
+    }
+
     val appLockSettings: Flow<AppLockSettings> =
         context.dataStore.data.map { prefs ->
             AppLockSettings(
-                enabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
+                enabled = prefs[Keys.APP_LOCK_ENABLED]
+                    ?: appLockMirror.getBoolean("enabled", false),
                 timeout = AppLockTimeout.fromSeconds(
                     prefs[Keys.APP_LOCK_TIMEOUT_SECONDS]
                 ),
@@ -300,6 +343,9 @@ class SettingsRepository(private val context: Context) {
         }.distinctUntilChanged()
 
     suspend fun saveAppLockEnabled(enabled: Boolean) {
+        // Mirror first (synchronous commit), then DataStore: a crash
+        // between them still fails closed for "enabled".
+        appLockMirror.edit().putBoolean("enabled", enabled).commit()
         context.dataStore.edit { prefs ->
             prefs[Keys.APP_LOCK_ENABLED] = enabled
         }
@@ -340,7 +386,23 @@ class SettingsRepository(private val context: Context) {
      * is device-local and labelled as such in the UI.
      */
     val coverPhotos: Flow<Map<Long, Long>> = context.dataStore.data.map { prefs ->
-        parseCoverPhotos(prefs[Keys.COVER_PHOTOS])
+        // Scope-gated like the Room cache: cover choices are only
+        // readable when the cache identity matches the configured
+        // server, so a previous server's item/photo ids never apply
+        // after a server change (even across process death).
+        val owner = cacheOwnerFor(
+            prefs[Keys.BASE_URL] ?: "",
+            if (prefs[Keys.TOKEN_ENCRYPTED] != null) {
+                decryptToken(prefs[Keys.TOKEN_ENCRYPTED])
+            } else {
+                prefs[Keys.TOKEN_PLAINTEXT] ?: ""
+            },
+        )
+        if (owner == null || prefs[Keys.CACHE_OWNER] != owner) {
+            emptyMap()
+        } else {
+            parseCoverPhotos(prefs[Keys.COVER_PHOTOS])
+        }
     }.distinctUntilChanged()
 
     suspend fun setCoverPhoto(itemId: Long, photoId: Long) {

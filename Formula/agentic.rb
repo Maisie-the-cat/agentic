@@ -35,12 +35,20 @@ class Agentic < Formula
   license "GPL-3.0-only"
   head "https://github.com/Maisie-the-cat/agentic.git", branch: "main"
 
-  # server/go.mod requires Go 1.23.0; Homebrew's go formula tracks a much
-  # newer release, which satisfies that. There is no supported way to pin
-  # a minimum Go version in a formula dependency.
+  # server/go.mod requires Go 1.26.12 (keep this comment in step with
+  # it; CI reads the version from go.mod, this formula cannot).
+  # Homebrew's go formula tracks a current release, which should
+  # satisfy that, but there is no supported way to pin a minimum Go
+  # version in a formula dependency — so `install` checks below and
+  # fails with a clear message instead of a toolchain error.
   depends_on "go" => :build
 
   def install
+    go_version = Utils.safe_popen_read("go", "version")[/go(\d+\.\d+\.\d+)/, 1]
+    if go_version && Version.new(go_version) < Version.new("1.26.12")
+      odie "agentic requires Go >= 1.26.12 (server/go.mod); found #{go_version}. " \
+           "Upgrade Homebrew's go formula: brew upgrade go"
+    end
     cd "server" do
       # std_go_args supplies -trimpath and -o bin/agentic; passing ldflags
       # replaces its default "-s -w", so repeat them. For a HEAD build

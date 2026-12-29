@@ -180,11 +180,7 @@ open class CrashReportClient(
         }
         val allowedHttp = base.toHttpUrlOrNull()
             ?.takeIf { it.scheme == "http" }?.let { originOf(it) }
-        val client = SharedHttpClient.newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .addNetworkInterceptor(guardedNetworkInterceptor { allowedHttp })
-            .build()
+        val client = clientFor(allowedHttp)
         val request = build(base)
             .header("Accept", "application/json")
             .header("Authorization", "Bearer ${current.token}")
@@ -226,6 +222,21 @@ open class CrashReportClient(
         // request(cap + 1) only returns short of the cap at EOF,
         // so the buffer now holds the whole body.
         return source.buffer.readUtf8()
+    }
+
+    // One client per allowed cleartext origin, cached instead of
+    // minting a new OkHttpClient (and interceptor chain) per call.
+    @Volatile private var cachedClient: Pair<String?, okhttp3.OkHttpClient>? = null
+
+    private fun clientFor(allowedHttp: String?): okhttp3.OkHttpClient {
+        cachedClient?.let { if (it.first == allowedHttp) return it.second }
+        val client = SharedHttpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addNetworkInterceptor(guardedNetworkInterceptor { allowedHttp })
+            .build()
+        cachedClient = allowedHttp to client
+        return client
     }
 
     companion object {
@@ -301,11 +312,20 @@ class CrashReporter(
      */
     fun enqueue(thread: Thread, throwable: Throwable) {
         val occurred = now().truncatedTo(ChronoUnit.SECONDS)
+        // Bound BEFORE scrubbing: stackTraceToString() of a deep/
+        // recursive crash can be megabytes, and running a dozen
+        // regexes over it on the crashing thread (then truncating)
+        // wastes exactly the moment the process is dying. The bound
+        // keeps 8 KiB of slack past the final cap so a secret
+        // straddling the truncation point is still scrubbed whole.
         val stack = buildString {
             append("Thread: ")
-            append(CrashScrubber.scrub(thread.name).take(100))
+            append(CrashScrubber.scrub(thread.name.take(200)).take(100))
             append('\n')
-            append(throwable.stackTraceToString())
+            append(
+                throwable.stackTraceToString()
+                    .take(MAX_STACK_CHARS + 8192)
+            )
         }
         val report = CrashReportUploadDto(
             clientReportId = UUID.randomUUID().toString(),
@@ -433,6 +453,15 @@ class CrashReporter(
                 if (!pinned) {
                     pinnedServer = server
                     pinned = true
+                    if (server == null) {
+                        // No server configured at pin time: stop
+                        // rather than upload with an unpinned
+                        // (null) expectation, which a server
+                        // configured mid-run could then satisfy.
+                        error = "No server is configured, so queued " +
+                            "reports were not sent."
+                        break
+                    }
                 } else if (server != pinnedServer) {
                     error = "The configured server changed, so " +
                         "uploading stopped rather than sending " +
@@ -523,7 +552,8 @@ class CrashReporter(
     }
 
     private fun shortField(value: String, max: Int): String =
-        CrashScrubber.scrub(value)
+        // Bound before scrubbing, as with the stack trace.
+        CrashScrubber.scrub(value.take(max * 4))
             .replace(Regex("[\\r\\n\\t]"), " ")
             .trim()
             .take(max)

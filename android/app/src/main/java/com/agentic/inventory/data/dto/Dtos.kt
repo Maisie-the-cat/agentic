@@ -65,6 +65,13 @@ data class ItemUpsertDto(
     val notes: String? = null,
     val rating: Int? = null,
     val tags: List<String> = emptyList(),
+    /**
+     * Optimistic concurrency for PUT only: the updated_at the edit
+     * form was initialised from. The server 409s if the item has
+     * changed since, instead of a stale form overwriting newer data.
+     * Null (omitted) on create.
+     */
+    @SerialName("expected_updated_at") val expectedUpdatedAt: String? = null,
 )
 
 @Serializable

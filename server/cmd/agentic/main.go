@@ -181,6 +181,61 @@ func lockPathFor(dataDir string) (string, error) {
 	return filepath.Join(filepath.Dir(abs), "."+filepath.Base(abs)+".agentic.lock"), nil
 }
 
+// dataLockPathFor is the shared/exclusive data lock (restore takes
+// it exclusively; serve/token/backup/doctor share it), distinct
+// from the server lock above (serve/restore exclusive) so token
+// rotation and backup still work while the server runs.
+func dataLockPathFor(dataDir string) (string, error) {
+	abs, err := filepath.Abs(dataDir)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if abs == filepath.Dir(abs) {
+		return "", fmt.Errorf("data directory must not be the filesystem root")
+	}
+	return filepath.Join(filepath.Dir(abs), "."+filepath.Base(abs)+".agentic-data.lock"), nil
+}
+
+// acquireSharedDataLock locks an existing data directory shared.
+// It refuses (without creating anything) when there is no database,
+// so a typo'd --data-dir still fails cleanly.
+func acquireSharedDataLock(dataDir string) (*dataDirLock, error) {
+	if _, err := os.Stat(filepath.Join(dataDir, "agentic.db")); err != nil {
+		return nil, fmt.Errorf("no agentic database at %s; check --data-dir (run `agentic serve` once to initialise a new data directory)",
+			filepath.Join(dataDir, "agentic.db"))
+	}
+	lockPath, err := dataLockPathFor(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return nil, err
+	}
+	return acquireDataDirSharedLock(lockPath)
+}
+
+// syncDirPath fsyncs a directory so a creation/rename inside it is
+// durable across a crash (syncing only the file is not enough).
+// Best-effort where directory sync is unsupported.
+func syncDirPath(dir string) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_ = f.Sync()
+}
+
+func syncFilePath(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
 func serve(args []string, log *slog.Logger) error {
 	cfg, rest, err := parseFlags("serve", args, true)
 	if err != nil {
@@ -245,6 +300,17 @@ func serve(args []string, log *slog.Logger) error {
 		return err
 	}
 	defer lock.release()
+	dataLockPath, err := dataLockPathFor(cfg.DataDir)
+	if err != nil {
+		listener.Close()
+		return err
+	}
+	dataLock, err := acquireDataDirSharedLock(dataLockPath)
+	if err != nil {
+		listener.Close()
+		return err
+	}
+	defer dataLock.release()
 	conn, err := db.Open(cfg.DataDir)
 	if err != nil {
 		listener.Close()
@@ -393,7 +459,14 @@ func tokenCmd(args []string) error {
 	}
 	// Require an existing database: a typo'd --data-dir must fail,
 	// not create a fresh inventory and print a token for it. No
-	// migrations/repair run here either.
+	// migrations/repair run here either. The shared data lock
+	// excludes a concurrent restore swapping the directory, while
+	// still allowing rotation against the running server.
+	lock, err := acquireSharedDataLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
 	conn, err := db.OpenExisting(cfg.DataDir)
 	if err != nil {
 		return err
@@ -439,6 +512,11 @@ func backupCmd(args []string) error {
 	if err := cfg.ValidateDataDir(); err != nil {
 		return err
 	}
+	lock, err := acquireSharedDataLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
 	conn, err := db.OpenExisting(cfg.DataDir)
 	if err != nil {
 		return err
@@ -478,13 +556,19 @@ func backup(conn *sql.DB, dataDir, dest string) error {
 		defer os.RemoveAll(tmpDir)
 		dbDest = filepath.Join(tmpDir, "agentic.db")
 	}
-	escaped := strings.ReplaceAll(dbDest, "'", "''")
-	if _, err := conn.Exec(`VACUUM INTO '` + escaped + `'`); err != nil {
+	// VACUUM INTO takes an expression, so the destination path is a
+	// bound parameter: no SQL text is built from the (user-supplied)
+	// path, and quotes in it need no escaping.
+	if _, err := conn.Exec(`VACUUM INTO ?`, dbDest); err != nil {
 		return fmt.Errorf("vacuum: %w", err)
 	}
 	// A backup contains the token hash and the whole inventory.
 	_ = os.Chmod(dbDest, 0o600)
+	if err := syncFilePath(dbDest); err != nil {
+		return fmt.Errorf("sync backup: %w", err)
+	}
 	if !isTar {
+		syncDirPath(filepath.Dir(dest))
 		fmt.Println("Backup written to", dest, "(database only; use a .tar.gz path to include photos)")
 		return nil
 	}
@@ -574,6 +658,7 @@ func backup(conn *sql.DB, dataDir, dest string) error {
 		return err
 	}
 	complete = true
+	syncDirPath(filepath.Dir(dest))
 	fmt.Println("Backup written to", dest, "(database + photos)")
 	return nil
 }
@@ -673,6 +758,17 @@ func restore(dataDir, src string, force bool) error {
 		return err
 	}
 	defer lock.release()
+	// Exclusive data lock: token/backup/doctor (shared holders)
+	// must not be mid-operation while the directory is swapped.
+	dataLockPath, err := dataLockPathFor(target)
+	if err != nil {
+		return err
+	}
+	dataLock, err := acquireDataDirLock(dataLockPath)
+	if err != nil {
+		return fmt.Errorf("data directory is in use by a running agentic server, token, backup or doctor command; stop it first")
+	}
+	defer dataLock.release()
 	staging, err := os.MkdirTemp(parent, ".agentic-restore-*")
 	if err != nil {
 		return err
@@ -705,6 +801,21 @@ func restore(dataDir, src string, force bool) error {
 	}
 	_ = os.Chmod(staging, 0o700)
 	_ = os.Chmod(filepath.Join(staging, "agentic.db"), 0o600)
+	// Durability: sync staged files and directories before the
+	// rename, and the parent after it, so a crash cannot leave a
+	// renamed-but-empty data directory.
+	if err := syncFilePath(filepath.Join(staging, "agentic.db")); err != nil {
+		return err
+	}
+	if entries, err := os.ReadDir(filepath.Join(staging, "photos")); err == nil {
+		for _, e := range entries {
+			if e.Type().IsRegular() {
+				_ = syncFilePath(filepath.Join(staging, "photos", e.Name()))
+			}
+		}
+	}
+	syncDirPath(filepath.Join(staging, "photos"))
+	syncDirPath(staging)
 
 	aside := ""
 	if _, err := os.Lstat(target); err == nil {
@@ -726,6 +837,7 @@ func restore(dataDir, src string, force bool) error {
 		}
 		return fmt.Errorf("install restored data: %w", err)
 	}
+	syncDirPath(parent)
 	fmt.Println("Restored", src, "to", target)
 	if aside != "" {
 		fmt.Println("Previous data kept at", aside)
@@ -865,6 +977,9 @@ func extractBackupTar(src, staging string) error {
 			return err
 		}
 		_, copyErr := io.Copy(out, io.LimitReader(tr, limit+1))
+		if copyErr == nil {
+			copyErr = out.Sync()
+		}
 		closeErr := out.Close()
 		if copyErr != nil {
 			return copyErr
@@ -890,6 +1005,9 @@ func copyFile(src, dest string, limit int64) error {
 		return err
 	}
 	n, copyErr := io.Copy(out, io.LimitReader(in, limit+1))
+	if copyErr == nil {
+		copyErr = out.Sync()
+	}
 	closeErr := out.Close()
 	if copyErr != nil {
 		return copyErr
@@ -917,7 +1035,7 @@ var expectedColumns = map[string][]string{
 	"photos":           {"id", "item_id", "filename", "mime", "size", "created_at"},
 	"loans":            {"id", "item_id", "borrower", "loaned_at", "due_at", "returned_at", "notes"},
 	"settings":         {"key", "value"},
-	"idempotency_keys": {"key", "method", "path", "request_hash", "status", "content_type", "response_body", "created_at"},
+	"idempotency_keys": {"key", "method", "path", "request_hash", "status", "content_type", "response_body", "created_at", "owner_token", "lease_expires_at"},
 	"crash_reports":    {"id", "client_report_id", "occurred_at", "created_at", "app_version", "android_version", "device_model", "exception_type", "stack_trace"},
 }
 
@@ -941,6 +1059,9 @@ func validateRestoredDB(path string) error {
 	if version > db.SchemaVersion {
 		return fmt.Errorf("schema version %d is newer than this binary supports (%d)", version, db.SchemaVersion)
 	}
+	if err := validateSchemaDefinitions(conn, version); err != nil {
+		return err
+	}
 	// Tables and columns must match the expected schema exactly
 	// (idempotency_keys and crash_reports are optional: older
 	// backups predate them, and both are recreated on first serve).
@@ -963,6 +1084,10 @@ func validateRestoredDB(path string) error {
 			want["name_fold"] = true
 		}
 		for _, c := range cols {
+			if (c == "owner_token" || c == "lease_expires_at") && table == "idempotency_keys" {
+				delete(want, c) // optional: older backups predate owner leases
+				continue
+			}
 			if c == "name_fold" && (table == "categories" || table == "tags") {
 				delete(want, c) // present in v2, tolerated if a v1 DB was migrated partially
 				continue
@@ -1195,4 +1320,428 @@ func reconcileRestoredPhotos(staging string) ([]string, error) {
 		warnings = append(warnings, fmt.Sprintf("removed %d photo file(s) from the backup that no database record referenced", orphans))
 	}
 	return warnings, nil
+}
+
+// --- schema definition validation ---
+//
+// validateRestoredDB used to trust object *names*: a crafted backup
+// could keep every expected name while changing what they mean —
+// a trigger body that deletes rows on insert, a non-unique index
+// squatting on idx_loans_one_active, a column retyped so values
+// coerce, an extra UNIQUE constraint or CHECK that rejects future
+// writes, an extra table/view. The checks below compare the actual
+// definitions (column types/nullability/PK, foreign keys, CHECKs,
+// index uniqueness/columns/partial predicates, trigger bodies)
+// against the expected schema and reject anything else. Older
+// backups stay acceptable: name_fold and the idempotency
+// owner/lease columns are optional, idempotency_keys/crash_reports
+// may be absent, and a version-1 FTS update trigger is allowed.
+
+type colSpec struct {
+	typ     string
+	notNull bool
+	pk      int
+}
+
+func col(typ string, notNull bool) colSpec { return colSpec{typ: typ, notNull: notNull} }
+func pkCol(typ string, pk int) colSpec     { return colSpec{typ: typ, pk: pk} }
+
+var expectedSchema = map[string]map[string]colSpec{
+	"categories": {"id": pkCol("INTEGER", 1), "name": col("TEXT", true),
+		"name_fold": col("TEXT", true), "icon": col("TEXT", true),
+		"color": col("TEXT", true), "created_at": col("TEXT", true)},
+	"locations": {"id": pkCol("INTEGER", 1), "name": col("TEXT", true),
+		"parent_id": col("INTEGER", false), "notes": col("TEXT", true)},
+	"items": {"id": pkCol("INTEGER", 1), "title": col("TEXT", true),
+		"creator": col("TEXT", true), "category_id": col("INTEGER", false),
+		"format": col("TEXT", true), "platform": col("TEXT", true),
+		"condition": col("TEXT", true), "location_id": col("INTEGER", false),
+		"barcode": col("TEXT", true), "isbn": col("TEXT", true),
+		"purchase_price_cents": col("INTEGER", false),
+		"purchase_date":        col("TEXT", true), "purchase_source": col("TEXT", true),
+		"notes": col("TEXT", true), "rating": col("INTEGER", false),
+		"created_at": col("TEXT", true), "updated_at": col("TEXT", true)},
+	"tags": {"id": pkCol("INTEGER", 1), "name": col("TEXT", true),
+		"name_fold": col("TEXT", true)},
+	"item_tags": {"item_id": {typ: "INTEGER", notNull: true, pk: 1},
+		"tag_id": {typ: "INTEGER", notNull: true, pk: 2}},
+	"photos": {"id": pkCol("INTEGER", 1), "item_id": col("INTEGER", true),
+		"filename": col("TEXT", true), "mime": col("TEXT", true),
+		"size": col("INTEGER", true), "created_at": col("TEXT", true)},
+	"loans": {"id": pkCol("INTEGER", 1), "item_id": col("INTEGER", true),
+		"borrower": col("TEXT", true), "loaned_at": col("TEXT", true),
+		"due_at": col("TEXT", false), "returned_at": col("TEXT", false),
+		"notes": col("TEXT", true)},
+	"settings": {"key": pkCol("TEXT", 1), "value": col("TEXT", true)},
+	"idempotency_keys": {"key": {typ: "TEXT", notNull: true, pk: 1},
+		"method":       {typ: "TEXT", notNull: true, pk: 2},
+		"path":         {typ: "TEXT", notNull: true, pk: 3},
+		"request_hash": col("TEXT", true), "status": col("INTEGER", true),
+		"content_type": col("TEXT", true), "response_body": col("BLOB", false),
+		"created_at": col("TEXT", true), "owner_token": col("TEXT", true),
+		"lease_expires_at": col("TEXT", true)},
+	"crash_reports": {"id": pkCol("INTEGER", 1),
+		"client_report_id": col("TEXT", true), "occurred_at": col("TEXT", true),
+		"created_at": col("TEXT", true), "app_version": col("TEXT", true),
+		"android_version": col("TEXT", true), "device_model": col("TEXT", true),
+		"exception_type": col("TEXT", true), "stack_trace": col("TEXT", true)},
+}
+
+// optionalColumns may be absent in older backups (added later with
+// defaults / by migration on first serve).
+var optionalColumns = map[string]map[string]bool{
+	"categories":       {"name_fold": true},
+	"tags":             {"name_fold": true},
+	"idempotency_keys": {"owner_token": true, "lease_expires_at": true},
+}
+
+var optionalTables = map[string]bool{
+	"idempotency_keys": true, "crash_reports": true,
+}
+
+// expectedFKs: "from->table.to:ON DELETE action" per table.
+var expectedFKs = map[string][]string{
+	"locations": {"parent_id->locations.id:SET NULL"},
+	"items": {"category_id->categories.id:SET NULL",
+		"location_id->locations.id:SET NULL"},
+	"item_tags": {"item_id->items.id:CASCADE", "tag_id->tags.id:CASCADE"},
+	"photos":    {"item_id->items.id:CASCADE"},
+	"loans":     {"item_id->items.id:CASCADE"},
+}
+
+// expectedChecks: substrings (normalised) that must appear, and the
+// exact CHECK count, per table at the current schema version.
+var expectedChecks = map[string]struct {
+	count     int
+	fragments []string
+}{
+	"categories":    {1, []string{"check(length(name)>0)"}},
+	"locations":     {1, []string{"check(length(name)>0)"}},
+	"tags":          {1, []string{"check(length(name)>0)"}},
+	"items":         {3, []string{"check(length(title)>0)", "purchase_price_cents>=0", "rating>=0"}},
+	"photos":        {2, []string{"check(length(filename)>0)", "check(size>0)"}},
+	"loans":         {1, []string{"check(length(borrower)>0)"}},
+	"crash_reports": {1, []string{"check(length(stack_trace)>0)"}},
+}
+
+type indexSpec struct {
+	table   string
+	cols    string // comma-joined, in order
+	unique  bool
+	partial string // normalised WHERE fragment, "" if not partial
+}
+
+var expectedIndexes = map[string]indexSpec{
+	"idx_items_category":          {"items", "category_id", false, ""},
+	"idx_items_location":          {"items", "location_id", false, ""},
+	"idx_items_barcode":           {"items", "barcode", false, ""},
+	"idx_items_title":             {"items", "title,id", false, ""},
+	"idx_items_created":           {"items", "created_at,id", false, ""},
+	"idx_items_updated":           {"items", "updated_at,id", false, ""},
+	"idx_item_tags_tag":           {"item_tags", "tag_id,item_id", false, ""},
+	"idx_photos_item":             {"photos", "item_id,id", false, ""},
+	"idx_locations_parent":        {"locations", "parent_id", false, ""},
+	"idx_loans_item_active":       {"loans", "item_id,returned_at", false, ""},
+	"idx_loans_active":            {"loans", "returned_at,loaned_at,id", false, ""},
+	"idx_categories_name_fold":    {"categories", "name_fold", true, ""},
+	"idx_tags_name_fold":          {"tags", "name_fold", true, ""},
+	"idx_loans_one_active":        {"loans", "item_id", true, "where returned_at is null"},
+	"idx_idempotency_created":     {"idempotency_keys", "created_at", false, ""},
+	"idx_crash_reports_client_id": {"crash_reports", "client_report_id", true, "where client_report_id<>''"},
+	"idx_crash_reports_created":   {"crash_reports", "created_at,id", false, ""},
+}
+
+// normalizeSQL lowercases and removes whitespace around punctuation
+// so definition comparison is not defeated by formatting.
+func normalizeSQL(s string) string {
+	s = strings.ToLower(strings.Join(strings.Fields(s), " "))
+	for _, p := range []string{"(", ")", ",", ";", ">", "<", "="} {
+		s = strings.ReplaceAll(s, " "+p, p)
+		s = strings.ReplaceAll(s, p+" ", p)
+	}
+	return strings.TrimSuffix(s, ";")
+}
+
+func validateSchemaDefinitions(conn *sql.DB, version int) error {
+	// Object inventory: no extra tables/views/triggers/indexes.
+	rows, err := conn.Query(`SELECT type, name, tbl_name, COALESCE(sql,'') FROM sqlite_master`)
+	if err != nil {
+		return err
+	}
+	type object struct{ typ, name, tbl, sql string }
+	var objects []object
+	for rows.Next() {
+		var o object
+		if err := rows.Scan(&o.typ, &o.name, &o.tbl, &o.sql); err != nil {
+			rows.Close()
+			return err
+		}
+		objects = append(objects, o)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	allowedTables := map[string]bool{
+		"items_fts": true, "items_fts_data": true, "items_fts_idx": true,
+		"items_fts_docsize": true, "items_fts_config": true,
+		"items_fts_content": true, "sqlite_sequence": true,
+		"sqlite_stat1": true, "sqlite_stat4": true,
+	}
+	for t := range expectedSchema {
+		allowedTables[t] = true
+	}
+	presentTables := map[string]bool{}
+	tableSQL := map[string]string{}
+	triggers := map[string]object{}
+	for _, o := range objects {
+		switch o.typ {
+		case "table":
+			if !allowedTables[o.name] {
+				return fmt.Errorf("unexpected table %s in backup", o.name)
+			}
+			presentTables[o.name] = true
+			tableSQL[o.name] = o.sql
+		case "view":
+			return fmt.Errorf("unexpected view %s in backup", o.name)
+		case "trigger":
+			triggers[o.name] = o
+		case "index":
+			if strings.HasPrefix(o.name, "sqlite_autoindex_") {
+				continue // validated via index_list origin below
+			}
+			spec, ok := expectedIndexes[o.name]
+			if !ok {
+				return fmt.Errorf("unexpected index %s in backup", o.name)
+			}
+			if o.tbl != spec.table {
+				return fmt.Errorf("index %s is on table %s, want %s", o.name, o.tbl, spec.table)
+			}
+			norm := normalizeSQL(o.sql)
+			if spec.unique && !strings.HasPrefix(norm, "create unique index ") {
+				return fmt.Errorf("index %s must be UNIQUE", o.name)
+			}
+			if !spec.unique && strings.HasPrefix(norm, "create unique index ") {
+				return fmt.Errorf("index %s must not be UNIQUE", o.name)
+			}
+			if spec.partial != "" && !strings.Contains(norm, spec.partial) {
+				return fmt.Errorf("index %s has wrong partial predicate", o.name)
+			}
+			if spec.partial == "" && strings.Contains(norm, " where ") {
+				return fmt.Errorf("index %s must not be partial", o.name)
+			}
+			cols, err := indexColumns(conn, o.name)
+			if err != nil {
+				return err
+			}
+			if strings.Join(cols, ",") != spec.cols {
+				return fmt.Errorf("index %s covers (%s), want (%s)", o.name, strings.Join(cols, ","), spec.cols)
+			}
+		default:
+			return fmt.Errorf("unexpected %s %s in backup", o.typ, o.name)
+		}
+	}
+	// Triggers: exactly the three FTS triggers, bodies canonical.
+	if version >= 1 {
+		if len(triggers) != 3 {
+			return fmt.Errorf("backup has %d triggers, want exactly the 3 FTS triggers", len(triggers))
+		}
+		canonical := map[string]string{}
+		for _, stmt := range db.FTSTriggerSQL {
+			norm := normalizeSQL(stmt)
+			// "create trigger <name> ..."
+			parts := strings.SplitN(norm, " ", 4)
+			canonical[parts[2]] = norm
+		}
+		for name, o := range triggers {
+			want, ok := canonical[name]
+			if !ok {
+				return fmt.Errorf("unexpected trigger %s in backup", name)
+			}
+			if o.tbl != "items" {
+				return fmt.Errorf("trigger %s is on %s, want items", name, o.tbl)
+			}
+			got := normalizeSQL(o.sql)
+			if got == want {
+				continue
+			}
+			// Version-1 databases have the unconditional update
+			// trigger; migration upgrades it on first serve.
+			if version < 2 && name == "items_fts_au" &&
+				got == strings.Replace(want,
+					"after update of title,creator,notes,barcode,isbn on items",
+					"after update on items", 1) {
+				continue
+			}
+			return fmt.Errorf("trigger %s definition does not match the expected FTS trigger", name)
+		}
+	} else if len(triggers) > 0 {
+		return fmt.Errorf("unexpected triggers in backup")
+	}
+
+	for table, wantCols := range expectedSchema {
+		if !presentTables[table] {
+			if optionalTables[table] {
+				continue
+			}
+			return fmt.Errorf("missing table %s", table)
+		}
+		if err := validateTableDefinition(conn, table, wantCols, tableSQL[table], version); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateTableDefinition(conn *sql.DB, table string, wantCols map[string]colSpec, createSQL string, version int) error {
+	norm := normalizeSQL(createSQL)
+	if strings.Contains(norm, "without rowid") || strings.Contains(norm, " strict") {
+		return fmt.Errorf("table %s uses WITHOUT ROWID/STRICT, which the server does not expect", table)
+	}
+	rows, err := conn.Query(`SELECT name, type, "notnull", pk, hidden FROM pragma_table_xinfo(?)`, table)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for rows.Next() {
+		var name, typ string
+		var notNull, pk, hidden int
+		if err := rows.Scan(&name, &typ, &notNull, &pk, &hidden); err != nil {
+			rows.Close()
+			return err
+		}
+		if hidden != 0 {
+			rows.Close()
+			return fmt.Errorf("table %s column %s is generated/hidden", table, name)
+		}
+		want, ok := wantCols[name]
+		if !ok {
+			rows.Close()
+			return fmt.Errorf("table %s has unexpected column %s", table, name)
+		}
+		seen[name] = true
+		if !strings.EqualFold(typ, want.typ) {
+			rows.Close()
+			return fmt.Errorf("table %s column %s has type %q, want %s", table, name, typ, want.typ)
+		}
+		if pk != want.pk {
+			rows.Close()
+			return fmt.Errorf("table %s column %s pk=%d, want %d", table, name, pk, want.pk)
+		}
+		// PK columns report notnull=0 in SQLite unless declared
+		// NOT NULL; only compare for non-PK columns.
+		if want.pk == 0 && (notNull != 0) != want.notNull {
+			rows.Close()
+			return fmt.Errorf("table %s column %s notnull=%d, want %v", table, name, notNull, want.notNull)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for name := range wantCols {
+		if !seen[name] && !optionalColumns[table][name] {
+			// name_fold is required from schema v2.
+			if !(name == "name_fold" && version < 2) {
+				return fmt.Errorf("table %s is missing column %s", table, name)
+			}
+		}
+	}
+	// Foreign keys exactly as expected.
+	fkRows, err := conn.Query(`SELECT "table", "from", "to", on_delete FROM pragma_foreign_key_list(?)`, table)
+	if err != nil {
+		return err
+	}
+	var gotFKs []string
+	for fkRows.Next() {
+		var refTable, from, to, onDelete string
+		if err := fkRows.Scan(&refTable, &from, &to, &onDelete); err != nil {
+			fkRows.Close()
+			return err
+		}
+		gotFKs = append(gotFKs, from+"->"+refTable+"."+to+":"+strings.ToUpper(onDelete))
+	}
+	fkRows.Close()
+	if err := fkRows.Err(); err != nil {
+		return err
+	}
+	wantFKs := expectedFKs[table]
+	if len(gotFKs) != len(wantFKs) {
+		return fmt.Errorf("table %s has foreign keys %v, want %v", table, gotFKs, wantFKs)
+	}
+	wantSet := map[string]bool{}
+	for _, fk := range wantFKs {
+		wantSet[fk] = true
+	}
+	for _, fk := range gotFKs {
+		if !wantSet[fk] {
+			return fmt.Errorf("table %s has unexpected foreign key %s", table, fk)
+		}
+	}
+	// No UNIQUE constraints baked into the table definition
+	// (origin 'u' autoindexes): uniqueness lives in the named
+	// indexes validated above. PK autoindexes are expected only
+	// for composite/text PK tables.
+	idxRows, err := conn.Query(`SELECT name, "unique", origin FROM pragma_index_list(?)`, table)
+	if err != nil {
+		return err
+	}
+	for idxRows.Next() {
+		var name, origin string
+		var unique int
+		if err := idxRows.Scan(&name, &unique, &origin); err != nil {
+			idxRows.Close()
+			return err
+		}
+		if origin == "u" {
+			idxRows.Close()
+			return fmt.Errorf("table %s has an unexpected UNIQUE constraint (%s)", table, name)
+		}
+		if origin == "pk" && table != "settings" && table != "item_tags" && table != "idempotency_keys" {
+			idxRows.Close()
+			return fmt.Errorf("table %s has an unexpected primary-key index %s", table, name)
+		}
+	}
+	idxRows.Close()
+	if err := idxRows.Err(); err != nil {
+		return err
+	}
+	// CHECK constraints: exact count and required fragments at the
+	// current version; older versions may have fewer (items gained
+	// price/rating checks in v2) but never extra crafted ones.
+	checkCount := strings.Count(norm, "check(")
+	if spec, ok := expectedChecks[table]; ok {
+		if version >= 2 {
+			if checkCount != spec.count {
+				return fmt.Errorf("table %s has %d CHECK constraints, want %d", table, checkCount, spec.count)
+			}
+			for _, frag := range spec.fragments {
+				if !strings.Contains(norm, frag) {
+					return fmt.Errorf("table %s is missing expected CHECK %s", table, frag)
+				}
+			}
+		} else if checkCount > spec.count {
+			return fmt.Errorf("table %s has unexpected CHECK constraints", table)
+		}
+	} else if checkCount != 0 {
+		return fmt.Errorf("table %s has unexpected CHECK constraints", table)
+	}
+	return nil
+}
+
+func indexColumns(conn *sql.DB, index string) ([]string, error) {
+	rows, err := conn.Query(`SELECT name FROM pragma_index_info(?) ORDER BY seqno`, index)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var name sql.NullString
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		cols = append(cols, name.String)
+	}
+	return cols, rows.Err()
 }

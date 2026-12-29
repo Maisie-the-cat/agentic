@@ -183,3 +183,22 @@ func TestRestoreDBOnlyDropsPhotoRowsWithWarning(t *testing.T) {
 		t.Fatalf("items after restore=%d err=%v", items, err)
 	}
 }
+
+// The backup destination is a bound VACUUM INTO parameter, so a
+// path containing a single quote (which the old string-escaping
+// code had to special-case) works unchanged.
+func TestBackupToPathWithSingleQuote(t *testing.T) {
+	src := seedDataDir(t)
+	conn, err := db.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	archive := filepath.Join(t.TempDir(), "sam's backup.db")
+	if err := backup(conn, src, archive); err != nil {
+		t.Fatalf("backup to quoted path: %v", err)
+	}
+	if _, err := os.Stat(archive); err != nil {
+		t.Fatalf("backup file missing: %v", err)
+	}
+}

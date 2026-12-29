@@ -24,7 +24,15 @@ func doctorCmd(args []string) error {
 	if len(rest) > 0 {
 		return fmt.Errorf("unexpected arguments: %v", rest)
 	}
-	conn, err := db.OpenExisting(cfg.DataDir)
+	// Shared data lock (excludes a concurrent restore) and a
+	// genuinely read-only connection: doctor must not checkpoint
+	// WAL or create files in the directory it inspects.
+	lock, err := acquireSharedDataLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+	conn, err := db.OpenExistingReadOnly(cfg.DataDir)
 	if err != nil {
 		return err
 	}

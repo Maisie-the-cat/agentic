@@ -165,6 +165,13 @@ interface ItemDao {
     @Query("UPDATE items SET locationId = NULL, locationName = NULL WHERE locationId = :id")
     suspend fun clearLocation(id: Long)
 
+    /** After a category rename: mirror the new name on cached items. */
+    @Query("UPDATE items SET categoryName = :name WHERE categoryId = :id")
+    suspend fun renameCategory(id: Long, name: String)
+
+    @Query("UPDATE items SET locationName = :name WHERE locationId = :id")
+    suspend fun renameLocation(id: Long, name: String)
+
     @Query("DELETE FROM items")
     suspend fun clear()
 

@@ -119,3 +119,10 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
 }
+
+// Dependency locking: gradle.lockfile pins every resolved version so
+// builds are reproducible (Sonar S8569). Regenerate with
+// ./gradlew --write-locks after intentional dependency changes.
+dependencyLocking {
+    lockAllConfigurations()
+}

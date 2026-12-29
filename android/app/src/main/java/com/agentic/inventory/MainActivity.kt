@@ -60,7 +60,9 @@ import coil.ImageLoader
 import com.agentic.inventory.crash.CrashReporter
 import com.agentic.inventory.data.api.ApiProvider
 import com.agentic.inventory.data.api.SharedHttpClient
+import com.agentic.inventory.data.api.boundedResponseInterceptor
 import com.agentic.inventory.data.api.guardedNetworkInterceptor
+import com.agentic.inventory.data.api.tagOrigin
 import com.agentic.inventory.data.api.ServerSettings
 import com.agentic.inventory.data.db.InventoryDatabase
 import com.agentic.inventory.data.repository.InventoryRepository
@@ -157,19 +159,25 @@ class InventoryApplication : Application() {
                             val header = apiProvider.photoAuthHeader(
                                 chain.request().url.toString()
                             )
-                            val request = if (header != null) {
-                                chain.request().newBuilder()
-                                    .header("Authorization", header)
-                                    .build()
-                            } else {
-                                chain.request()
+                            // Tag the exact origin (scheme/host/port)
+                            // so a redirect to another port/service
+                            // on the same host strips the token.
+                            val builder = chain.request().newBuilder()
+                                .tagOrigin(chain.request().url)
+                            if (header != null) {
+                                builder.header("Authorization", header)
                             }
-                            chain.proceed(request)
+                            chain.proceed(builder.build())
                         }
                         .addNetworkInterceptor(
                             guardedNetworkInterceptor {
                                 apiProvider.allowedHttpOrigin()
                             }
+                        )
+                        // Photos are capped at 10 MB by the server;
+                        // refuse unbounded image bodies.
+                        .addNetworkInterceptor(
+                            boundedResponseInterceptor(16L * 1024 * 1024)
                         )
                         .build()
                 }
@@ -191,13 +199,19 @@ class InventoryApplication : Application() {
                 }
             }
         }
+        // Debounced recovery sync: network flapping (Wi-Fi roam,
+        // captive portal) must not storm the server; the repository
+        // also coalesces concurrent sync() calls into one run.
+        var recoveryJob: kotlinx.coroutines.Job? = null
         runCatching {
             val connectivity =
                 getSystemService(ConnectivityManager::class.java)
             connectivity?.registerDefaultNetworkCallback(
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        appScope.launch {
+                        recoveryJob?.cancel()
+                        recoveryJob = appScope.launch {
+                            kotlinx.coroutines.delay(2_000)
                             if (settingsRepository.current().isConfigured) {
                                 repository.sync()
                             }
@@ -205,6 +219,7 @@ class InventoryApplication : Application() {
                     }
 
                     override fun onLost(network: Network) {
+                        recoveryJob?.cancel()
                         repository.noteConnectivityLost()
                     }
                 }
@@ -254,10 +269,12 @@ class MainActivity : FragmentActivity() {
 /**
  * Opt-in app-lock gate around the whole UI (setup included: Settings
  * holds the server token). Locked on cold start when enabled, and
- * re-locked after the chosen timeout in the background. When the
- * device cannot authenticate at all (no enrolment, no hardware, the
- * prompt cannot be shown) the lock screen explains and lets the user
- * continue instead of locking them out.
+ * re-locked after the chosen timeout in the background. Fail closed:
+ * when the device cannot authenticate (no enrolment, temporarily
+ * unavailable, the prompt cannot be shown) the lock screen explains
+ * and stays locked — temporary unavailability is never a bypass.
+ * Recovery is enrolling a screen lock/biometric in Android Settings
+ * and unlocking with it, or clearing app data and re-pairing.
  */
 @Composable
 private fun AppLockGate(
@@ -274,11 +291,9 @@ private fun AppLockGate(
     // Availability is re-checked, not sampled once when the lock
     // engages: enrolment can be removed (or added) while the lock
     // screen is up — the user cancels the prompt, goes to Android
-    // Settings, changes the screen lock and returns. A stale
-    // AVAILABLE would leave them facing a prompt that can only
-    // error, with no Continue; a stale unavailable would offer
-    // Continue after they just enrolled. Rechecked on foreground,
-    // on resume, before every prompt and after every prompt error.
+    // Settings, enrols a screen lock and returns, and must then be
+    // able to unlock. Rechecked on foreground, on resume, before
+    // every prompt and after every prompt error.
     var availability by remember {
         mutableStateOf(
             if (locked) AppLockAuth.availability(activity)
@@ -286,28 +301,18 @@ private fun AppLockGate(
         )
     }
     var promptFailedToShow by remember { mutableStateOf(false) }
-    var promptErrored by remember { mutableStateOf(false) }
 
     fun refreshAvailability() {
         if (!locked) return
-        val fresh = AppLockAuth.availability(activity)
-        // A lockout after failed attempts can report as
-        // temporarily unavailable; that must not turn into the
-        // Continue bypass in the same lock episode. The user
-        // waits, or uses the device credential in the prompt.
-        if (promptErrored &&
-            fresh == AppLockAvailability.TEMPORARILY_UNAVAILABLE &&
-            availability == AppLockAvailability.AVAILABLE
-        ) {
-            return
+        availability = AppLockAuth.availability(activity)
+        if (availability == AppLockAvailability.AVAILABLE) {
+            promptFailedToShow = false
         }
-        availability = fresh
     }
 
     LaunchedEffect(locked) {
         if (locked) {
             promptFailedToShow = false
-            promptErrored = false
             availability = AppLockAuth.availability(activity)
         }
     }
@@ -355,17 +360,16 @@ private fun AppLockGate(
 
     fun prompt() {
         if (session.promptInFlight) return
-        // Recheck before prompting: if enrolment was removed
-        // since the lock engaged, show Continue instead of a
-        // prompt that can only fail.
+        // Recheck before prompting: if enrolment was removed since
+        // the lock engaged, explain and stay locked instead of
+        // showing a prompt that can only fail. No bypass either way.
         val fresh = AppLockAuth.availability(activity)
-        if (fresh != AppLockAvailability.AVAILABLE &&
-            !(promptErrored &&
-                fresh == AppLockAvailability.TEMPORARILY_UNAVAILABLE)
-        ) {
-            availability = fresh
+        availability = fresh
+        if (fresh != AppLockAvailability.AVAILABLE) {
+            session.setError(fresh.explanation())
             return
         }
+        promptFailedToShow = false
         session.promptInFlight = true
         session.setError(null)
         val shown = AppLockAuth.authenticate(
@@ -378,11 +382,10 @@ private fun AppLockGate(
             },
             onError = { message ->
                 session.promptInFlight = false
-                promptErrored = true
                 session.setError(message)
-                // Enrolment may have been removed under us; if
-                // authentication is now impossible, the lock
-                // screen switches to explain + Continue.
+                // Enrolment may have been removed under us; the
+                // lock screen then explains the recovery path and
+                // stays locked.
                 refreshAvailability()
             },
         )
@@ -445,12 +448,18 @@ private fun AppLockGate(
                 promptFailedToShow = promptFailedToShow,
                 error = lockError,
                 onUnlockClick = { prompt() },
-                // Cannot authenticate on this device right now:
-                // explain (the screen does) and let the user in for
-                // this session. The setting stays on, so the lock
-                // works again once a screen lock/biometric exists;
-                // they can also turn it off in Settings once inside.
-                onContinueClick = { session.markUnlocked() },
+                // Recovery path when no credential is enrolled:
+                // enrol one in Android Settings, return, unlock.
+                onOpenSecuritySettingsClick = {
+                    runCatching {
+                        activity.startActivity(
+                            android.content.Intent(
+                                android.provider.Settings
+                                    .ACTION_SECURITY_SETTINGS
+                            )
+                        )
+                    }
+                },
             )
         }
     }

@@ -78,6 +78,11 @@ type ItemInput struct {
 	Notes              string   `json:"notes"`
 	Rating             *int     `json:"rating"`
 	Tags               []string `json:"tags"`
+	// ExpectedUpdatedAt is optional optimistic concurrency for PUT:
+	// when present (or sent as an If-Match header) the update only
+	// applies if the item is still at that updated_at, else 409.
+	// Absent means unconditional, so older clients keep working.
+	ExpectedUpdatedAt *string `json:"expected_updated_at,omitempty"`
 }
 
 type Tag struct {

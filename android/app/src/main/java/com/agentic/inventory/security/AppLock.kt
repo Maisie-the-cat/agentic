@@ -53,10 +53,17 @@ enum class AppLockAvailability {
     UNSUPPORTED;
 
     /**
-     * Plain explanation for Settings / the lock screen. The lock must
-     * never be a dead end: when this is not [AVAILABLE] the user is
-     * told why and is let in (or cannot turn the lock on in the first
-     * place), rather than being locked out of their own inventory.
+     * Plain explanation for Settings / the lock screen. When this is
+     * not [AVAILABLE] the lock stays closed (fail closed): temporary
+     * unavailability, a removed enrolment or a prompt that cannot be
+     * shown must never become a "Continue" bypass, or anyone holding
+     * the phone could trigger/wait for that state and walk in.
+     * Recovery is enrolling a screen lock/biometric in Android
+     * Settings and unlocking with it; if the device genuinely cannot
+     * authenticate any more, clearing the app's data (and re-pairing
+     * with the server token) is the documented last resort. That
+     * trade-off is deliberate: an app lock that opens when its check
+     * cannot run is not a lock.
      */
     fun explanation(): String = when (this) {
         AVAILABLE ->
@@ -119,11 +126,12 @@ object AppLockAuth {
     /**
      * Show the system prompt. Returns false if the prompt could not
      * even be shown (broken biometric stack on some devices): the
-     * caller must then explain and let the user in / keep the lock
-     * off, never leave them facing a lock with no way through.
-     * Otherwise exactly one of [onSuccess] / [onError] runs, on the
-     * main thread. A single failed finger/face attempt is not
-     * terminal (the system prompt stays up and shows its own
+     * caller must then explain and stay locked (with retry / Android
+     * Settings recovery), never let the user in unchecked. When
+     * *enabling* the lock, a prompt that cannot be shown keeps the
+     * lock off. Otherwise exactly one of [onSuccess] / [onError]
+     * runs, on the main thread. A single failed finger/face attempt
+     * is not terminal (the system prompt stays up and shows its own
      * feedback), so onAuthenticationFailed is deliberately ignored.
      */
     fun authenticate(

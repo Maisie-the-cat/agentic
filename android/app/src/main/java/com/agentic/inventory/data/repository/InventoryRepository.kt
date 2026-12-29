@@ -27,7 +27,6 @@ import com.agentic.inventory.util.Barcode
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.flow.Flow
@@ -36,7 +35,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.CompletableDeferred
+import retrofit2.HttpException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -47,7 +50,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /** Result wrapper so screens never see raw exceptions. */
 sealed interface Outcome<out T> {
     data class Ok<T>(val value: T) : Outcome<T>
-    data class Err(val message: String, val offline: Boolean = false) : Outcome<Nothing>
+    data class Err(
+        val message: String,
+        val offline: Boolean = false,
+        /** HTTP status when the server answered, e.g. 409 conflict. */
+        val httpCode: Int? = null,
+    ) : Outcome<Nothing>
 }
 
 /**
@@ -92,15 +100,59 @@ class InventoryRepository(
     private val _lastSyncError = MutableStateFlow<String?>(null)
     val lastSyncError: StateFlow<String?> = _lastSyncError.asStateFlow()
 
-    val items: Flow<List<ItemDto>> =
-        itemDao.observeAll().map { list -> list.map { it.toDto() } }
-    val categories: Flow<List<CategoryDto>> =
-        categoryDao.observeAll().map { list -> list.map { it.toDto() } }
-    val locations: Flow<List<LocationDto>> =
-        locationDao.observeAll().map { list -> list.map { it.toDto() } }
+    /**
+     * Cache reads are scope-gated: until the stored cache identity is
+     * verified against the currently configured server, they emit
+     * empty rather than the previous server's library. This covers
+     * process death between saving new settings and clearing the
+     * cache (saveServer drops the stored identity in the same edit,
+     * so the mismatch is visible on the very first read), and a
+     * token/server change made while a flow is already collecting is
+     * handled by onServerChanged clearing the tables themselves.
+     * On mismatch the gated clear runs, then live DAO emissions
+     * (empty until the next sync) take over.
+     */
+    private fun <T> scopedRead(
+        empty: T,
+        source: () -> Flow<T>,
+    ): Flow<T> = flow {
+        if (cacheIdentity == null) {
+            emitAll(source())
+            return@flow
+        }
+        if (!cacheScopeCurrent()) {
+            emit(empty)
+            ensureCacheScope()
+        }
+        emitAll(source())
+    }
 
-    fun item(id: Long): Flow<ItemDto?> =
+    /** True only if the cache provably belongs to the configured
+     *  server. Unconfigured (identity null) is never readable. */
+    private suspend fun cacheScopeCurrent(): Boolean {
+        val identityFn = cacheIdentity ?: return true
+        val current = identityFn() ?: return false
+        return storedCacheIdentity?.invoke() == current
+    }
+
+    /** Clear a mismatched cache (serialised with writes/sync apply). */
+    suspend fun ensureCacheScope() {
+        gate.withLock { ensureCacheScopeLocked() }
+    }
+
+    val items: Flow<List<ItemDto>> = scopedRead(emptyList()) {
+        itemDao.observeAll().map { list -> list.map { it.toDto() } }
+    }
+    val categories: Flow<List<CategoryDto>> = scopedRead(emptyList()) {
+        categoryDao.observeAll().map { list -> list.map { it.toDto() } }
+    }
+    val locations: Flow<List<LocationDto>> = scopedRead(emptyList()) {
+        locationDao.observeAll().map { list -> list.map { it.toDto() } }
+    }
+
+    fun item(id: Long): Flow<ItemDto?> = scopedRead<ItemDto?>(null) {
         itemDao.observeById(id).map { it?.toDto() }
+    }
 
     private suspend fun api(): InventoryApi =
         apiOverride ?: settingsOverride?.let { apiProvider.apiFor(it) } ?: apiProvider.api()
@@ -114,7 +166,11 @@ class InventoryRepository(
             throw t // never swallow coroutine cancellation as an "error"
         } catch (t: Throwable) {
             if (t.isNetworkFailure()) _offline.value = true
-            Outcome.Err(t.toUserMessage(), offline = t.isNetworkFailure())
+            Outcome.Err(
+                t.toUserMessage(),
+                offline = t.isNetworkFailure(),
+                httpCode = (t as? HttpException)?.code(),
+            )
         }
 
     /**
@@ -135,13 +191,28 @@ class InventoryRepository(
      * a process death between send and retry falls back to the
      * client-side dedupe checks below.
      */
-    private val pendingIdempotencyKeys = ConcurrentHashMap<String, String>()
+    // Bounded, insertion-ordered: a long run of failed creates must
+    // not grow this without limit. Evicting the oldest key only
+    // loses retry-dedup for that long-abandoned operation.
+    private val pendingIdempotencyKeys = LinkedHashMap<String, String>()
 
     private fun idempotencyKeyFor(fingerprint: String): String =
-        pendingIdempotencyKeys.getOrPut(fingerprint) { UUID.randomUUID().toString() }
+        synchronized(pendingIdempotencyKeys) {
+            pendingIdempotencyKeys.getOrPut(fingerprint) {
+                UUID.randomUUID().toString()
+            }.also {
+                while (pendingIdempotencyKeys.size > 64) {
+                    pendingIdempotencyKeys.remove(
+                        pendingIdempotencyKeys.keys.first()
+                    )
+                }
+            }
+        }
 
     private fun clearIdempotencyKey(fingerprint: String) {
-        pendingIdempotencyKeys.remove(fingerprint)
+        synchronized(pendingIdempotencyKeys) {
+            pendingIdempotencyKeys.remove(fingerprint)
+        }
     }
 
     private fun fingerprint(vararg parts: Any?): String {
@@ -151,11 +222,35 @@ class InventoryRepository(
         return digest.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
     }
 
-    private suspend fun <T> gated(block: suspend () -> Outcome<T>): Outcome<T> =
+    /** Bumped by every write; a sync that fetched before a write
+     *  must not apply its stale snapshot over that write. */
+    @Volatile private var writeGeneration = 0L
+
+    /**
+     * Serialised write/sync-apply section. The Outcome contract is
+     * total: failures in scope-checking, cache clearing or applying
+     * results become Outcome.Err here, never an exception escaping
+     * into a ViewModel queue (which would crash the app).
+     */
+    private suspend fun <T> gated(
+        isWrite: Boolean = true,
+        block: suspend () -> Outcome<T>,
+    ): Outcome<T> = try {
         gate.withLock {
             ensureCacheScopeLocked()
+            if (isWrite) writeGeneration++
             block()
         }
+    } catch (t: CancellationException) {
+        throw t
+    } catch (t: Throwable) {
+        if (t.isNetworkFailure()) _offline.value = true
+        Outcome.Err(
+            t.toUserMessage(),
+            offline = t.isNetworkFailure(),
+            httpCode = (t as? HttpException)?.code(),
+        )
+    }
 
     /** A write: serialised against sync and other writes. */
     private suspend fun <T> writeCall(block: suspend (InventoryApi) -> T): Outcome<T> =
@@ -165,11 +260,19 @@ class InventoryRepository(
      *  server identity is not the one the cache belongs to. */
     private suspend fun ensureCacheScopeLocked() {
         val identityFn = cacheIdentity ?: return
-        val current = identityFn() ?: return
+        val current = identityFn()
         val stored = storedCacheIdentity?.invoke()
-        if (stored == current) return
-        // Includes stored == null (upgrade / first run): a cache of
-        // unknown provenance is not trusted under this server.
+        if (current != null && stored == current) return
+        if (current == null && stored == null &&
+            itemDao.allOnce().isEmpty() &&
+            categoryDao.allOnce().isEmpty() &&
+            locationDao.allOnce().isEmpty()
+        ) {
+            return // unconfigured and already empty: nothing to clear
+        }
+        // Includes stored == null (upgrade / first run / just-saved
+        // new server) and current == null (server removed): a cache
+        // of unknown or previous provenance is not trusted.
         clearCachesLocked()
         storeCacheIdentity?.invoke(current)
     }
@@ -198,62 +301,148 @@ class InventoryRepository(
         }
     }
 
-    /** Full refresh: every item (paged), categories, locations. */
-    suspend fun sync(): Outcome<Unit> = gated { syncLocked() }
+    // Sync coalescing: concurrent sync() callers (launch, connectivity
+    // recovery, settings save, pull-to-refresh) share one run instead
+    // of storming the server with parallel full syncs; a caller that
+    // arrives mid-run flags one follow-up run, so a settings change
+    // during a sync is still picked up before anyone is told "synced".
+    private val syncStateLock = Mutex()
+    private var inFlightSync: CompletableDeferred<Outcome<Unit>>? = null
+    private var syncAgain = false
 
-    /** Caller must hold [gate] (via [sync] or a gated write). */
-    private suspend fun syncLocked(): Outcome<Unit> {
-        val result = call { api ->
-            // Stable paging: explicit title sort (server orders by
-            // title, id). If the total moves or a page repeats an id,
-            // the library changed mid-sync and offset paging may have
-            // skipped a row: restart, up to 3 attempts, then fail and
-            // keep the previous cache rather than caching a torn copy.
-            var all: List<ItemDto>? = null
-            var attempt = 0
-            while (all == null && attempt < 3) {
-                attempt++
-                val collected = mutableListOf<ItemDto>()
-                val seen = HashSet<Long>()
-                var offset = 0
-                var total = -1L
-                var torn = false
-                while (true) {
-                    val page = api.items(sort = "title", limit = 500, offset = offset)
-                    if (total < 0) total = page.total
-                    else if (page.total != total) { torn = true; break }
-                    if (page.items.any { !seen.add(it.id) }) { torn = true; break }
-                    collected += page.items
-                    offset += page.items.size
-                    if (page.items.isEmpty() || offset >= total) break
-                }
-                if (!torn && collected.size.toLong() == total) all = collected
-            }
-            val items = all ?: throw IllegalStateException(
-                "The library kept changing while syncing; keeping the previous copy."
-            )
-            Triple(items, api.categories(), api.locations())
+    /** Full refresh: every item (paged), categories, locations. */
+    suspend fun sync(): Outcome<Unit> {
+        val (deferred, owner) = syncStateLock.withLock {
+            inFlightSync?.let {
+                syncAgain = true
+                it to false
+            } ?: CompletableDeferred<Outcome<Unit>>()
+                .also { inFlightSync = it } to true
         }
-        return when (result) {
-            is Outcome.Ok -> {
-                val (items, cats, locs) = result.value
-                // One transaction across all three tables, and each
-                // replaceAll writes only changed rows (no delta/ETag
-                // support on the server for items, so this diff is the
-                // saving available client-side).
-                runInTransaction {
-                    itemDao.replaceAll(items.map { ItemEntity.fromDto(it) })
-                    categoryDao.replaceAll(cats.map { CategoryEntity.fromDto(it) })
-                    locationDao.replaceAll(locs.map { LocationEntity.fromDto(it) })
-                }
-                _lastSyncError.value = null
-                Outcome.Ok(Unit)
-            }
-            is Outcome.Err -> {
-                _lastSyncError.value = result.message
-                result
+        if (!owner) return deferred.await()
+        try {
+            var result: Outcome<Unit>
+            do {
+                syncStateLock.withLock { syncAgain = false }
+                result = syncOnce()
+            } while (syncStateLock.withLock { syncAgain })
+            deferred.complete(result)
+            return result
+        } catch (t: CancellationException) {
+            deferred.completeExceptionally(t)
+            throw t
+        } catch (t: Throwable) {
+            // Outcome contract is total, for waiters too.
+            val err = Outcome.Err(t.toUserMessage(), offline = t.isNetworkFailure())
+            _lastSyncError.value = err.message
+            deferred.complete(err)
+            return err
+        } finally {
+            syncStateLock.withLock {
+                if (inFlightSync === deferred) inFlightSync = null
             }
         }
+    }
+
+    /**
+     * One sync run. Fetching happens *outside* the write gate, so a
+     * slow full sync no longer blocks every write behind it
+     * (head-of-line); only applying the snapshot is gated. If a write
+     * or a server-identity change landed while fetching, the snapshot
+     * is stale and is discarded and refetched (bounded), never
+     * applied over the newer state.
+     */
+    private suspend fun syncOnce(): Outcome<Unit> {
+        repeat(3) {
+            val generationAtFetch = writeGeneration
+            val identityAtFetch = cacheIdentity?.invoke()
+            val fetched = gated(isWrite = false) { Outcome.Ok(Unit) }
+            if (fetched is Outcome.Err) {
+                _lastSyncError.value = fetched.message
+                return fetched
+            }
+            val result = call { api ->
+                // Stable paging: explicit title sort (server orders by
+                // title, id). If the total moves or a page repeats an
+                // id, the library changed mid-sync and offset paging
+                // may have skipped a row: restart, up to 3 attempts,
+                // then fail and keep the previous cache rather than
+                // caching a torn copy. Totals/pages are capped so a
+                // broken endpoint cannot page forever.
+                var all: List<ItemDto>? = null
+                var attempt = 0
+                while (all == null && attempt < 3) {
+                    attempt++
+                    val collected = mutableListOf<ItemDto>()
+                    val seen = HashSet<Long>()
+                    var offset = 0
+                    var total = -1L
+                    var torn = false
+                    while (true) {
+                        val page = api.items(sort = "title", limit = 500, offset = offset)
+                        if (page.total < 0 || page.total > MAX_SYNC_ITEMS ||
+                            page.items.size > 500
+                        ) {
+                            throw IllegalStateException(
+                                "The server returned an implausible item " +
+                                    "count; keeping the previous copy."
+                            )
+                        }
+                        if (total < 0) total = page.total
+                        else if (page.total != total) { torn = true; break }
+                        if (page.items.any { !seen.add(it.id) }) { torn = true; break }
+                        collected += page.items
+                        offset += page.items.size
+                        if (page.items.isEmpty() || offset >= total) break
+                    }
+                    if (!torn && collected.size.toLong() == total) all = collected
+                }
+                val items = all ?: throw IllegalStateException(
+                    "The library kept changing while syncing; keeping the previous copy."
+                )
+                Triple(items, api.categories(), api.locations())
+            }
+            when (result) {
+                is Outcome.Err -> {
+                    _lastSyncError.value = result.message
+                    return result
+                }
+                is Outcome.Ok -> {
+                    val (items, cats, locs) = result.value
+                    var stale = false
+                    val applied = gated(isWrite = false) {
+                        if (writeGeneration != generationAtFetch ||
+                            cacheIdentity?.invoke() != identityAtFetch
+                        ) {
+                            stale = true
+                        } else {
+                            // One transaction across all three tables,
+                            // each replaceAll writing only changed rows.
+                            runInTransaction {
+                                itemDao.replaceAll(items.map { ItemEntity.fromDto(it) })
+                                categoryDao.replaceAll(cats.map { CategoryEntity.fromDto(it) })
+                                locationDao.replaceAll(locs.map { LocationEntity.fromDto(it) })
+                            }
+                        }
+                        Outcome.Ok(Unit)
+                    }
+                    if (applied is Outcome.Err) {
+                        _lastSyncError.value = applied.message
+                        return applied
+                    }
+                    if (!stale) {
+                        _lastSyncError.value = null
+                        return Outcome.Ok(Unit)
+                    }
+                    // Stale snapshot discarded; refetch (bounded above).
+                }
+            }
+        }
+        val err = Outcome.Err(
+            "The library kept changing while syncing; keeping the previous copy."
+        )
+        _lastSyncError.value = err.message
+        return err
     }
 
     /**
@@ -296,24 +485,16 @@ class InventoryRepository(
     }
 
     suspend fun createItem(body: ItemUpsertDto): Outcome<ItemDto> = writeCall { api ->
-        // Retry safety: the server has no idempotency-key support yet
-        // (the header is sent for when it does), so a retried create
-        // with a barcode/ISBN first checks for the item it may already
-        // have created, including ISBN-10/13-equivalent codes.
-        val code = body.barcode?.takeIf { it.isNotBlank() }
-            ?: body.isbn?.takeIf { it.isNotBlank() }
-        if (code != null) {
-            // Same code AND same title = a retry of this create; a
-            // second copy under a different title is a real new item.
-            findOnServer(api, code)
-                ?.takeIf { it.title.equals(body.title, ignoreCase = true) }
-                ?.let { existing ->
-                itemDao.upsert(ItemEntity.fromDto(existing))
-                return@writeCall existing
-            }
-        }
-        val fp = fingerprint("createItem", body)
-        val dto = api.createItem(body, idempotencyKeyFor(fp))
+        // Retry dedup is by idempotency key only (the server honours
+        // it): a retried create replays instead of duplicating, while
+        // deliberately adding a second copy with the same barcode and
+        // title is a real new item and must not be silently folded
+        // into the first. (Process death between send and retry loses
+        // the in-memory key and can duplicate; that is preferable to
+        // never being able to own two copies.)
+        val clean = body.copy(expectedUpdatedAt = null)
+        val fp = fingerprint("createItem", clean)
+        val dto = api.createItem(clean, idempotencyKeyFor(fp))
         // Success or server replay of our earlier attempt: either way
         // this logical create is done and its key must not be reused.
         clearIdempotencyKey(fp)
@@ -321,8 +502,21 @@ class InventoryRepository(
         dto
     }
 
-    suspend fun updateItem(id: Long, body: ItemUpsertDto): Outcome<ItemDto> = writeCall { api ->
-        val dto = api.updateItem(id, body)
+    /**
+     * Update with optimistic concurrency: [expectedUpdatedAt] is the
+     * updated_at the edit form was initialised from; the server 409s
+     * if the item changed since, so a stale form cannot overwrite a
+     * newer edit. Null keeps the old unconditional behaviour for
+     * callers with no base version.
+     */
+    suspend fun updateItem(
+        id: Long,
+        body: ItemUpsertDto,
+        expectedUpdatedAt: String? = null,
+    ): Outcome<ItemDto> = writeCall { api ->
+        val dto = api.updateItem(
+            id, body.copy(expectedUpdatedAt = expectedUpdatedAt)
+        )
         itemDao.upsert(ItemEntity.fromDto(dto))
         dto
     }
@@ -365,12 +559,10 @@ class InventoryRepository(
     }
 
     suspend fun createCategory(body: CategoryUpsertDto): Outcome<CategoryDto> = writeCall { api ->
-        // Dedupe a retried create by name (server has no idempotency).
-        api.categories().firstOrNull { it.name.equals(body.name, ignoreCase = true) }
-            ?.let { existing ->
-                categoryDao.upsert(CategoryEntity.fromDto(existing))
-                return@writeCall existing
-            }
+        // Idempotency-key dedup only. A same-name category with
+        // different details is the server's call (it 409s: names are
+        // unique), never silently folded into the existing row with
+        // the new details dropped.
         val fp = fingerprint("createCategory", body)
         val dto = api.createCategory(body, idempotencyKeyFor(fp))
         clearIdempotencyKey(fp)
@@ -382,8 +574,9 @@ class InventoryRepository(
         writeCall { api ->
             val dto = api.updateCategory(id, body)
             categoryDao.upsert(CategoryEntity.fromDto(dto))
-            // Cached items carry the old category name; resync names.
-            syncLocked()
+            // Cached items carry the old category name; rename it
+            // locally instead of a full sync behind the write gate.
+            itemDao.renameCategory(id, dto.name)
             dto
         }
 
@@ -394,12 +587,9 @@ class InventoryRepository(
     }
 
     suspend fun createLocation(body: LocationUpsertDto): Outcome<LocationDto> = writeCall { api ->
-        api.locations().firstOrNull {
-            it.name.equals(body.name, ignoreCase = true) && it.parentId == body.parentId
-        }?.let { existing ->
-            locationDao.upsert(LocationEntity.fromDto(existing))
-            return@writeCall existing
-        }
+        // Idempotency-key dedup only: two locations may legitimately
+        // share a name and parent (two "Shelf 1"s), and changed notes
+        // on a retry must not be silently dropped.
         val fp = fingerprint("createLocation", body)
         val dto = api.createLocation(body, idempotencyKeyFor(fp))
         clearIdempotencyKey(fp)
@@ -411,7 +601,7 @@ class InventoryRepository(
         writeCall { api ->
             val dto = api.updateLocation(id, body)
             locationDao.upsert(LocationEntity.fromDto(dto))
-            syncLocked()
+            itemDao.renameLocation(id, dto.name)
             dto
         }
 
@@ -424,7 +614,18 @@ class InventoryRepository(
         }
     }
 
-    suspend fun tags(): Outcome<List<TagDto>> = call { it.tags() }
+    /** Server reads that bypass the cache still clear a mismatched
+     *  cache first, so no screen can mix the previous server's cached
+     *  library with this server's live data. */
+    private suspend fun <T> scopedCall(block: suspend (InventoryApi) -> T): Outcome<T> {
+        if (cacheIdentity != null && !cacheScopeCurrent()) {
+            val cleared = gated(isWrite = false) { Outcome.Ok(Unit) }
+            if (cleared is Outcome.Err) return cleared
+        }
+        return call(block)
+    }
+
+    suspend fun tags(): Outcome<List<TagDto>> = scopedCall { it.tags() }
 
     suspend fun createTag(name: String): Outcome<TagDto> = writeCall { api ->
         val existing = api.tags()
@@ -443,13 +644,11 @@ class InventoryRepository(
 
     suspend fun loanItem(itemId: Long, borrower: String, dueAt: String?, notes: String?): Outcome<LoanDto> =
         writeCall { api ->
-            // A retried lend to the same borrower returns the existing
-            // loan instead of erroring or double-lending.
-            val current = runCatching { api.item(itemId) }.getOrNull()
-            val existing = current?.activeLoan
-            if (existing != null && existing.borrower.equals(borrower, ignoreCase = true)) {
-                return@writeCall existing
-            }
+            // Idempotency-key dedup only: a retry replays on the
+            // server, while re-lending to the same borrower with a
+            // changed due date/notes gets the server's honest 409
+            // ("already on loan") instead of silently keeping the
+            // old loan details.
             val fp = fingerprint("loanItem", itemId, borrower, dueAt, notes)
             val loan = api.loanItem(
                 itemId, LoanCreateDto(borrower, dueAt, notes),
@@ -467,13 +666,19 @@ class InventoryRepository(
         loan
     }
 
-    suspend fun activeLoans(): Outcome<List<LoanDto>> = call { api ->
+    suspend fun activeLoans(): Outcome<List<LoanDto>> = scopedCall { api ->
         // Server defaults to limit=1000; page explicitly so a larger
-        // loan list is never silently truncated.
+        // loan list is never silently truncated — but cap the total
+        // so a broken endpoint cannot page forever.
         val all = mutableListOf<LoanDto>()
         var offset = 0
         while (true) {
             val page = api.loans(active = true, limit = 1000, offset = offset)
+            if (page.size > 1000 || all.size + page.size > MAX_SYNC_ITEMS) {
+                throw IllegalStateException(
+                    "The server returned an implausible loan count."
+                )
+            }
             all += page
             offset += page.size
             if (page.size < 1000) break
@@ -481,7 +686,7 @@ class InventoryRepository(
         all.distinctBy { it.id }
     }
 
-    suspend fun stats(): Outcome<StatsDto> = call { it.stats() }
+    suspend fun stats(): Outcome<StatsDto> = scopedCall { it.stats() }
 
     /** Download an export to [destDir]; returns the written file. */
     suspend fun export(format: String, destDir: File): Outcome<File> {
@@ -530,6 +735,13 @@ class InventoryRepository(
             var offset = 0
             while (true) {
                 val page = api.items(q = variant, limit = 500, offset = offset)
+                if (page.total < 0 || page.total > MAX_SYNC_ITEMS ||
+                    page.items.size > 500
+                ) {
+                    throw IllegalStateException(
+                        "The server returned an implausible item count."
+                    )
+                }
                 page.items.firstOrNull {
                     Barcode.matches(it.barcode, code) || Barcode.matches(it.isbn, code)
                 }?.let { return it }
@@ -549,18 +761,25 @@ class InventoryRepository(
      */
     suspend fun findByCode(code: String, format: String? = null): Outcome<ItemDto?> {
         val normalised = Barcode.normaliseForFormat(code, format)
-        // Exact cache hit first, then an equivalence scan (stored
-        // codes may be hyphenated or in the other ISBN form, which an
-        // exact SQL match misses).
-        itemDao.findByCode(normalised)?.let { return Outcome.Ok(it.toDto()) }
-        itemDao.allOnce().firstOrNull {
-            Barcode.matches(it.barcode, normalised) || Barcode.matches(it.isbn, normalised)
-        }?.let { return Outcome.Ok(it.toDto()) }
-        return call { api -> findOnServer(api, normalised) }
+        // Cache only if it provably belongs to the configured server;
+        // a previous server's cache must not answer for this one.
+        if (cacheScopeCurrent()) {
+            // Exact cache hit first, then an equivalence scan (stored
+            // codes may be hyphenated or in the other ISBN form, which
+            // an exact SQL match misses).
+            itemDao.findByCode(normalised)?.let { return Outcome.Ok(it.toDto()) }
+            itemDao.allOnce().firstOrNull {
+                Barcode.matches(it.barcode, normalised) ||
+                    Barcode.matches(it.isbn, normalised)
+            }?.let { return Outcome.Ok(it.toDto()) }
+        }
+        return scopedCall { api -> findOnServer(api, normalised) }
     }
 
     companion object {
         const val MAX_PHOTO_BYTES = 10 * 1024 * 1024
+        /** Sanity cap on sync paging (a home inventory, not a census). */
+        const val MAX_SYNC_ITEMS = 200_000L
         val ALLOWED_PHOTO_MIMES = setOf(
             "image/jpeg", "image/png", "image/gif", "image/webp",
         )
