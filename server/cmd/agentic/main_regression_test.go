@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Maisie-the-cat/agentic/server/internal/config"
 	"github.com/Maisie-the-cat/agentic/server/internal/db"
 )
 
@@ -151,6 +152,40 @@ func TestBackupExcludesOrphanPhotosAndTokenRequiresExisting(t *testing.T) {
 	}
 	if _, err := os.Stat(typo); !os.IsNotExist(err) {
 		t.Fatal("typo'd data dir was created")
+	}
+}
+
+// Fresh install: `agentic token` with no explicit data directory
+// initialises the default data directory (the documented
+// token-before-first-service flow), while an explicitly chosen
+// missing directory still fails and creates nothing.
+func TestTokenInitialisesDefaultDataDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg"))
+	t.Setenv("APPDATA", filepath.Join(home, "appdata"))
+	t.Setenv("AGENTIC_DATA_DIR", "")
+	t.Setenv("AGENTIC_TOKEN", "")
+
+	if err := tokenCmd(nil); err != nil {
+		t.Fatalf("token on fresh default data dir: %v", err)
+	}
+	dataDir := config.DefaultDataDir()
+	if _, err := os.Stat(filepath.Join(dataDir, "agentic.db")); err != nil {
+		t.Fatalf("default database not created: %v", err)
+	}
+	// Second run rotates against the now-existing database.
+	if err := tokenCmd(nil); err != nil {
+		t.Fatalf("token rotation after init: %v", err)
+	}
+	// Explicitly chosen missing directory (env form) still fails.
+	typo := filepath.Join(home, "nope")
+	t.Setenv("AGENTIC_DATA_DIR", typo)
+	if err := tokenCmd(nil); err == nil {
+		t.Fatal("token with missing AGENTIC_DATA_DIR should fail")
+	}
+	if _, err := os.Stat(typo); !os.IsNotExist(err) {
+		t.Fatal("explicit missing data dir was created")
 	}
 }
 

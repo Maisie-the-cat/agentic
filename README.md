@@ -206,9 +206,12 @@ first open (v2 merged case-fold-duplicate category/tag names and
 clamped out-of-range prices; v3 only adds the crash_reports table
 for opt-in crash reporting). Old binaries refuse a newer-schema
 database, so take a
-backup before upgrading. `agentic backup` and `agentic token`
-require an existing data directory and create nothing if it is
-missing. Restore refuses home/root/symlinked/non-agentic
+backup before upgrading. `agentic backup` requires an existing
+data directory and creates nothing if it is missing; `agentic
+token` does the same for an explicitly chosen directory
+(`--data-dir`/`AGENTIC_DATA_DIR`), but with the default directory
+it initialises a fresh install, so the token-before-first-service
+flow above works. Restore refuses home/root/symlinked/non-agentic
 directories even with `--force`, and a lock file prevents restoring
 while the server is running.
 

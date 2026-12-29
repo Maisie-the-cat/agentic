@@ -167,9 +167,30 @@ jobs:
       # Exercise the service stanza (launchd plist, log paths, bind):
       # generate a token first (as the caveats instruct), start, poll the
       # unauthenticated health endpoint, then always stop the service.
+      # Token-first on a fresh install initialises the default data
+      # directory. Caveat (see tap step above): on a PR the installed
+      # --HEAD binary is main's server code, which may predate that
+      # behaviour, so if token-first fails there, initialise via a
+      # brief serve run (env token, so nothing secret is printed to
+      # the log) and then rotate. On a push to main token-first is
+      # exercised as-is and this fallback should not trigger; the
+      # unit tests cover the PR code either way.
       - name: brew services smoke test
         run: |
-          agentic token > /dev/null
+          if ! agentic token > /dev/null 2> "$RUNNER_TEMP/token-first.err"; then
+            cat "$RUNNER_TEMP/token-first.err"
+            echo "token-first failed; initialising data directory via serve, then rotating"
+            AGENTIC_TOKEN="$(openssl rand -hex 24)" \
+              agentic serve --addr 127.0.0.1:8472 > "$RUNNER_TEMP/init-serve.log" 2>&1 &
+            init_pid=$!
+            for i in $(seq 1 30); do
+              curl -fsS http://127.0.0.1:8472/api/v1/health && break
+              sleep 1
+            done
+            kill "$init_pid" || true
+            wait "$init_pid" || true
+            agentic token > /dev/null
+          fi
           brew services start agentic
           trap 'brew services stop agentic || true' EXIT
           for i in $(seq 1 30); do

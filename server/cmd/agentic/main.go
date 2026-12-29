@@ -201,9 +201,21 @@ func dataLockPathFor(dataDir string) (string, error) {
 // It refuses (without creating anything) when there is no database,
 // so a typo'd --data-dir still fails cleanly.
 func acquireSharedDataLock(dataDir string) (*dataDirLock, error) {
-	if _, err := os.Stat(filepath.Join(dataDir, "agentic.db")); err != nil {
-		return nil, fmt.Errorf("no agentic database at %s; check --data-dir (run `agentic serve` once to initialise a new data directory)",
-			filepath.Join(dataDir, "agentic.db"))
+	return acquireSharedDataLockMode(dataDir, true)
+}
+
+// acquireSharedDataLockMode is acquireSharedDataLock with the
+// existing-database requirement optional. The non-requiring form is
+// only for `agentic token` initialising the default data directory
+// on a fresh install (see tokenCmd); the lock itself is identical,
+// so a concurrent restore is still excluded while the database is
+// created.
+func acquireSharedDataLockMode(dataDir string, requireExisting bool) (*dataDirLock, error) {
+	if requireExisting {
+		if _, err := os.Stat(filepath.Join(dataDir, "agentic.db")); err != nil {
+			return nil, fmt.Errorf("no agentic database at %s; check --data-dir (run `agentic serve` once to initialise a new data directory)",
+				filepath.Join(dataDir, "agentic.db"))
+		}
 	}
 	lockPath, err := dataLockPathFor(dataDir)
 	if err != nil {
@@ -457,17 +469,46 @@ func tokenCmd(args []string) error {
 	if err := cfg.ValidateDataDir(); err != nil {
 		return err
 	}
-	// Require an existing database: a typo'd --data-dir must fail,
-	// not create a fresh inventory and print a token for it. No
-	// migrations/repair run here either. The shared data lock
-	// excludes a concurrent restore swapping the directory, while
-	// still allowing rotation against the running server.
-	lock, err := acquireSharedDataLock(cfg.DataDir)
+	// An explicitly chosen data directory (--data-dir or
+	// AGENTIC_DATA_DIR) must already exist: a typo there must fail,
+	// not create a fresh inventory and print a token for it. The
+	// default data directory is different: the documented fresh
+	// install flow (formula caveats, README) is `agentic token`
+	// BEFORE first starting the service, so that the generated
+	// token is shown to the user instead of printed into the
+	// service log. On a fresh install nothing has created the
+	// database yet, so token initialises the default directory
+	// itself. The shared data lock excludes a concurrent restore
+	// swapping the directory, while still allowing rotation
+	// against the running server.
+	explicitDataDir := strings.TrimSpace(os.Getenv("AGENTIC_DATA_DIR")) != ""
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--data-dir" || arg == "-data-dir" ||
+			strings.HasPrefix(arg, "--data-dir=") ||
+			strings.HasPrefix(arg, "-data-dir=") {
+			explicitDataDir = true
+		}
+	}
+	_, statErr := os.Stat(filepath.Join(cfg.DataDir, "agentic.db"))
+	initialise := !explicitDataDir && os.IsNotExist(statErr)
+	lock, err := acquireSharedDataLockMode(cfg.DataDir, !initialise)
 	if err != nil {
 		return err
 	}
 	defer lock.release()
-	conn, err := db.OpenExisting(cfg.DataDir)
+	var conn *sql.DB
+	if initialise {
+		// Re-check under the lock: a concurrent first serve may
+		// have created the database since the stat above, in
+		// which case Open simply opens it (and migrates/seeds
+		// only if still needed).
+		conn, err = db.Open(cfg.DataDir)
+	} else {
+		conn, err = db.OpenExisting(cfg.DataDir)
+	}
 	if err != nil {
 		return err
 	}
