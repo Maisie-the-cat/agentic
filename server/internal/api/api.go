@@ -42,8 +42,20 @@ const (
 	maxPhotosPerItm = 100
 	maxPhotoPixels  = 60_000_000 // decompression-bomb guard for clients
 	maxImportRows   = 100_000    // per-section import row cap (see export warning)
-	maxPhotoDim     = 20_000
-	maxOffset       = 1_000_000
+	// Total inventory caps. They match the import/export row cap so
+	// a server at the cap still produces a row-wise re-importable
+	// export (the 32 MiB byte cap can still be exceeded by large
+	// notes), and 100k items/loans/tags/photos is far beyond a
+	// household inventory while bounding what one authenticated
+	// member can grow the database to. Existing data over a cap
+	// (older version, restored backup) stays readable, editable,
+	// returnable and deletable; only creating more is refused.
+	maxTotalItems  = 100_000
+	maxTotalLoans  = 100_000
+	maxTotalTags   = 100_000
+	maxTotalPhotos = 100_000
+	maxPhotoDim    = 20_000
+	maxOffset      = 1_000_000
 )
 
 var errNotFound = errors.New("not found")
@@ -87,7 +99,45 @@ type Server struct {
 	syncSem   chan struct{}
 	// MaxPhotoTotalBytes caps total stored photo bytes (0 = default).
 	MaxPhotoTotalBytes int64
+	// MaxTotalItems/Loans/Tags/Photos override the total caps
+	// above when positive; zero or negative means the default.
+	// They exist for tests and embedding; the shipped binary uses
+	// the defaults, which the API documentation states.
+	MaxTotalItems  int
+	MaxTotalLoans  int
+	MaxTotalTags   int
+	MaxTotalPhotos int
 }
+
+func (s *Server) itemCap() int {
+	if s.MaxTotalItems > 0 {
+		return s.MaxTotalItems
+	}
+	return maxTotalItems
+}
+
+func (s *Server) loanCap() int {
+	if s.MaxTotalLoans > 0 {
+		return s.MaxTotalLoans
+	}
+	return maxTotalLoans
+}
+
+func (s *Server) tagCap() int {
+	if s.MaxTotalTags > 0 {
+		return s.MaxTotalTags
+	}
+	return maxTotalTags
+}
+
+func (s *Server) photoCap() int {
+	if s.MaxTotalPhotos > 0 {
+		return s.MaxTotalPhotos
+	}
+	return maxTotalPhotos
+}
+
+var errTagQuota = errors.New("tag limit reached")
 
 const defaultMaxPhotoTotalBytes = 10 << 30 // 10 GiB
 
@@ -1318,6 +1368,14 @@ func checkRefs(ctx context.Context, q querier, in *models.ItemInput) (string, er
 // import does not re-prepare (or re-scan) per tag per item.
 type tagWriter struct {
 	ctx context.Context
+	tx  *sql.Tx
+	// cap is the total-tag cap; count is the number of tags known
+	// to exist once countKnown (seeded by preload on import, or
+	// counted once on first use otherwise, so bulk import does not
+	// recount per tag).
+	cap        int
+	count      int
+	countKnown bool
 	// One upsert-with-RETURNING per distinct tag instead of an
 	// insert plus a select, and a fold->id cache so bulk import
 	// does not re-query the same tag for every item carrying it.
@@ -1327,8 +1385,11 @@ type tagWriter struct {
 	cache     map[string]int64
 }
 
-func newTagWriter(ctx context.Context, tx *sql.Tx) (*tagWriter, error) {
-	tw := &tagWriter{ctx: ctx, cache: map[string]int64{}}
+func newTagWriter(ctx context.Context, tx *sql.Tx, cap int) (*tagWriter, error) {
+	if cap <= 0 {
+		cap = maxTotalTags
+	}
+	tw := &tagWriter{ctx: ctx, tx: tx, cap: cap, cache: map[string]int64{}}
 	var err error
 	if tw.upsertTag, err = tx.PrepareContext(ctx,
 		`INSERT INTO tags(name,name_fold) VALUES(?,?)
@@ -1372,11 +1433,50 @@ func (tw *tagWriter) preload(tx *sql.Tx) error {
 		}
 		tw.cache[fold] = id
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	// preload read every tag, so the cache size is the total.
+	tw.count = len(tw.cache)
+	tw.countKnown = true
+	return nil
+}
+
+// ensureCount counts existing tags once, stopping at the cap: a
+// restored database far over the cap must not make every tag write
+// scan the whole table just to refuse a new tag.
+func (tw *tagWriter) ensureCount() error {
+	if tw.countKnown {
+		return nil
+	}
+	if err := tw.tx.QueryRowContext(tw.ctx,
+		`SELECT COUNT(*) FROM (SELECT 1 FROM tags LIMIT ?)`, tw.cap).Scan(&tw.count); err != nil {
+		return err
+	}
+	tw.countKnown = true
+	return nil
 }
 
 func (tw *tagWriter) tagID(name, fold string) (int64, error) {
 	if id, ok := tw.cache[fold]; ok {
+		return id, nil
+	}
+	if err := tw.ensureCount(); err != nil {
+		return 0, err
+	}
+	if tw.count >= tw.cap {
+		// At the cap only an already-existing tag may be reused;
+		// creating tags through item create/update/import must not
+		// bypass the POST /tags quota.
+		var id int64
+		err := tw.selectTag.QueryRowContext(tw.ctx, fold).Scan(&id)
+		if err == sql.ErrNoRows {
+			return 0, errTagQuota
+		}
+		if err != nil {
+			return 0, err
+		}
+		tw.cache[fold] = id
 		return id, nil
 	}
 	var id int64
@@ -1385,6 +1485,8 @@ func (tw *tagWriter) tagID(name, fold string) (int64, error) {
 		// Tag already existed; the no-op upsert avoids firing the
 		// sync trigger for an unchanged tag on every item save.
 		err = tw.selectTag.QueryRowContext(tw.ctx, fold).Scan(&id)
+	} else if err == nil {
+		tw.count++
 	}
 	if err != nil {
 		return 0, err
@@ -1432,8 +1534,15 @@ func (tw *tagWriter) set(tx *sql.Tx, itemID int64, names []string) error {
 	}
 	// Diff only: deleting and re-inserting every link fired a sync
 	// change per tag on every save, even when tags were unchanged.
+	// Resolve already-existing wanted tags first, then drop removed
+	// links and collect their orphans before creating any new tag:
+	// swapping one tag for another at the total-tag cap is then a
+	// net-zero change and succeeds, instead of being refused for a
+	// transient over-cap state. Any later failure rolls the whole
+	// transaction back, so the early deletes are never visible.
 	want := map[int64]bool{}
 	seen := map[string]bool{}
+	var missing []string
 	for _, name := range names {
 		name = strings.TrimSpace(name)
 		fold := db.FoldName(name)
@@ -1441,11 +1550,21 @@ func (tw *tagWriter) set(tx *sql.Tx, itemID int64, names []string) error {
 			continue
 		}
 		seen[fold] = true
-		tagID, err := tw.tagID(name, fold)
+		if id, ok := tw.cache[fold]; ok {
+			want[id] = true
+			continue
+		}
+		var id int64
+		err := tw.selectTag.QueryRowContext(tw.ctx, fold).Scan(&id)
+		if err == sql.ErrNoRows {
+			missing = append(missing, name)
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		want[tagID] = true
+		tw.cache[fold] = id
+		want[id] = true
 	}
 	var removed []int64
 	for _, id := range oldIDs {
@@ -1463,11 +1582,19 @@ func (tw *tagWriter) set(tx *sql.Tx, itemID int64, names []string) error {
 			itemID, string(idsJSON)); err != nil {
 			return err
 		}
+		if err := deleteOrphanTags(tw.ctx, tx, removed); err != nil {
+			return err
+		}
+		// Orphan collection may have freed cap slots (or none, if
+		// other items still use those tags); recount lazily.
+		tw.countKnown = false
 	}
-	if err := tw.linkTags(itemID, names); err != nil {
-		return err
+	for _, name := range missing {
+		if _, err := tw.tagID(name, db.FoldName(name)); err != nil {
+			return err
+		}
 	}
-	return deleteOrphanTags(tw.ctx, tx, removed)
+	return tw.linkTags(itemID, names)
 }
 
 func itemTagIDs(ctx context.Context, q querier, itemID int64) ([]int64, error) {
@@ -1505,8 +1632,8 @@ func deleteOrphanTags(ctx context.Context, tx *sql.Tx, tagIDs []int64) error {
 	return err
 }
 
-func setTags(ctx context.Context, tx *sql.Tx, itemID int64, names []string) error {
-	tw, err := newTagWriter(ctx, tx)
+func setTags(ctx context.Context, tx *sql.Tx, itemID int64, names []string, cap int) error {
+	tw, err := newTagWriter(ctx, tx, cap)
 	if err != nil {
 		return err
 	}
@@ -1635,6 +1762,20 @@ func (s *Server) createItem(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", "owner_id does not exist")
 		return
 	}
+	// Total item cap, checked inside the immediate transaction so
+	// concurrent creates cannot race past it. The LIMIT subquery
+	// stops counting at the cap even on an over-cap restored DB.
+	var itemCount int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM (SELECT 1 FROM items LIMIT ?)`, s.itemCap()).Scan(&itemCount); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if itemCount >= s.itemCap() {
+		writeErr(w, http.StatusInsufficientStorage, "quota_exceeded",
+			fmt.Sprintf("item limit reached (%d items); delete items before adding more", s.itemCap()))
+		return
+	}
 	ts := now()
 	res, err := tx.ExecContext(ctx, `INSERT INTO items(title,creator,category_id,format,platform,condition,
 		location_id,barcode,isbn,purchase_price_cents,purchase_date,purchase_source,notes,rating,created_at,updated_at)
@@ -1655,7 +1796,12 @@ func (s *Server) createItem(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	if err := setTags(ctx, tx, id, in.Tags); err != nil {
+	if err := setTags(ctx, tx, id, in.Tags, s.tagCap()); err != nil {
+		if errors.Is(err, errTagQuota) {
+			writeErr(w, http.StatusInsufficientStorage, "quota_exceeded",
+				fmt.Sprintf("tag limit reached (%d tags); delete tags before adding more", s.tagCap()))
+			return
+		}
 		s.fail(w, err)
 		return
 	}
@@ -1881,7 +2027,12 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	if err := setTags(ctx, tx, id, in.Tags); err != nil {
+	if err := setTags(ctx, tx, id, in.Tags, s.tagCap()); err != nil {
+		if errors.Is(err, errTagQuota) {
+			writeErr(w, http.StatusInsufficientStorage, "quota_exceeded",
+				fmt.Sprintf("tag limit reached (%d tags); delete tags before adding more", s.tagCap()))
+			return
+		}
 		s.fail(w, err)
 		return
 	}
@@ -2063,8 +2214,17 @@ func (s *Server) createCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
+	// Count-and-insert in one immediate transaction: checking the
+	// quota outside it let concurrent creates race past the cap.
+	tx, err := s.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer tx.Rollback()
 	var catCount int
-	if err := s.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM categories`).Scan(&catCount); err != nil {
+	if err := tx.QueryRowContext(r.Context(),
+		`SELECT COUNT(*) FROM (SELECT 1 FROM categories LIMIT ?)`, maxImportRows).Scan(&catCount); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -2073,7 +2233,7 @@ func (s *Server) createCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ts := now()
-	res, err := s.DB.ExecContext(r.Context(), `INSERT INTO categories(name,name_fold,icon,color,created_at) VALUES(?,?,?,?,?)`,
+	res, err := tx.ExecContext(r.Context(), `INSERT INTO categories(name,name_fold,icon,color,created_at) VALUES(?,?,?,?,?)`,
 		in.Name, db.FoldName(in.Name), in.Icon, in.Color, ts)
 	if err != nil {
 		if isUniqueErr(err) {
@@ -2084,6 +2244,10 @@ func (s *Server) createCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := res.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		s.fail(w, err)
+		return
+	}
 	writeJSON(w, 201, models.Category{ID: id, Name: in.Name, Icon: in.Icon, Color: in.Color, CreatedAt: ts})
 }
 
@@ -2376,7 +2540,8 @@ func (s *Server) createLocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var locCount int
-	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM locations`).Scan(&locCount); err != nil {
+	if err := tx.QueryRowContext(r.Context(),
+		`SELECT COUNT(*) FROM (SELECT 1 FROM locations LIMIT ?)`, maxImportRows).Scan(&locCount); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -2658,12 +2823,13 @@ func (s *Server) createTag(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	var tagCount, tagExists int
-	if err := tx.QueryRowContext(r.Context(), `SELECT (SELECT COUNT(*) FROM tags),
-		(SELECT COUNT(*) FROM tags WHERE name_fold=?)`, db.FoldName(in.Name)).Scan(&tagCount, &tagExists); err != nil {
+	if err := tx.QueryRowContext(r.Context(),
+		`SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM tags LIMIT ?)),
+		(SELECT COUNT(*) FROM tags WHERE name_fold=?)`, s.tagCap(), db.FoldName(in.Name)).Scan(&tagCount, &tagExists); err != nil {
 		s.fail(w, err)
 		return
 	}
-	if tagExists == 0 && tagCount >= maxImportRows {
+	if tagExists == 0 && tagCount >= s.tagCap() {
 		writeErr(w, http.StatusInsufficientStorage, "quota_exceeded", "tag limit reached")
 		return
 	}
@@ -3507,6 +3673,7 @@ func sanitizeWebP(data []byte) ([]byte, error) {
 
 var errPhotoCap = errors.New("photo cap reached")
 var errPhotoQuota = errors.New("photo storage quota reached")
+var errPhotoTotalCap = errors.New("total photo cap reached")
 
 func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 	release := s.acquireHeavy(r.Context(), w, "upload")
@@ -3640,16 +3807,23 @@ func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 		} else if !visible {
 			return errNotFound
 		}
-		var existing int
+		var existing, totalPhotos int
 		var totalBytes int64
 		if err := tx.QueryRowContext(ctx,
 			`SELECT (SELECT COUNT(*) FROM photos WHERE item_id=?),
+			        (SELECT COUNT(*) FROM (SELECT 1 FROM photos LIMIT ?)),
 			        COALESCE((SELECT SUM(size) FROM photos),0)`,
-			itemID).Scan(&existing, &totalBytes); err != nil {
+			itemID, s.photoCap()).Scan(&existing, &totalPhotos, &totalBytes); err != nil {
 			return err
 		}
 		if existing >= maxPhotosPerItm {
 			return errPhotoCap
+		}
+		// Total photo count cap as well as the byte quota: tiny
+		// images could otherwise create unbounded rows/files well
+		// under 10 GiB (100 per item x the item cap).
+		if totalPhotos >= s.photoCap() {
+			return errPhotoTotalCap
 		}
 		quota := s.MaxPhotoTotalBytes
 		if quota <= 0 {
@@ -3676,8 +3850,11 @@ func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, "not_found", "resource not found")
 		case errors.Is(err, errPhotoCap):
 			writeErr(w, 409, "conflict", fmt.Sprintf("item already has the maximum of %d photos", maxPhotosPerItm))
+		case errors.Is(err, errPhotoTotalCap):
+			writeErr(w, http.StatusInsufficientStorage, "quota_exceeded",
+				fmt.Sprintf("photo limit reached (%d photos); delete photos before adding more", s.photoCap()))
 		case errors.Is(err, errPhotoQuota):
-			writeErr(w, http.StatusInsufficientStorage, "quota_exceeded", "photo storage quota reached; delete photos or raise the server quota")
+			writeErr(w, http.StatusInsufficientStorage, "quota_exceeded", "photo storage quota reached; delete photos before adding more")
 		default:
 			s.fail(w, err)
 		}
@@ -3923,6 +4100,20 @@ func (s *Server) createLoan(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		writeErr(w, 409, "conflict", "item is already on loan to "+activeBorrower)
+		return
+	}
+	// Total loan cap (history included), inside the same immediate
+	// transaction as the insert. Returning a loan never needs cap
+	// headroom, and deleting an item frees its loans.
+	var loanCount int
+	if err := tx.QueryRowContext(r.Context(),
+		`SELECT COUNT(*) FROM (SELECT 1 FROM loans LIMIT ?)`, s.loanCap()).Scan(&loanCount); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if loanCount >= s.loanCap() {
+		writeErr(w, http.StatusInsufficientStorage, "quota_exceeded",
+			fmt.Sprintf("loan limit reached (%d loans); delete items with old loans before recording more", s.loanCap()))
 		return
 	}
 	ts := now()
@@ -4750,6 +4941,24 @@ func validateImport(doc *ExportDoc) string {
 		}
 	}
 
+	// The tags section and the tags named on items share one total
+	// cap: item tags not in the section are created on import, so
+	// counting only the section let an import mint tags past it.
+	{
+		allTags := make(map[string]bool, len(tagNames))
+		for k := range tagNames {
+			allTags[k] = true
+		}
+		for _, it := range doc.Items {
+			for _, name := range it.Tags {
+				allTags[db.FoldName(strings.TrimSpace(name))] = true
+			}
+		}
+		if len(allTags) > maxTotalTags {
+			return fmt.Sprintf("too many tags in total (max %d including item tags)", maxTotalTags)
+		}
+	}
+
 	loanIDs := make([]int64, len(doc.Loans))
 	for i, ln := range doc.Loans {
 		loanIDs[i] = ln.ID
@@ -4908,6 +5117,11 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 	// else is a server/database failure and must be reported as
 	// such, not mislabelled as bad input.
 	failImport := func(what string, err error) {
+		if errors.Is(err, errTagQuota) {
+			writeErr(w, http.StatusInsufficientStorage, "quota_exceeded",
+				fmt.Sprintf("tag limit reached (%d tags); existing data was left unchanged", s.tagCap()))
+			return
+		}
 		if isConstraintErr(err) {
 			s.logger().Warn("import rejected by constraint", "stage", what, "err", err)
 			writeErr(w, 400, "validation", what+" import failed; existing data was left unchanged")
@@ -5066,7 +5280,7 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer insertItem.Close()
-	tw, err := newTagWriter(ctx, tx)
+	tw, err := newTagWriter(ctx, tx, s.tagCap())
 	if err != nil {
 		s.fail(w, err)
 		return

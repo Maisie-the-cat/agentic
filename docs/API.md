@@ -111,6 +111,7 @@ Errors are JSON with a stable machine-readable code:
 | 413 | `too_large` | Body over its cap (1 MiB JSON, 128 KiB crash report, 32 MiB import, 10 MiB photo) or photo dimensions over the limit |
 | 415 | `unsupported_media` | Photo is not a valid JPEG/PNG/GIF/WebP |
 | 429 | `rate_limited` | Auth limiter tripped (below), or crash-report upload limit; `Retry-After` says how long to wait |
+| 507 | `quota_exceeded` | A total cap is reached (items, loans, tags, photos, categories, locations or household users; see below) — delete some before adding more |
 | 500 | `internal` | Server error; details are logged, not returned |
 
 (`GET /health` is the exception: 503 with `{"status":"error",...}`,
@@ -255,6 +256,20 @@ whitespace; exceeding any cap is 400 `validation`):
 `category_id`/`location_id` must exist if given. JSON bodies are
 capped at 1 MiB (413 `too_large` over that).
 
+**Total caps.** The server holds at most 100,000 items, 100,000
+loans (returned history included), 100,000 tags and 100,000 photos
+in total — the same row cap as JSON import/export, so an at-cap
+inventory still exports a row-wise re-importable document.
+Categories and locations are likewise capped at 100,000 and
+household users at 1,000. Creating past a cap is 507
+`quota_exceeded` with a message naming the cap; nothing is
+partially created. Data already over a cap (from an older version
+or a restored backup) stays readable, editable, returnable and
+deletable — only creating more is refused until deletions bring
+the total back under the cap. Tags created on demand through item
+create/update/import count towards the tag cap just like
+`POST /tags`; reusing an existing tag at the cap is always fine.
+
 ### Photos
 
 ```
@@ -264,8 +279,9 @@ DELETE /photos/{id}         → 204
 ```
 
 JPEG/PNG/GIF/WebP only (checked by decoding the image header, not the
-filename), 10 MiB max, at most 100 photos per item and 10 GiB of
-photos in total (507 `quota_exceeded` over that), dimensions at most
+filename), 10 MiB max, at most 100 photos per item, 100,000 photos
+and 10 GiB of photos in total (507 `quota_exceeded` over either),
+dimensions at most
 20000px per side / 60 megapixels. Files live under `<data-dir>/photos/`.
 `GET /photos/{id}` sends an `ETag` and
 `Cache-Control: private, max-age=31536000, immutable` (photo content
@@ -329,7 +345,9 @@ GET  /loans?limit=100&offset=0 → optional pagination (limit max 1000)
 ```
 
 `borrower` is required, ≤200 chars; `notes` ≤2000 chars; `due_at`
-is `YYYY-MM-DD` or RFC 3339 (or empty/null).
+is `YYYY-MM-DD` or RFC 3339 (or empty/null). At most 100,000 loans
+in total, returned history included (507 `quota_exceeded` over
+that; returning a loan is never blocked by the cap).
 Loan object: `{"id","item_id","item_title","borrower","loaned_at",
 "due_at","returned_at","notes"}` (`item_title` always present;
 `due_at`/`returned_at` nullable; an empty `due_at` is stored as null).
@@ -428,11 +446,12 @@ Import bodies are capped at 32 MiB. The whole document is validated
 before anything changes (duplicate IDs/names, dangling references,
 location cycles, more than one active loan per item, the same field
 length caps as the individual endpoints, at most 100000 rows in each
-of categories/locations/tags/items/loans); an invalid import is a
-400 `validation` and leaves existing data untouched. Import is
+of categories/locations/tags/items/loans, and at most 100000 tags
+in total including tags named only on items); an invalid import is
+a 400 `validation` and leaves existing data untouched. Import is
 transactional and **replaces** categories, locations, tags
 (including tags no item uses), items and loans, preserving IDs
-(an ID of 0/absent gets a fresh ID). The API token is not part of
+(every ID must be a positive integer). The API token is not part of
 export/import. On success:
 
 ```
@@ -634,7 +653,9 @@ it as a reminder to export a copy in addition to backups.
 `GET /` redirects to `/ui`. Sign in at `/ui/login` with any token
 (admin or household); the server sets an HttpOnly, SameSite=Strict
 session cookie (12h, hash stored server-side, dropped on logout /
-token rotation / user deletion). Pages: `/ui` (search + item grid),
+token rotation / user deletion; at most 20 sessions per user are
+kept, so signing in again beyond that signs out the oldest).
+Pages: `/ui` (search + item grid),
 `/ui/items/{id}`, `/ui/loans`, `/ui/stats`, `/ui/photos/{id}`.
 The UI is strictly read-only and enforces the same visibility
 rules as the API for the signed-in principal. Failed logins share

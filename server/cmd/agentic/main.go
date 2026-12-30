@@ -1894,6 +1894,7 @@ var expectedIndexes = map[string]indexSpec{
 	"idx_location_visibility_owner":  {"location_visibility", "owner_id,visibility", false, ""},
 	"idx_sync_changes_entity":        {"sync_changes", "entity,entity_id,seq", false, ""},
 	"idx_web_sessions_expires":       {"web_sessions", "expires_at", false, ""},
+	"idx_web_sessions_user":          {"web_sessions", "user_id,created_at", false, ""},
 }
 
 // normalizeSQL lowercases and removes whitespace around punctuation
