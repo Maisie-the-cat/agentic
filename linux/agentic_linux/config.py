@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import os
 import stat
+import threading
+import uuid
 
 SECRET_SCHEMA_NAME = "org.maisie-the-cat.Agentic"
 SECRET_ATTRIBUTES = {"application": "agentic-linux", "kind": "server-token"}
@@ -77,17 +79,27 @@ class Config:
         # "libsecret" | "file" | "" (no token stored)
         self.token_storage = ""
         self._secret = _default_secret_store() if secret_store == "auto" else secret_store
+        # save() is called from worker threads (appearance, settings,
+        # forget-token); serialise so two saves cannot interleave on
+        # the same tmp file or resurrect a just-forgotten token.
+        self._save_lock = threading.Lock()
         self.load()
 
     def load(self):
         data = {}
         try:
+            if os.path.getsize(self.path) > 1 << 20:
+                raise ValueError("config file implausibly large")
             with open(self.path, encoding="utf-8") as handle:
                 data = json.load(handle)
         except (OSError, ValueError):
             data = {}
-        self.server_url = str(data.get("server_url", ""))
-        appearance = str(data.get("appearance", "system"))
+        if not isinstance(data, dict):  # malformed/hand-edited file
+            data = {}
+        url = data.get("server_url", "")
+        self.server_url = url[:2048] if isinstance(url, str) else ""
+        appearance = data.get("appearance", "system")
+        appearance = appearance if isinstance(appearance, str) else "system"
         self.appearance = appearance if appearance in ("system", "light", "dark") else "system"
         self.token = ""
         self.token_storage = ""
@@ -96,16 +108,20 @@ class Config:
                 found = self._secret.get()
             except Exception:
                 found = None
-            if found:
+            if isinstance(found, str) and found:
                 self.token = found
                 self.token_storage = "libsecret"
                 return
-        if data.get("token"):
-            self.token = str(data["token"])
+        if isinstance(data.get("token"), str) and data["token"]:
+            self.token = data["token"]
             self.token_storage = "file"
 
     def save(self):
         """Persist settings; returns where the token ended up."""
+        with self._save_lock:
+            return self._save_locked()
+
+    def _save_locked(self):
         os.makedirs(self.directory, mode=0o700, exist_ok=True)
         try:
             os.chmod(self.directory, 0o700)
@@ -130,14 +146,20 @@ class Config:
                 pass
         # Write via a fresh fd with 0600 so a pre-existing looser file
         # is tightened, and rename so a crash cannot truncate settings.
-        tmp = self.path + ".tmp"
+        tmp = f"{self.path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             os.write(fd, (json.dumps(data, indent=2) + "\n").encode())
         finally:
             os.close(fd)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
+        try:
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         self.token_storage = stored
         return stored
 

@@ -4,25 +4,38 @@ runs on worker threads; results come back via GLib.idle_add.
 """
 from __future__ import annotations
 
+import collections
 import os
 import sys
-import threading
+import uuid
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
 
 from . import APP_ID, __version__
-from .api import APIClient, APIError, normalise_server_url
+from .api import (APIClient, APIError, MAX_PHOTO_BYTES,
+                  RequestCancelled, normalise_server_url)
 from .config import Config
+from .jobs import JobRunner
 from . import util
 
 PAGE_SIZE = 100
+MAX_RENDER_ROWS = 1000      # categories/locations/loans rows built at once
+MAX_PHOTO_CACHE = 24        # decoded textures kept (LRU)
+MAX_PHOTOS_SHOWN = 100      # server per-item cap
+MAX_OVERDUE_SHOWN = 50
 
 
 def label(text, css=None, wrap=True, xalign=0.0):
+    # Malformed server strings must not reach GTK as non-strings or
+    # as megabyte labels that freeze layout on a Pi.
+    text = text if isinstance(text, str) else str(text or "")
+    if len(text) > 20000:
+        text = text[:20000] + "…"
     widget = Gtk.Label(label=text, wrap=wrap, xalign=xalign)
     if css:
         widget.add_css_class(css)
@@ -60,9 +73,18 @@ class MainWindow(Adw.ApplicationWindow):
         self.items = []
         self.items_total = 0
         self.selected_item = None
-        self.photo_cache = {}
+        self.photo_cache = collections.OrderedDict()
         self._session_generation = 0
         self._search_timer = None
+        # Bounded workers/queue: refresh, search and photo loads can
+        # never spawn unbounded threads on the Pi. Keyed jobs
+        # supersede queued duplicates silently.
+        self._runner = JobRunner(max_workers=4, max_pending=128)
+        self._filling_filters = False
+        self._filter_entries = {}
+        self._items_loading = False
+        self._loans_truncated = False
+        self._inflight = set()
 
         self.apply_appearance()
         self.toast = Adw.ToastOverlay()
@@ -150,17 +172,35 @@ class MainWindow(Adw.ApplicationWindow):
         message = exc.user_message if isinstance(exc, APIError) else str(exc)
         self.show_toast(message)
 
-    def run_async(self, work, on_done=None, on_error=None):
+    def run_async(self, work, on_done=None, on_error=None, key=None):
+        """Queue work on the bounded runner.
+
+        With a key, a newer submission supersedes a queued older one
+        (silently — being replaced is not a network failure) and a
+        running older job's result is dropped when it lands. Returns
+        False when the queue is full; the caller decides whether
+        that is worth a toast."""
         generation = self._session_generation
-        def target():
-            try:
-                result = work()
-            except Exception as exc:  # surfaced to the user, not swallowed
-                GLib.idle_add(lambda: generation == self._session_generation and (on_error or self.show_error)(exc))
-            else:
-                if on_done:
-                    GLib.idle_add(lambda: generation == self._session_generation and on_done(result))
-        threading.Thread(target=target, daemon=True).start()
+        token_box = {}
+
+        def current():
+            if generation != self._session_generation:
+                return False
+            return key is None or self._runner.is_current(
+                key, token_box.get("token"))
+
+        def done(result):
+            if on_done:
+                GLib.idle_add(lambda: current() and on_done(result))
+
+        def failed(exc):
+            handler = on_error or self.show_error
+            GLib.idle_add(lambda: current() and handler(exc))
+
+        token = self._runner.submit(work, on_done=done, on_error=failed,
+                                    key=key)
+        token_box["token"] = token
+        return token is not None
 
     def require_client(self):
         if self.client is None:
@@ -198,6 +238,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.categories = []; self.locations = []; self.items = []
         self.items_total = 0; self.selected_item = None
         self.photo_cache.clear()
+        self._items_loading = False
+        if hasattr(self, "_inflight"):
+            self._inflight.clear()
+        if hasattr(self, "load_more"):
+            self.load_more.set_sensitive(True)
 
     def connect_client(self, show_errors=True):
         self._new_session()
@@ -208,8 +253,12 @@ class MainWindow(Adw.ApplicationWindow):
                 self.show_error(exc)
             return
         client = self.client
-        self.run_async(lambda: (client.health(), client.me()),
-                       on_done=self._connected,
+
+        def work():
+            if not client.health():
+                raise APIError("That server answered but did not report healthy.")
+            return True, client.me()
+        self.run_async(work, key="connect", on_done=self._connected,
                        on_error=self.show_error if show_errors else
                        lambda exc: self.show_toast(
                            "Saved server unreachable — check Settings."))
@@ -228,26 +277,37 @@ class MainWindow(Adw.ApplicationWindow):
             return
 
         def work():
+            # Sequential in one job; loans paged in full (with an
+            # explicit truncation flag) instead of silently stopping
+            # at the first page.
+            loans, truncated = client.loans_all(active=True)
             return (client.categories(), client.locations(), client.stats(),
-                    client.loans(active=True))
-        self.run_async(work, on_done=self._refreshed)
+                    loans, truncated)
+        # Keyed: hammering Refresh (or save-then-refresh) coalesces
+        # to the newest queued refresh instead of fanning out.
+        self.run_async(work, on_done=self._refreshed, key="refresh")
         self.load_items(reset=True)
 
     def _refreshed(self, result):
-        self.categories, self.locations, stats, loans = result
+        self.categories, self.locations, stats, loans, truncated = result
+        self._loans_truncated = truncated
         self._fill_filter_dropdowns()
-        self._render_dashboard(stats, loans)
+        self._render_dashboard(stats, loans, truncated)
         self._render_categories()
         self._render_locations()
-        self._render_loans(loans)
+        # Only overwrite the loans page when it is showing active
+        # loans; an "All loans" view keeps its own (paged) data.
+        if getattr(self, "loans_drop", None) is None \
+                or self.loans_drop.get_selected() == 0:
+            self._render_loans(loans, truncated)
 
     # -- dashboard ----------------------------------------------------
     def _build_dashboard(self):
         self.dashboard_box = box(spacing=14, margin=18)
         self.pages["dashboard"] = scrolled(self.dashboard_box)
-        self._render_dashboard(None, [])
+        self._render_dashboard(None, [], False)
 
-    def _render_dashboard(self, stats, loans):
+    def _render_dashboard(self, stats, loans, loans_truncated=False):
         child = self.dashboard_box.get_first_child()
         while child:
             nxt = child.get_next_sibling()
@@ -303,10 +363,18 @@ class MainWindow(Adw.ApplicationWindow):
         overdue = [ln for ln in loans if util.is_overdue(ln)]
         if overdue:
             self.dashboard_box.append(label("Overdue loans", "title-3"))
-            for loan in overdue:
+            for loan in overdue[:MAX_OVERDUE_SHOWN]:
                 self.dashboard_box.append(label(
                     f"{loan.get('item_title', '')} — {loan.get('borrower', '')}, "
                     f"due {util.format_date(loan.get('due_at'))}"))
+            if len(overdue) > MAX_OVERDUE_SHOWN:
+                self.dashboard_box.append(label(
+                    f"…and {len(overdue) - MAX_OVERDUE_SHOWN} more overdue "
+                    "loans (see the Loans page).", "dim-label"))
+        if loans_truncated:
+            self.dashboard_box.append(label(
+                "Loan list truncated: only the first loans were loaded, "
+                "so overdue figures above may be incomplete.", "warning"))
 
     # -- items --------------------------------------------------------
     def _build_items(self):
@@ -317,11 +385,12 @@ class MainWindow(Adw.ApplicationWindow):
             setter(12)
         self.search = Gtk.SearchEntry(placeholder_text="Search title, creator, barcode…",
                                       hexpand=True)
+        self.search.set_max_length(500)  # server query cap
         self.search.connect("search-changed", self._search_changed)
         toolbar.append(self.search)
         self.sort_drop = dropdown(["Title", "Recently added", "Recently updated"])
         self.sort_drop.set_tooltip_text("Sort order")
-        self.sort_drop.connect("notify::selected", lambda *_: self.load_items(reset=True))
+        self.sort_drop.connect("notify::selected", lambda *_: self._filter_changed())
         toolbar.append(self.sort_drop)
         outer.append(toolbar)
         filters = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -331,7 +400,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.loaned_drop = dropdown(["Any loan state", "On loan", "Not on loan"])
         for widget in (self.category_drop, self.location_drop, self.loaned_drop):
             widget.set_hexpand(True)
-            widget.connect("notify::selected", lambda *_: self.load_items(reset=True))
+            widget.connect("notify::selected", lambda *_: self._filter_changed())
             filters.append(widget)
         outer.append(filters)
 
@@ -359,17 +428,35 @@ class MainWindow(Adw.ApplicationWindow):
     def _search_changed(self, _entry):
         if self._search_timer:
             GLib.source_remove(self._search_timer)
-        self._search_timer = GLib.timeout_add(
-            350, lambda: (self.load_items(reset=True), False)[1])
+            self._search_timer = None
+
+        def fire():
+            self._search_timer = None  # id may be reused once fired
+            self.load_items(reset=True)
+            return False
+        self._search_timer = GLib.timeout_add(350, fire)
 
     def _fill_filter_dropdowns(self):
-        for widget, entries, first in [
-                (self.category_drop, self.categories, "All categories"),
-                (self.location_drop, self.locations, "All locations")]:
-            selected = widget.get_selected()
-            widget.set_model(Gtk.StringList.new(
-                [first] + [e.get("name", "") for e in entries]))
-            widget.set_selected(min(selected, len(entries)))
+        # Preserve the selection by id (not position: a reordered or
+        # shrunk list must not silently change the active filter),
+        # and suppress notify::selected so refilling does not fan
+        # out into extra item reloads.
+        self._filling_filters = True
+        try:
+            for widget, entries, first in [
+                    (self.category_drop, self.categories, "All categories"),
+                    (self.location_drop, self.locations, "All locations")]:
+                wanted = self._selected_id(widget, getattr(
+                    self, "_filter_entries", {}).get(id(widget), entries))
+                widget.set_model(Gtk.StringList.new(
+                    [first] + [e.get("name", "") for e in entries]))
+                widget.set_selected(self._index_of(entries, wanted)
+                                    if wanted is not None else 0)
+                if not hasattr(self, "_filter_entries"):
+                    self._filter_entries = {}
+                self._filter_entries[id(widget)] = entries
+        finally:
+            self._filling_filters = False
 
     def _selected_id(self, widget, entries):
         index = widget.get_selected()
@@ -377,52 +464,96 @@ class MainWindow(Adw.ApplicationWindow):
             return None
         return entries[index - 1].get("id")
 
+    def _filter_changed(self):
+        if not self._filling_filters:
+            self.load_items(reset=True)
+
     def load_items(self, reset):
         client = self.client
         if client is None:
             return
+        if not reset and self._items_loading:
+            return  # double-clicked Load more: one page at a time
         offset = 0 if reset else len(self.items)
-        sort = ["title", "created", "updated"][self.sort_drop.get_selected()]
-        loaned = [None, True, False][self.loaned_drop.get_selected()]
+        sort = ["title", "created", "updated"][
+            min(self.sort_drop.get_selected(), 2)]
+        loaned = [None, True, False][min(self.loaned_drop.get_selected(), 2)]
         kwargs = dict(search=self.search.get_text(),
                       category_id=self._selected_id(self.category_drop, self.categories),
                       location_id=self._selected_id(self.location_drop, self.locations),
                       loaned=loaned, sort=sort, limit=PAGE_SIZE, offset=offset)
-        self.run_async(lambda: client.items(**kwargs),
-                       on_done=lambda page: self._items_loaded(page, reset))
+        self._items_loading = True
+        self.load_more.set_sensitive(False)
+
+        def done(page):
+            self._items_loading = False
+            self.load_more.set_sensitive(True)
+            self._items_loaded(page, reset)
+
+        def failed(exc):
+            self._items_loading = False
+            self.load_more.set_sensitive(True)
+            self.show_error(exc)
+
+        if not self.run_async(lambda: client.items(**kwargs),
+                              on_done=done, on_error=failed, key="items"):
+            self._items_loading = False
+            self.load_more.set_sensitive(True)
+
+    def _append_item_row(self, item):
+        row = Gtk.ListBoxRow()
+        row.item_id = item.get("id")
+        inner = box(spacing=2, margin=8)
+        title = item.get("title") or "(untitled)"
+        if item.get("active_loan"):
+            title += "  ·  on loan"
+        inner.append(label(title, "heading"))
+        subtitle = util.item_subtitle(item)
+        if subtitle:
+            inner.append(label(subtitle, "dim-label"))
+        row.set_child(inner)
+        self.item_list.append(row)
 
     def _items_loaded(self, page, reset):
-        incoming = page.get("items", [])
-        self.items = incoming if reset else self.items + incoming
-        self.items_total = page.get("total", len(self.items))
-        child = self.item_list.get_first_child()
-        while child:
-            nxt = child.get_next_sibling()
-            self.item_list.remove(child)
-            child = nxt
-        for item in self.items:
-            row = Gtk.ListBoxRow()
-            row.item_id = item.get("id")
-            inner = box(spacing=2, margin=8)
-            title = item.get("title", "(untitled)")
-            if item.get("active_loan"):
-                title += "  ·  on loan"
-            inner.append(label(title, "heading"))
-            subtitle = util.item_subtitle(item)
-            if subtitle:
-                inner.append(label(subtitle, "dim-label"))
-            row.set_child(inner)
-            self.item_list.append(row)
-        self.items_status.set_label(
-            f"Showing {len(self.items)} of {self.items_total}")
-        self.load_more.set_visible(len(self.items) < self.items_total)
+        incoming = page.get("items", []) if isinstance(page, dict) else []
+        if reset:
+            self.items = incoming
+            child = self.item_list.get_first_child()
+            while child:
+                nxt = child.get_next_sibling()
+                self.item_list.remove(child)
+                child = nxt
+            for item in self.items:
+                self._append_item_row(item)
+        else:
+            # Append only the new page: rebuilding every row on each
+            # Load more is O(n^2) widget churn. Dedupe by id so a
+            # shifting server list cannot show an item twice.
+            known = {item.get("id") for item in self.items}
+            fresh = [item for item in incoming if item.get("id") not in known]
+            self.items = self.items + fresh
+            for item in fresh:
+                self._append_item_row(item)
+            if not fresh:
+                incoming = []  # no progress: stop offering Load more
+        total = page.get("total") if isinstance(page, dict) else None
+        self.items_total = total if isinstance(total, int) \
+            and total >= len(self.items) else len(self.items)
+        status = f"Showing {len(self.items)} of {self.items_total}"
+        more = len(self.items) < self.items_total and bool(incoming)
+        if len(self.items) < self.items_total and not incoming:
+            status += " — the server returned no more items, so this " \
+                      "list may be incomplete"
+        self.items_status.set_label(status)
+        self.load_more.set_visible(more)
 
     def _item_activated(self, _list, row):
         client = self.require_client()
         if client is None or row is None:
             return
         item_id = row.item_id
-        self.run_async(lambda: client.item(item_id), on_done=self._render_detail)
+        self.run_async(lambda: client.item(item_id),
+                       on_done=self._render_detail, key="detail")
 
     def _render_detail(self, item):
         self.selected_item = item
@@ -450,7 +581,8 @@ class MainWindow(Adw.ApplicationWindow):
         photos = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
                              column_spacing=10, row_spacing=10)
         self.detail_box.append(photos)
-        for photo_id in item.get("photo_ids") or []:
+        photo_ids = item.get("photo_ids") or []
+        for photo_id in photo_ids[:MAX_PHOTOS_SHOWN]:
             holder = box(spacing=4, margin=6)
             holder.add_css_class("card")
             picture = Gtk.Picture()
@@ -463,9 +595,15 @@ class MainWindow(Adw.ApplicationWindow):
             remove.connect("clicked",
                            lambda *_a, pid=photo_id: self._delete_photo(pid))
             holder.append(remove)
+            status = label("", "dim-label")
+            holder.append(status)
             photos.append(holder)
-            self._load_photo(photo_id, picture)
-        if not item.get("photo_ids"):
+            self._load_photo(photo_id, picture, status)
+        if len(photo_ids) > MAX_PHOTOS_SHOWN:
+            self.detail_box.append(label(
+                f"Showing the first {MAX_PHOTOS_SHOWN} of {len(photo_ids)} "
+                "photos.", "warning"))
+        if not photo_ids:
             self.detail_box.append(label("No photos yet.", "dim-label"))
         rows = [
             ("Creator", item.get("creator")), ("Category", item.get("category_name")),
@@ -476,7 +614,7 @@ class MainWindow(Adw.ApplicationWindow):
             ("Purchased", " · ".join(p for p in [
                 util.format_date(item.get("purchase_date")),
                 item.get("purchase_source", "")] if p)),
-            ("Rating", "★" * int(item["rating"]) if item.get("rating") else ""),
+            ("Rating", util.stars(item.get("rating"))),
             ("Tags", ", ".join(item.get("tags") or [])),
             ("Visibility", item.get("visibility")),
             ("Added", util.format_date(item.get("created_at"))),
@@ -513,24 +651,62 @@ class MainWindow(Adw.ApplicationWindow):
         actions.append(delete)
         self.detail_box.append(actions)
 
-    def _load_photo(self, photo_id, picture):
-        cached = self.photo_cache.get((self._session_generation, photo_id))
+    def _load_photo(self, photo_id, picture, status=None):
+        cache_key = (self._session_generation, photo_id)
+        cached = self.photo_cache.get(cache_key)
         if cached is not None:
+            self.photo_cache.move_to_end(cache_key)
             picture.set_paintable(cached)
             return
         client = self.client
         if client is None:
             return
+        generation = self._session_generation
 
         def done(data):
+            # Decode scaled to display size: a 10 MiB photo can be
+            # 60 megapixels, whose full texture would be ~240 MB on
+            # a Pi. Refuse dimensions past the server's own caps.
+            loader = GdkPixbuf.PixbufLoader()
+            too_big = []
+
+            def size_prepared(_loader, width, height):
+                if width > 20000 or height > 20000 or width * height > 60_000_000:
+                    # An exception here would be swallowed by GLib;
+                    # force a 1x1 decode and refuse afterwards.
+                    too_big.append(True)
+                    loader.set_size(1, 1)
+                    return
+                scale = min(1.0, 440 / max(width, height))
+                if scale < 1.0:
+                    loader.set_size(max(1, int(width * scale)),
+                                    max(1, int(height * scale)))
+            loader.connect("size-prepared", size_prepared)
             try:
-                texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
-            except GLib.Error:
+                loader.write(data)
+                loader.close()
+                pixbuf = loader.get_pixbuf()
+            except Exception:
+                if status is not None:
+                    status.set_label("Photo could not be displayed.")
                 return
-            self.photo_cache[(self._session_generation, photo_id)] = texture
+            if pixbuf is None or too_big:
+                if status is not None:
+                    status.set_label("Photo could not be displayed.")
+                return
+            texture = Gdk.Texture.new_for_pixbuf(pixbuf)
+            if generation == self._session_generation:
+                self.photo_cache[cache_key] = texture
+                self.photo_cache.move_to_end(cache_key)
+                while len(self.photo_cache) > MAX_PHOTO_CACHE:
+                    self.photo_cache.popitem(last=False)
             picture.set_paintable(texture)
+
+        def failed(_exc):
+            if status is not None:
+                status.set_label("Photo could not be loaded.")
         self.run_async(lambda: client.photo_data(photo_id), on_done=done,
-                       on_error=lambda _exc: None)
+                       on_error=failed, key=f"photo:{photo_id}")
 
     def _choose_photo(self, item):
         if not self.guard_write():
@@ -545,13 +721,23 @@ class MainWindow(Adw.ApplicationWindow):
         def responded(_chooser, response):
             if response != Gtk.ResponseType.ACCEPT:
                 return
-            path = chooser.get_file().get_path()
+            chosen = chooser.get_file()
+            path = chosen.get_path() if chosen is not None else None
+            if not path:
+                self.show_toast("That photo is not a local file this app can read.")
+                return
             client = self.client
+            key = str(uuid.uuid4())  # retry-safe if the reply is lost
 
             def work():
+                if os.path.getsize(path) > MAX_PHOTO_BYTES:
+                    raise APIError("Photos can be at most 10 MiB.",
+                                   code="too_large")
                 with open(path, "rb") as handle:
-                    return client.upload_photo(
-                        item["id"], handle.read(), os.path.basename(path))
+                    data = handle.read(MAX_PHOTO_BYTES + 1)
+                return client.upload_photo(
+                    item["id"], data, os.path.basename(path),
+                    idempotency_key=key)
             self.run_async(work, on_done=lambda _p: self._reload_item(item["id"]))
         chooser.connect("response", responded)
         chooser.show()
@@ -560,16 +746,69 @@ class MainWindow(Adw.ApplicationWindow):
         if not self.guard_write():
             return
         client, item = self.client, self.selected_item
-        self.photo_cache.pop((self._session_generation, photo_id), None)
-        self.run_async(lambda: client.delete_photo(photo_id),
-                       on_done=lambda _r: self._reload_item(item["id"]))
+        cache_key = (self._session_generation, photo_id)
 
-    def _reload_item(self, item_id):
+        def done(_result):
+            self.photo_cache.pop(cache_key, None)
+            if item:
+                self._reload_item(item["id"])
+        self.run_async(lambda: client.delete_photo(photo_id), on_done=done)
+
+    def _reload_item(self, item_id, refresh_list=False):
         client = self.client
-        self.run_async(lambda: client.item(item_id), on_done=self._render_detail)
-        self.load_items(reset=True)
+        if client is None:
+            return
+        self.run_async(lambda: client.item(item_id),
+                       on_done=self._render_detail, key="detail")
+        if refresh_list:
+            self.load_items(reset=True)
 
     # -- item editor --------------------------------------------------
+    def _dialog_save(self, dialog, buttons, work, on_success):
+        """Run a dialog's save without closing it first.
+
+        The dialog (and everything typed into it) survives a server
+        error: buttons disable while saving, close only on success,
+        and re-enable with the error shown on failure."""
+        for button in buttons:
+            button.set_sensitive(False)
+
+        def done(result):
+            dialog.close()
+            on_success(result)
+
+        def failed(exc):
+            for button in buttons:
+                button.set_sensitive(True)
+            self.show_error(exc)
+        if not self.run_async(work, on_done=done, on_error=failed):
+            for button in buttons:
+                button.set_sensitive(True)
+            self.show_toast("Busy — wait for the current work to finish, "
+                            "then save again. Your input is still here.")
+
+    @staticmethod
+    def _entries_with_current(entries, current_id, kind):
+        """Entries plus a placeholder for a current id that is not in
+        the list (deleted/hidden elsewhere), so saving an unrelated
+        edit cannot silently clear the field."""
+        entries = list(entries)
+        if current_id is not None and all(
+                e.get("id") != current_id for e in entries):
+            entries.insert(0, {"id": current_id,
+                               "name": f"(current {kind} #{current_id}, "
+                                       "not in list — kept)"})
+        return entries
+
+    @staticmethod
+    def _visibility_options(current, is_new):
+        """(options, selected). An unknown stored visibility gets an
+        explicit '(unchanged)' option instead of defaulting to
+        shared and silently publishing a private item."""
+        if is_new or current in ("shared", "private"):
+            return ["shared", "private"], 1 if current == "private" else 0
+        return ["(unchanged)", "shared", "private"], 0
+
     def edit_item(self, item):
         if not self.guard_write():
             return
@@ -590,7 +829,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         def entry(name, title, value=""):
             form.append(label(title, "dim-label"))
-            widget = Gtk.Entry(text=value or "")
+            widget = Gtk.Entry(text=value if isinstance(value, str) else "")
             fields[name] = widget
             form.append(widget)
             return widget
@@ -599,14 +838,19 @@ class MainWindow(Adw.ApplicationWindow):
         entry("title", "Title *", item.get("title"))
         entry("creator", "Creator", item.get("creator"))
         form.append(label("Category", "dim-label"))
-        cat_drop = dropdown(["(none)"] + [c.get("name", "") for c in self.categories])
-        cat_drop.set_selected(self._index_of(self.categories, item.get("category_id")))
+        categories = self._entries_with_current(
+            self.categories, item.get("category_id"), "category")
+        cat_drop = dropdown(["(none)"] + [c.get("name", "") for c in categories])
+        cat_drop.set_selected(self._index_of(categories, item.get("category_id")))
         form.append(cat_drop)
         form.append(label("Location", "dim-label"))
-        by_id = {loc.get("id"): loc for loc in self.locations}
+        locations = self._entries_with_current(
+            self.locations, item.get("location_id"), "location")
+        paths = util.location_paths(self.locations)
         loc_drop = dropdown(["(none)"] + [
-            util.location_path(loc, by_id) for loc in self.locations])
-        loc_drop.set_selected(self._index_of(self.locations, item.get("location_id")))
+            paths.get(loc.get("id")) or loc.get("name", "")
+            for loc in locations])
+        loc_drop.set_selected(self._index_of(locations, item.get("location_id")))
         form.append(loc_drop)
         entry("format", "Format", item.get("format"))
         entry("platform", "Platform", item.get("platform"))
@@ -614,72 +858,104 @@ class MainWindow(Adw.ApplicationWindow):
         entry("barcode", "Barcode", item.get("barcode"))
         entry("isbn", "ISBN", item.get("isbn"))
         entry("price", "Purchase price (£)",
-              f"{item['purchase_price_cents'] / 100:.2f}"
-              if item.get("purchase_price_cents") is not None else "")
+              util.format_money_input(item.get("purchase_price_cents")))
         entry("purchase_date", "Purchase date (YYYY-MM-DD)", item.get("purchase_date"))
         entry("purchase_source", "Purchase source", item.get("purchase_source"))
         form.append(label("Rating (0 = unrated)", "dim-label"))
         rating = Gtk.SpinButton.new_with_range(0, 5, 1)
-        rating.set_value(item.get("rating") or 0)
+        rating.set_value(max(0, min(5, item.get("rating") or 0))
+                         if isinstance(item.get("rating"), int) else 0)
         form.append(rating)
-        entry("tags", "Tags (comma separated)", ", ".join(item.get("tags") or []))
+        entry("tags", "Tags (comma separated)",
+              ", ".join(t for t in (item.get("tags") or [])
+                        if isinstance(t, str)))
         form.append(label("Visibility", "dim-label"))
-        visibility = dropdown(["shared", "private"])
-        visibility.set_selected(1 if item.get("visibility") == "private" else 0)
+        vis_options, vis_selected = self._visibility_options(
+            item.get("visibility"), not item.get("id"))
+        visibility = dropdown(vis_options)
+        visibility.set_selected(vis_selected)
         form.append(visibility)
         form.append(label("Notes", "dim-label"))
         notes = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD)
-        notes.get_buffer().set_text(item.get("notes") or "")
+        notes.get_buffer().set_text(
+            item.get("notes") if isinstance(item.get("notes"), str) else "")
         notes.set_size_request(-1, 90)
         form.append(notes)
         root.append(scrolled(form))
         dialog.set_content(root)
 
+        create_key = str(uuid.uuid4())
+        # Server field caps (docs/API.md), checked here so the
+        # dialog stays open with input intact instead of a 400
+        # after the dialog has closed.
+        caps = {"title": 500, "creator": 500, "purchase_source": 500,
+                "format": 200, "platform": 200, "condition": 200,
+                "barcode": 100, "isbn": 100}
+
         def on_save(*_args):
+            buffer = notes.get_buffer()
+            notes_text = buffer.get_text(buffer.get_start_iter(),
+                                         buffer.get_end_iter(), False)
             try:
                 price = util.parse_money(fields["price"].get_text())
+                purchase_date = util.normalise_date_input(
+                    fields["purchase_date"].get_text(), "Purchase date")
+                tags = util.parse_tags(fields["tags"].get_text())
+                for name, cap in caps.items():
+                    if len(fields[name].get_text().strip()) > cap:
+                        raise ValueError(
+                            f"{name.replace('_', ' ').title()} can be at "
+                            f"most {cap} characters")
+                if len(notes_text.strip()) > 10000:
+                    raise ValueError("Notes can be at most 10000 characters")
             except ValueError as exc:
                 self.show_toast(str(exc))
                 return
-            buffer = notes.get_buffer()
             payload = util.item_payload({
                 "title": fields["title"].get_text(),
                 "creator": fields["creator"].get_text(),
-                "category_id": self._drop_id(cat_drop, self.categories),
-                "location_id": self._drop_id(loc_drop, self.locations),
+                "category_id": self._drop_id(cat_drop, categories),
+                "location_id": self._drop_id(loc_drop, locations),
                 "format": fields["format"].get_text(),
                 "platform": fields["platform"].get_text(),
                 "condition": fields["condition"].get_text(),
                 "barcode": fields["barcode"].get_text(),
                 "isbn": fields["isbn"].get_text(),
                 "purchase_price_cents": price,
-                "purchase_date": fields["purchase_date"].get_text(),
+                "purchase_date": purchase_date,
                 "purchase_source": fields["purchase_source"].get_text(),
                 "rating": int(rating.get_value()),
-                "tags": util.parse_tags(fields["tags"].get_text()),
-                "notes": buffer.get_text(buffer.get_start_iter(),
-                                         buffer.get_end_iter(), False),
+                "tags": tags,
+                "notes": notes_text,
             })
             if not payload["title"]:
                 self.show_toast("A title is required.")
                 return
-            chosen = ["shared", "private"][visibility.get_selected()]
-            if not item.get("id") or chosen != (item.get("visibility") or "shared"):
+            chosen = vis_options[min(visibility.get_selected(),
+                                     len(vis_options) - 1)]
+            if chosen in ("shared", "private") and (
+                    not item.get("id")
+                    or chosen != (item.get("visibility") or "shared")):
                 payload["visibility"] = chosen
             if item.get("updated_at"):
                 payload["expected_updated_at"] = item["updated_at"]
             client = self.client
             work = (lambda: client.update_item(item["id"], payload)) if item.get("id") \
-                else (lambda: client.create_item(payload))
-            dialog.close()
-            self.run_async(work, on_done=lambda saved: (
-                self.show_toast("Saved."), self._render_detail(saved),
-                self.load_items(reset=True), self.refresh_all()))
+                else (lambda: client.create_item(
+                    payload, idempotency_key=create_key))
+            # refresh_all reloads the item list too; no extra fan-out.
+            self._dialog_save(
+                dialog, [save, cancel], work,
+                lambda saved: (self.show_toast("Saved."),
+                               self._render_detail(saved),
+                               self.refresh_all()))
         save.connect("clicked", on_save)
         dialog.present()
 
     @staticmethod
     def _index_of(entries, wanted):
+        if wanted is None:
+            return 0
         for index, entry in enumerate(entries, start=1):
             if entry.get("id") == wanted:
                 return index
@@ -689,6 +965,23 @@ class MainWindow(Adw.ApplicationWindow):
     def _drop_id(widget, entries):
         index = widget.get_selected()
         return entries[index - 1].get("id") if 0 < index <= len(entries) else None
+
+    def _run_once(self, key, work, on_done):
+        """Mutation guard: a double-click cannot run it twice."""
+        if key in self._inflight:
+            return
+        self._inflight.add(key)
+
+        def done(result):
+            self._inflight.discard(key)
+            on_done(result)
+
+        def failed(exc):
+            self._inflight.discard(key)
+            self.show_error(exc)
+        if not self.run_async(work, on_done=done, on_error=failed):
+            self._inflight.discard(key)
+            self.show_toast("Busy — try again in a moment.")
 
     def _confirm(self, heading, body, action_label, callback):
         dialog = Adw.MessageDialog(transient_for=self, heading=heading, body=body)
@@ -707,10 +1000,11 @@ class MainWindow(Adw.ApplicationWindow):
         self._confirm("Delete this item?",
                       f"“{item.get('title', '')}” and its photos will be deleted.",
                       "Delete",
-                      lambda: self.run_async(
+                      lambda: self._run_once(
+                          f"delete-item:{item.get('id')}",
                           lambda: client.delete_item(item["id"]),
-                          on_done=lambda _r: (self._render_detail(None),
-                                              self.refresh_all())))
+                          lambda _r: (self._render_detail(None),
+                                      self.refresh_all())))
 
     def _lend(self, item):
         if not self.guard_write():
@@ -740,18 +1034,31 @@ class MainWindow(Adw.ApplicationWindow):
         root.append(form)
         dialog.set_content(root)
 
+        lend_key = str(uuid.uuid4())
+
         def on_lend(*_args):
-            if not borrower.get_text().strip():
+            borrower_text = borrower.get_text().strip()
+            notes_text = notes.get_text().strip()
+            if not borrower_text:
                 self.show_toast("A borrower is required.")
                 return
+            if len(borrower_text) > 200 or len(notes_text) > 2000:
+                self.show_toast("Borrower can be at most 200 characters "
+                                "and notes at most 2000.")
+                return
+            try:
+                due_at = util.due_at_from_input(due.get_text())
+            except ValueError as exc:
+                self.show_toast(str(exc))
+                return
             client = self.client
-            payload = {"borrower": borrower.get_text().strip(),
-                       "due_at": (due.get_text().strip() + "T23:59:59Z")
-                       if due.get_text().strip() else None,
-                       "notes": notes.get_text().strip()}
-            dialog.close()
-            self.run_async(lambda: client.loan_item(item["id"], payload),
-                           on_done=lambda _r: self._reload_item(item["id"]))
+            payload = {"borrower": borrower_text, "due_at": due_at,
+                       "notes": notes_text}
+            self._dialog_save(
+                dialog, [lend, cancel],
+                lambda: client.loan_item(item["id"], payload,
+                                         idempotency_key=lend_key),
+                lambda _r: self._reload_item(item["id"], refresh_list=True))
         lend.connect("clicked", on_lend)
         dialog.present()
 
@@ -760,9 +1067,11 @@ class MainWindow(Adw.ApplicationWindow):
             return
         client = self.client
         item = self.selected_item
-        self.run_async(lambda: client.return_loan(loan_id),
-                       on_done=lambda _r: (self.show_toast("Marked returned."),
-                                           self._reload_item(item["id"])
+        self._run_once(f"return-loan:{loan_id}",
+                       lambda: client.return_loan(loan_id),
+                       lambda _r: (self.show_toast("Marked returned."),
+                                           self._reload_item(
+                                               item["id"], refresh_list=True)
                                            if item else self.refresh_all()))
 
     # -- categories / locations ---------------------------------------
@@ -789,22 +1098,36 @@ class MainWindow(Adw.ApplicationWindow):
     def _edit_category(self, category):
         if not self.guard_write():
             return
+        create_key = str(uuid.uuid4())
         self._simple_editor(
             "Edit category" if category else "Add category",
             [("name", "Name *", (category or {}).get("name", "")),
              ("icon", "Icon (name or emoji)", (category or {}).get("icon", "")),
-             ("color", "Colour", (category or {}).get("color", ""))],
-            lambda values: self._save_category(category, values))
+             ("color", "Colour (#rgb or #rrggbb)", (category or {}).get("color", ""))],
+            lambda values, dialog, buttons: self._save_category(
+                category, values, dialog, buttons, create_key))
 
-    def _save_category(self, category, values):
-        if not values["name"].strip():
+    def _save_category(self, category, values, dialog, buttons, create_key):
+        payload = {k: v.strip() for k, v in values.items()}
+        if not payload["name"]:
             self.show_toast("A name is required.")
             return
+        if len(payload["name"]) > 200 or len(payload["icon"]) > 100:
+            self.show_toast("Name can be at most 200 characters and "
+                            "icon at most 100.")
+            return
+        color = payload["color"]
+        if color and not (color.startswith("#") and len(color) in (4, 7, 9)
+                          and all(c in "0123456789abcdefABCDEF"
+                                  for c in color[1:])):
+            self.show_toast("Colour must be empty or a hex colour like #4e79a7.")
+            return
         client = self.client
-        payload = {k: v.strip() for k, v in values.items()}
         work = (lambda: client.update_category(category["id"], payload)) if category \
-            else (lambda: client.create_category(payload))
-        self.run_async(work, on_done=lambda _r: self.refresh_all())
+            else (lambda: client.create_category(
+                payload, idempotency_key=create_key))
+        self._dialog_save(dialog, buttons, work,
+                          lambda _r: self.refresh_all())
 
     def _delete_category(self, category):
         self._delete_simple(
@@ -847,10 +1170,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.pages["locations"] = outer
 
     def _render_locations(self):
-        by_id = {loc.get("id"): loc for loc in self.locations}
+        paths = util.location_paths(self.locations)  # O(n), not per-row
         self._fill_simple_list(
             self.location_list, self.locations,
-            lambda loc: (util.location_path(loc, by_id),
+            lambda loc: (paths.get(loc.get("id")) or loc.get("name", ""),
                          "private" if loc.get("visibility") == "private"
                          else loc.get("notes", "")),
             self._edit_location, self._delete_location)
@@ -872,40 +1195,71 @@ class MainWindow(Adw.ApplicationWindow):
         root.append(header)
         form = box(spacing=8, margin=16)
         form.append(label("Name *", "dim-label"))
-        name = Gtk.Entry(text=location.get("name", ""))
+        name = Gtk.Entry(text=location.get("name")
+                         if isinstance(location.get("name"), str) else "")
         form.append(name)
-        parents = [loc for loc in self.locations if loc.get("id") != location.get("id")]
-        by_id = {loc.get("id"): loc for loc in self.locations}
+        # Exclude self and descendants: choosing one as parent would
+        # create a cycle the server rejects.
+        children = {}
+        for loc in self.locations:
+            children.setdefault(loc.get("parent_id"), []).append(loc.get("id"))
+        banned, stack = set(), [location.get("id")]
+        while stack:
+            current = stack.pop()
+            if current is None or current in banned:
+                continue
+            banned.add(current)
+            stack.extend(children.get(current, []))
+        parents = [loc for loc in self.locations
+                   if loc.get("id") not in banned]
+        parents = self._entries_with_current(
+            parents, location.get("parent_id"), "parent")
+        paths = util.location_paths(self.locations)
         form.append(label("Parent location", "dim-label"))
         parent_drop = dropdown(["(top level)"] + [
-            util.location_path(loc, by_id) for loc in parents])
+            paths.get(loc.get("id")) or loc.get("name", "")
+            for loc in parents])
         parent_drop.set_selected(self._index_of(parents, location.get("parent_id")))
         form.append(parent_drop)
         form.append(label("Visibility", "dim-label"))
-        visibility = dropdown(["shared", "private"])
-        visibility.set_selected(1 if location.get("visibility") == "private" else 0)
+        vis_options, vis_selected = self._visibility_options(
+            location.get("visibility"), not location.get("id"))
+        visibility = dropdown(vis_options)
+        visibility.set_selected(vis_selected)
         form.append(visibility)
         form.append(label("Notes", "dim-label"))
-        notes = Gtk.Entry(text=location.get("notes", ""))
+        notes = Gtk.Entry(text=location.get("notes")
+                          if isinstance(location.get("notes"), str) else "")
         form.append(notes)
         root.append(form)
         dialog.set_content(root)
+
+        create_key = str(uuid.uuid4())
 
         def on_save(*_args):
             if not name.get_text().strip():
                 self.show_toast("A name is required.")
                 return
+            if len(name.get_text().strip()) > 200 \
+                    or len(notes.get_text().strip()) > 2000:
+                self.show_toast("Name can be at most 200 characters and "
+                                "notes at most 2000.")
+                return
             payload = {"name": name.get_text().strip(),
                        "parent_id": self._drop_id(parent_drop, parents),
                        "notes": notes.get_text().strip()}
-            chosen = ["shared", "private"][visibility.get_selected()]
-            if not location.get("id") or chosen != (location.get("visibility") or "shared"):
+            chosen = vis_options[min(visibility.get_selected(),
+                                     len(vis_options) - 1)]
+            if chosen in ("shared", "private") and (
+                    not location.get("id")
+                    or chosen != (location.get("visibility") or "shared")):
                 payload["visibility"] = chosen
             client = self.client
             work = (lambda: client.update_location(location["id"], payload)) \
-                if location.get("id") else (lambda: client.create_location(payload))
-            dialog.close()
-            self.run_async(work, on_done=lambda _r: self.refresh_all())
+                if location.get("id") else (lambda: client.create_location(
+                    payload, idempotency_key=create_key))
+            self._dialog_save(dialog, [save, cancel], work,
+                              lambda _r: self.refresh_all())
         save.connect("clicked", on_save)
         dialog.present()
 
@@ -928,7 +1282,7 @@ class MainWindow(Adw.ApplicationWindow):
                                          "dim-label"))
             listbox.append(row)
             return
-        for entry in entries:
+        for entry in entries[:MAX_RENDER_ROWS]:
             title, subtitle = describe(entry)
             row = Gtk.ListBoxRow(activatable=False, selectable=False)
             inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -949,6 +1303,14 @@ class MainWindow(Adw.ApplicationWindow):
             inner.append(delete)
             row.set_child(inner)
             listbox.append(row)
+        if len(entries) > MAX_RENDER_ROWS:
+            row = Gtk.ListBoxRow(activatable=False, selectable=False)
+            inner = box(margin=10)
+            inner.append(label(
+                f"Showing the first {MAX_RENDER_ROWS} of {len(entries)} — "
+                "the rest are not shown here.", "warning"))
+            row.set_child(inner)
+            listbox.append(row)
 
     def _simple_editor(self, title, fields, on_save):
         dialog = Adw.Window(title=title, transient_for=self, modal=True,
@@ -966,13 +1328,16 @@ class MainWindow(Adw.ApplicationWindow):
         widgets = {}
         for name, caption, value in fields:
             form.append(label(caption, "dim-label"))
-            widgets[name] = Gtk.Entry(text=value or "")
+            widgets[name] = Gtk.Entry(
+                text=value if isinstance(value, str) else "")
             form.append(widgets[name])
         root.append(form)
         dialog.set_content(root)
-        save.connect("clicked", lambda *_: (
-            dialog.close(),
-            on_save({k: w.get_text() for k, w in widgets.items()})))
+        # Do not close first: validation/save errors must leave the
+        # typed input on screen (on_save closes via _dialog_save).
+        save.connect("clicked", lambda *_: on_save(
+            {k: w.get_text() for k, w in widgets.items()},
+            dialog, [save, cancel]))
         dialog.present()
 
     # -- loans --------------------------------------------------------
@@ -993,10 +1358,12 @@ class MainWindow(Adw.ApplicationWindow):
         if client is None:
             return
         active = self.loans_drop.get_selected() == 0
-        self.run_async(lambda: client.loans(active=True if active else None),
-                       on_done=self._render_loans)
+        self.run_async(
+            lambda: client.loans_all(active=True if active else None),
+            on_done=lambda result: self._render_loans(result[0], result[1]),
+            key="loans")
 
-    def _render_loans(self, loans):
+    def _render_loans(self, loans, truncated=False):
         child = self.loan_list.get_first_child()
         while child:
             nxt = child.get_next_sibling()
@@ -1009,7 +1376,7 @@ class MainWindow(Adw.ApplicationWindow):
             row.set_child(inner)
             self.loan_list.append(row)
             return
-        for loan in loans:
+        for loan in loans[:MAX_RENDER_ROWS]:
             row = Gtk.ListBoxRow(activatable=False, selectable=False)
             inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             inner.set_margin_top(8); inner.set_margin_bottom(8)
@@ -1032,6 +1399,14 @@ class MainWindow(Adw.ApplicationWindow):
                 ret.connect("clicked",
                             lambda *_a, lid=loan.get("id"): self._return_loan(lid))
                 inner.append(ret)
+            row.set_child(inner)
+            self.loan_list.append(row)
+        if truncated or len(loans) > MAX_RENDER_ROWS:
+            row = Gtk.ListBoxRow(activatable=False, selectable=False)
+            inner = box(margin=10)
+            inner.append(label(
+                f"Showing {min(len(loans), MAX_RENDER_ROWS)} loans; more "
+                "exist on the server and are not shown here.", "warning"))
             row.set_child(inner)
             self.loan_list.append(row)
 
@@ -1068,14 +1443,30 @@ class MainWindow(Adw.ApplicationWindow):
         def responded(_chooser, response):
             if response != Gtk.ResponseType.ACCEPT:
                 return
-            path = chooser.get_file().get_path()
+            chosen = chooser.get_file()
+            path = chosen.get_path() if chosen is not None else None
+            if not path:
+                self.show_toast("That destination is not a local file "
+                                "this app can write.")
+                return
 
             def work():
                 data = client.export_data(fmt)
-                with open(path, "wb") as handle:
-                    handle.write(data)
+                # Write beside the target and rename, so a failed
+                # export never truncates an existing file.
+                tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+                try:
+                    with open(tmp, "wb") as handle:
+                        handle.write(data)
+                    os.replace(tmp, path)
+                finally:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
                 return path
-            self.run_async(work, on_done=lambda p: self.show_toast(f"Saved to {p}"))
+            self.run_async(work, key="export",
+                           on_done=lambda p: self.show_toast(f"Saved to {p}"))
         chooser.connect("response", responded)
         chooser.show()
 
@@ -1099,8 +1490,10 @@ class MainWindow(Adw.ApplicationWindow):
         connect = Gtk.Button(label="Save and connect")
         connect.add_css_class("suggested-action")
         connect.connect("clicked", lambda *_: self._save_settings())
+        self.connect_button = connect
         buttons.append(connect)
         forget = Gtk.Button(label="Forget token")
+        self.forget_button = forget
         forget.add_css_class("destructive-action")
         forget.connect("clicked", lambda *_: self._forget_token())
         buttons.append(forget)
@@ -1133,10 +1526,11 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _save_appearance(self):
         self.config.appearance = ["system", "light", "dark"][
-            self.appearance_drop.get_selected()]
+            min(self.appearance_drop.get_selected(), 2)]
         self.apply_appearance()
+        # Keyed: rapid changes coalesce to one save of the latest.
         self.run_async(self.config.save, on_done=lambda _r: None,
-                       on_error=self.show_error)
+                       on_error=self.show_error, key="appearance")
 
     def _save_settings(self):
         try:
@@ -1150,18 +1544,33 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self._new_session()
         self.client = None
-        self.config.server_url = url
-        self.config.token = token
-        # Verify before persisting, like the Mac/Android clients.
+        # Verify before persisting, like the Mac/Android clients —
+        # and only assign into config after verification, so a
+        # failed attempt cannot be persisted by an unrelated
+        # appearance save in the meantime. Input stays in the
+        # entries either way.
         client = APIClient(url, token)
+        generation = self._session_generation
+        self.connect_button.set_sensitive(False)
+        self.forget_button.set_sensitive(False)
 
         def work():
-            client.health()
+            if not client.health():
+                raise APIError("That server answered but did not "
+                               "report healthy.")
             me = client.me()
+            if generation != self._session_generation:
+                # Forgotten/superseded while verifying: do not
+                # resurrect the token into config.
+                raise RequestCancelled()
+            self.config.server_url = url
+            self.config.token = token
             storage = self.config.save()
             return me, storage
 
         def done(result):
+            self.connect_button.set_sensitive(True)
+            self.forget_button.set_sensitive(True)
             self.me, _storage = result
             self.client = client
             self._update_storage_label()
@@ -1169,15 +1578,27 @@ class MainWindow(Adw.ApplicationWindow):
                 f"{url} · {self.me.get('name', '')} ({self.me.get('role', '')})")
             self.show_toast("Connected and saved.")
             self.refresh_all()
-        self.run_async(work, on_done=done)
+
+        def failed(exc):
+            self.connect_button.set_sensitive(True)
+            self.forget_button.set_sensitive(True)
+            self.show_error(exc)
+        if not self.run_async(work, on_done=done, on_error=failed,
+                              key="connect"):
+            self.connect_button.set_sensitive(True)
+            self.forget_button.set_sensitive(True)
+            self.show_toast("Busy — try connecting again in a moment.")
 
     def _forget_token(self):
         self._new_session()
         self.token_entry.set_text("")
         self.client = None
         self.me = None
+        # Clear synchronously so a concurrent appearance save cannot
+        # re-persist the token before the worker runs.
+        self.config.token = ""
         self.header_title.set_subtitle("not connected")
-        self.run_async(self.config.clear_token,
+        self.run_async(self.config.save,
                        on_done=lambda _r: (self._update_storage_label(),
                                            self.show_toast("Token forgotten.")))
 
