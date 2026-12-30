@@ -32,9 +32,10 @@ func TestSyncChurnUnchangedTagsVisibility(t *testing.T) {
 		} `json:"changes"`
 	}
 	mustJSON(t, data, &delta)
-	// Only the item row itself changed; no tag churn.
-	if len(delta.Changes) != 1 || delta.Changes[0].Entity != "item" {
-		t.Fatalf("sync churn: %d changes (%s), want 1 item change", len(delta.Changes), data)
+	// A fully identical re-save is a no-op: no item update, no
+	// tag churn, no sync changes at all (chunk M).
+	if len(delta.Changes) != 0 {
+		t.Fatalf("sync churn: %d changes (%s), want 0", len(delta.Changes), data)
 	}
 }
 

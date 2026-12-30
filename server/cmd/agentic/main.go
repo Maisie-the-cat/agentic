@@ -40,6 +40,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -197,12 +198,38 @@ func (f mdnsFlag) IsBoolFlag() bool { return true }
 // lockPathFor returns the sibling lock-file path for a data
 // directory (see dataDirLock). The directory is made absolute and
 // cleaned so different spellings of the same directory share a lock.
-func lockPathFor(dataDir string) (string, error) {
+// canonicalDataDir resolves symlinks in the longest existing
+// prefix of the path, so aliases of one directory (symlinked
+// parent, symlinked data dir itself, /tmp vs /private/tmp on
+// macOS) share one lock file instead of each spelling locking a
+// different sibling file and excluding nobody.
+func canonicalDataDir(dataDir string) (string, error) {
 	abs, err := filepath.Abs(dataDir)
 	if err != nil {
 		return "", err
 	}
 	abs = filepath.Clean(abs)
+	rest := []string{}
+	cur := abs
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, rest...)
+			return filepath.Join(parts...), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		rest = append([]string{filepath.Base(cur)}, rest...)
+		cur = parent
+	}
+}
+
+func lockPathFor(dataDir string) (string, error) {
+	abs, err := canonicalDataDir(dataDir)
+	if err != nil {
+		return "", err
+	}
 	if abs == filepath.Dir(abs) {
 		return "", fmt.Errorf("data directory must not be the filesystem root")
 	}
@@ -214,11 +241,10 @@ func lockPathFor(dataDir string) (string, error) {
 // from the server lock above (serve/restore exclusive) so token
 // rotation and backup still work while the server runs.
 func dataLockPathFor(dataDir string) (string, error) {
-	abs, err := filepath.Abs(dataDir)
+	abs, err := canonicalDataDir(dataDir)
 	if err != nil {
 		return "", err
 	}
-	abs = filepath.Clean(abs)
 	if abs == filepath.Dir(abs) {
 		return "", fmt.Errorf("data directory must not be the filesystem root")
 	}
@@ -1163,6 +1189,9 @@ func validateRestoredDB(path string) error {
 	if err := conn.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
+	if version < 0 {
+		return fmt.Errorf("schema version %d is invalid", version)
+	}
 	if version > db.SchemaVersion {
 		return fmt.Errorf("schema version %d is newer than this binary supports (%d)", version, db.SchemaVersion)
 	}
@@ -1263,19 +1292,28 @@ func validateRestoredDB(path string) error {
 			return fmt.Errorf("duplicate photo filename %q", filename)
 		}
 		seenFiles[filename] = true
-		switch mime {
-		case "image/jpeg", "image/png", "image/gif", "image/webp":
-		default:
+		ext := map[string]string{
+			"image/jpeg": ".jpg", "image/png": ".png",
+			"image/gif": ".gif", "image/webp": ".webp",
+		}[mime]
+		if ext == "" {
 			rows.Close()
 			return fmt.Errorf("photo %q has unsupported mime %q", filename, mime)
 		}
-		if size <= 0 || size > 64<<20 {
+		if !strings.HasSuffix(strings.ToLower(filename), ext) {
+			rows.Close()
+			return fmt.Errorf("photo %q extension does not match mime %q", filename, mime)
+		}
+		if size <= 0 || size > 10<<20 {
 			rows.Close()
 			return fmt.Errorf("photo %q has implausible size %d", filename, size)
 		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := validateRestoredData(conn); err != nil {
 		return err
 	}
 	fkRows, err := conn.Query(`PRAGMA foreign_key_check`)
@@ -1287,6 +1325,269 @@ func validateRestoredDB(path string) error {
 		return fmt.Errorf("foreign key violations present")
 	}
 	return fkRows.Err()
+}
+
+// validateRestoredData checks row-level sanity the schema checks
+// cannot: location cycles/depth, date parseability and ordering,
+// token-hash shapes, per-item photo counts and session owners. A
+// crafted or corrupt backup previously restored such rows and the
+// server then served them (a location cycle, for example, breaks
+// every hierarchy walk).
+func validateRestoredData(conn *sql.DB) error {
+	parse := func(s string) (time.Time, bool) {
+		if t, err := time.Parse("2006-01-02", s); err == nil {
+			return t, true
+		}
+		t, err := time.Parse(time.RFC3339, s)
+		return t, err == nil
+	}
+	isHash := func(s string) bool {
+		if len(s) != 64 {
+			return false
+		}
+		for _, c := range s {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	tableExists := func(name string) bool {
+		var n int
+		return conn.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&n) == nil && n > 0
+	}
+
+	// Location parent chains: acyclic, depth <= 100 (the API bound).
+	{
+		rows, err := conn.Query(`SELECT id, parent_id FROM locations`)
+		if err != nil {
+			return err
+		}
+		parentOf := map[int64]int64{}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			var parent sql.NullInt64
+			if err := rows.Scan(&id, &parent); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+			if parent.Valid {
+				parentOf[id] = parent.Int64
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		depthOf := map[int64]int{}
+		for _, id := range ids {
+			seen := map[int64]bool{}
+			cur, depth := id, 0
+			for {
+				if d, ok := depthOf[cur]; ok {
+					depth += d
+					break
+				}
+				if seen[cur] {
+					return fmt.Errorf("location %d: parent chain contains a cycle", id)
+				}
+				seen[cur] = true
+				parent, ok := parentOf[cur]
+				if !ok {
+					break
+				}
+				depth++
+				if depth > 100 {
+					return fmt.Errorf("location %d: parent chain too deep", id)
+				}
+				cur = parent
+			}
+			if depth > 100 {
+				return fmt.Errorf("location %d: parent chain too deep", id)
+			}
+			depthOf[id] = depth
+		}
+	}
+
+	// Item and loan dates parse and are ordered.
+	{
+		rows, err := conn.Query(`SELECT id, created_at, updated_at FROM items`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			var created, updated string
+			if err := rows.Scan(&id, &created, &updated); err != nil {
+				rows.Close()
+				return err
+			}
+			c, ok1 := parse(created)
+			u, ok2 := parse(updated)
+			if !ok1 || !ok2 {
+				rows.Close()
+				return fmt.Errorf("item %d has unparseable created_at/updated_at", id)
+			}
+			if u.Before(c) {
+				rows.Close()
+				return fmt.Errorf("item %d updated_at is before created_at", id)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	{
+		rows, err := conn.Query(`SELECT id, loaned_at, due_at, returned_at FROM loans`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			var loaned string
+			var due, returned sql.NullString
+			if err := rows.Scan(&id, &loaned, &due, &returned); err != nil {
+				rows.Close()
+				return err
+			}
+			l, ok := parse(loaned)
+			if !ok {
+				rows.Close()
+				return fmt.Errorf("loan %d has unparseable loaned_at", id)
+			}
+			for _, f := range []struct {
+				name string
+				v    sql.NullString
+			}{{"due_at", due}, {"returned_at", returned}} {
+				if f.v.Valid {
+					t, ok := parse(f.v.String)
+					if !ok {
+						rows.Close()
+						return fmt.Errorf("loan %d has unparseable %s", id, f.name)
+					}
+					if t.Before(l) {
+						rows.Close()
+						return fmt.Errorf("loan %d %s is before loaned_at", id, f.name)
+					}
+				}
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+
+	// Per-item photo cap (the upload bound).
+	{
+		var itemID int64
+		var n int
+		err := conn.QueryRow(`SELECT item_id, COUNT(*) AS n FROM photos GROUP BY item_id HAVING n > 100 LIMIT 1`).Scan(&itemID, &n)
+		if err == nil {
+			return fmt.Errorf("item %d has %d photos, over the per-item cap", itemID, n)
+		}
+		if err != sql.ErrNoRows {
+			return err
+		}
+	}
+
+	// Settings shapes the server trusts.
+	{
+		rows, err := conn.Query(`SELECT key, value FROM settings`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var k, v string
+			if err := rows.Scan(&k, &v); err != nil {
+				rows.Close()
+				return err
+			}
+			switch {
+			case k == db.TokenHashKey && v != "" && !isHash(v):
+				rows.Close()
+				return fmt.Errorf("stored API token hash is malformed")
+			case k == "sync_floor_seq" && v != "":
+				if n, err := strconv.ParseInt(v, 10, 64); err != nil || n < 0 {
+					rows.Close()
+					return fmt.Errorf("sync_floor_seq setting is malformed")
+				}
+			case strings.HasSuffix(k, "_at") && v != "":
+				if _, ok := parse(v); !ok {
+					rows.Close()
+					return fmt.Errorf("setting %s is not a valid timestamp", k)
+				}
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+
+	if tableExists("household_users") {
+		rows, err := conn.Query(`SELECT id, token_hash FROM household_users`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			var hash string
+			if err := rows.Scan(&id, &hash); err != nil {
+				rows.Close()
+				return err
+			}
+			if !isHash(hash) {
+				rows.Close()
+				return fmt.Errorf("household user %d token hash is malformed", id)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	if tableExists("web_sessions") {
+		rows, err := conn.Query(`SELECT user_id, expires_at FROM web_sessions`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var userID int64
+			var expires string
+			if err := rows.Scan(&userID, &expires); err != nil {
+				rows.Close()
+				return err
+			}
+			if _, ok := parse(expires); !ok {
+				rows.Close()
+				return fmt.Errorf("web session has unparseable expiry")
+			}
+			if userID < 0 {
+				rows.Close()
+				return fmt.Errorf("web session has negative user_id")
+			}
+			if userID > 0 && tableExists("household_users") {
+				var n int
+				if err := conn.QueryRow(`SELECT COUNT(*) FROM household_users WHERE id=?`, userID).Scan(&n); err != nil {
+					rows.Close()
+					return err
+				}
+				if n == 0 {
+					rows.Close()
+					return fmt.Errorf("web session references missing household user %d", userID)
+				}
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func tableColumns(conn *sql.DB, table string) ([]string, error) {

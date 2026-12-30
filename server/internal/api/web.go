@@ -138,7 +138,7 @@ table{border-collapse:collapse;width:100%}td,th{padding:.35rem .5rem;border-bott
 {{range .Loans}}<tr><td><a href="/ui/items/{{.ItemID}}">{{.ItemTitle}}</a></td><td>{{.Borrower}}</td>
 <td>{{.LoanedAt}}</td><td>{{if .DueAt}}{{.DueAt}}{{end}}</td><td>{{if .ReturnedAt}}{{.ReturnedAt}}{{else}}—{{end}}</td></tr>
 {{else}}<tr><td colspan="5">No loans.</td></tr>{{end}}
-</table></div>{{template "foot" .}}{{end}}
+</table>{{if .Truncated}}<p class="muted">Showing the first 500 loans; older loans are in the app/API.</p>{{end}}</div>{{template "foot" .}}{{end}}
 
 {{define "stats"}}{{template "head" .}}
 <h1>Stats</h1><div class="card">
@@ -150,18 +150,19 @@ table{border-collapse:collapse;width:100%}td,th{padding:.35rem .5rem;border-bott
 </div>{{template "foot" .}}{{end}}`
 
 type webPage struct {
-	Title string
-	User  string
-	Role  string
-	Error string
-	Query string
-	Total int
-	Items []*models.Item
-	Item  *models.Item
-	Loans []models.Loan
-	Stats map[string]any
-	Prev  string
-	Next  string
+	Title     string
+	User      string
+	Role      string
+	Error     string
+	Query     string
+	Total     int
+	Items     []*models.Item
+	Item      *models.Item
+	Loans     []models.Loan
+	Stats     map[string]any
+	Prev      string
+	Next      string
+	Truncated bool
 }
 
 func (s *Server) webRender(w http.ResponseWriter, status int, name string, page webPage) {
@@ -219,6 +220,9 @@ func (s *Server) webPrincipal(r *http.Request) (principal, bool) {
 	if err != nil || fingerprint == "" || fingerprint != tokenHash {
 		return principal{}, false
 	}
+	if p.Role != "member" && p.Role != "readonly" {
+		return principal{}, false
+	}
 	return p, true
 }
 
@@ -258,21 +262,29 @@ func webLoginAllowed(r *http.Request) bool {
 	// X-Forwarded-Proto only when the direct peer is loopback,
 	// so a LAN client cannot spoof it to get a Secure cookie
 	// issued over plain HTTP.
-	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+		// A proxy is in the path: only its https report from a
+		// loopback peer counts; an http report means the client
+		// leg was cleartext even though our peer is local.
+		if !strings.EqualFold(proto, "https") {
+			return false
+		}
 		peer := r.RemoteAddr
 		if h, _, err := net.SplitHostPort(peer); err == nil {
 			peer = h
 		}
-		if ip := net.ParseIP(strings.Trim(peer, "[]")); ip != nil && ip.IsLoopback() {
-			return true
-		}
+		ip := net.ParseIP(strings.Trim(peer, "[]"))
+		return ip != nil && ip.IsLoopback()
 	}
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
+	// Direct plain-HTTP login only from a loopback peer. The Host
+	// header is client-controlled: a LAN client could send
+	// "Host: localhost" to the LAN address and previously pass.
+	peer := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(peer); err == nil {
+		peer = h
 	}
-	host = strings.Trim(host, "[]")
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+	ip := net.ParseIP(strings.Trim(peer, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Server) webLogin(w http.ResponseWriter, r *http.Request) {
@@ -457,9 +469,9 @@ func (s *Server) webLoans(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.DB.QueryContext(r.Context(), `SELECT loans.id,loans.item_id,items.title,loans.borrower,
 		loans.loaned_at,loans.due_at,loans.returned_at,loans.notes
 		FROM loans JOIN items ON items.id=loans.item_id WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
-		WHERE v.item_id=items.id AND v.visibility='private'
-		AND (v.owner_id IS NULL OR v.owner_id<>?)))
-		ORDER BY loans.returned_at IS NOT NULL, loans.loaned_at DESC, loans.id DESC LIMIT 500`, p.visibleArgs()...)
+		WHERE v.item_id=items.id AND v.visibility<>'shared'
+		AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?)))
+		ORDER BY loans.returned_at IS NOT NULL, loans.loaned_at DESC, loans.id DESC LIMIT 501`, p.visibleArgs()...)
 	if err != nil {
 		s.webRender(w, 500, "login", webPage{Title: "Error", Error: "Server error."})
 		return
@@ -481,7 +493,11 @@ func (s *Server) webLoans(w http.ResponseWriter, r *http.Request) {
 		}
 		loans = append(loans, ln)
 	}
-	s.webRender(w, 200, "loans", webPage{Title: "Loans", User: p.Name, Role: p.Role, Loans: loans})
+	truncated := len(loans) > 500
+	if truncated {
+		loans = loans[:500]
+	}
+	s.webRender(w, 200, "loans", webPage{Title: "Loans", User: p.Name, Role: p.Role, Loans: loans, Truncated: truncated})
 }
 
 func (s *Server) webStats(w http.ResponseWriter, r *http.Request) {
@@ -533,6 +549,10 @@ func (s *Server) webPhoto(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	if visible, err := itemVisibleTo(r.Context(), s.DB, p, itemID); err != nil || !visible {
 		http.NotFound(w, r)
 		return
 	}

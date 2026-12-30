@@ -60,9 +60,9 @@ func (p principal) visibleItemSQL() (string, []any) {
 	if p.Admin {
 		return "1=1", nil
 	}
-	return `NOT EXISTS (SELECT 1 FROM item_visibility v
-		WHERE v.item_id=items.id AND v.visibility='private'
-		AND (v.owner_id IS NULL OR v.owner_id<>?))`, []any{p.ID}
+	return `(NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id)
+		OR EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+			AND (v.visibility='shared' OR (v.visibility='private' AND v.owner_id=?))))`, []any{p.ID}
 }
 
 // visibleArgs binds (adminFlag, principalID) for literal
@@ -80,9 +80,9 @@ func (p principal) visibleLocationSQL(alias string) (string, []any) {
 		return "1=1", nil
 	}
 	// alias is a fixed internal identifier, never user input.
-	return `NOT EXISTS (SELECT 1 FROM location_visibility v
-		WHERE v.location_id=` + alias + `.id AND v.visibility='private'
-		AND (v.owner_id IS NULL OR v.owner_id<>?))`, []any{p.ID}
+	return `(NOT EXISTS (SELECT 1 FROM location_visibility v WHERE v.location_id=` + alias + `.id)
+		OR EXISTS (SELECT 1 FROM location_visibility v WHERE v.location_id=` + alias + `.id
+			AND (v.visibility='shared' OR (v.visibility='private' AND v.owner_id=?))))`, []any{p.ID}
 }
 
 // itemVisibility returns (visibility, ownerID, exists, error).
@@ -121,10 +121,12 @@ func locationVisibility(ctx context.Context, q querier, locationID int64) (strin
 }
 
 func canSee(p principal, visibility string, ownerID *int64) bool {
-	if p.Admin || visibility != "private" {
+	if p.Admin || visibility == "shared" {
 		return true
 	}
-	return ownerID != nil && *ownerID == p.ID && p.ID != 0
+	// "private" is owner-only; any other stored value (corrupt or
+	// crafted restore) fails closed instead of reading as shared.
+	return visibility == "private" && ownerID != nil && *ownerID == p.ID && p.ID != 0
 }
 
 // itemVisibleTo reports whether the item exists and is visible.
@@ -165,6 +167,9 @@ func locationVisibleTo(ctx context.Context, q querier, p principal, locationID i
 // to store, or an error message for a 400/403 (forbidden flag).
 func resolveVisibility(p principal, curVis string, curOwner *int64, wantVis *string, wantOwner *int64, creating bool) (string, *int64, string, bool) {
 	vis, owner := curVis, curOwner
+	if vis != "shared" && vis != "private" {
+		vis = "private" // unknown stored value fails closed
+	}
 	if creating {
 		vis = "shared"
 		if p.ID != 0 {
@@ -295,6 +300,9 @@ func (s *Server) authenticateToken(ctx context.Context, token string) (principal
 		}
 		return principal{}, false, err
 	}
+	if p.Role != "member" && p.Role != "readonly" {
+		return principal{}, false, nil // unknown stored role: no access
+	}
 	return p, true, nil
 }
 
@@ -351,7 +359,7 @@ func (s *Server) listHouseholdUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := s.DB.QueryContext(r.Context(),
-		`SELECT id,name,role,created_at,revoked_at FROM household_users ORDER BY name_fold LIMIT 1000`)
+		`SELECT id,name,role,created_at,revoked_at FROM household_users ORDER BY name_fold LIMIT 1001`)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -370,7 +378,12 @@ func (s *Server) listHouseholdUsers(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"users": out})
+	truncated := len(out) > 1000
+	if truncated {
+		out = out[:1000]
+		w.Header().Set("X-Agentic-Truncated", "true")
+	}
+	writeJSON(w, 200, map[string]any{"users": out, "truncated": truncated})
 }
 
 func (s *Server) createHouseholdUser(w http.ResponseWriter, r *http.Request) {
@@ -383,6 +396,15 @@ func (s *Server) createHouseholdUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if msg := validateHouseholdInput(&in); msg != "" {
 		writeErr(w, 400, "validation", msg)
+		return
+	}
+	var userCount int
+	if err := s.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM household_users`).Scan(&userCount); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if userCount >= 1000 {
+		writeErr(w, http.StatusInsufficientStorage, "quota_exceeded", "household user limit reached")
 		return
 	}
 	token, err := auth.Generate()

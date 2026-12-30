@@ -225,8 +225,11 @@ means unchanged. Only the owner or admin may change them; members may
 only own data themselves. A shared item in another member's private
 location is returned with `location_id: null, location_name: ""`, and
 a PUT that leaves `location_id` null preserves that hidden location.
-`GET /items/{id}` sends `ETag: "<updated_at>"` and honours
-`If-None-Match` with 304.
+`GET /items/{id}` sends a principal-scoped
+`ETag: "u<principal_id>-<updated_at>"` (representations differ per
+principal, so another member's ETag never validates) and honours an
+exact `If-None-Match` with 304. The same value may be sent as
+`If-Match` on PUT; a bare `<updated_at>` is also accepted there.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -261,7 +264,8 @@ DELETE /photos/{id}         → 204
 ```
 
 JPEG/PNG/GIF/WebP only (checked by decoding the image header, not the
-filename), 10 MiB max, at most 100 photos per item, dimensions at most
+filename), 10 MiB max, at most 100 photos per item and 10 GiB of
+photos in total (507 `quota_exceeded` over that), dimensions at most
 20000px per side / 60 megapixels. Files live under `<data-dir>/photos/`.
 `GET /photos/{id}` sends an `ETag` and
 `Cache-Control: private, max-age=31536000, immutable` (photo content
@@ -336,7 +340,10 @@ At most one active loan per item, enforced by the database.
 All figures cover only items visible to the requesting principal.
 The original fields keep their shapes; the rest are additive.
 `by_category`/`by_location` entries also carry `value_cents`.
-Responses carry an `ETag`; `If-None-Match` yields 304.
+Responses carry a principal-scoped `ETag`; an exact `If-None-Match`
+yields 304. Group lists are capped (`by_category`/`by_location`/
+`by_purchase_year` at 1000, top lists as noted); the `truncated`
+object names any capped list instead of truncating silently.
 
 ```
 GET /stats → 200 {

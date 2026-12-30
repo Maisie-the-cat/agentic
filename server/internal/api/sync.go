@@ -94,7 +94,12 @@ func (s *Server) syncHead(ctx context.Context, q querier) (maxSeq, floor int64, 
 	if err != nil {
 		return 0, 0, err
 	}
-	floor, _ = strconv.ParseInt(floorStr, 10, 64)
+	floor, err = strconv.ParseInt(floorStr, 10, 64)
+	if err != nil || floor < 0 {
+		// A corrupt floor must not read as 0 (which would serve a
+		// silently incomplete delta); fail the request instead.
+		return 0, 0, fmt.Errorf("corrupt sync_floor_seq %q", floorStr)
+	}
 	return maxSeq, floor, nil
 }
 
@@ -129,6 +134,7 @@ func (s *Server) syncChanges(w http.ResponseWriter, r *http.Request) {
 	var resp map[string]any
 	var etag string
 	notModified := false
+	streamed := false
 	err := s.readSnapshot(ctx, func(q querier) error {
 		maxSeq, floor, err := s.syncHead(ctx, q)
 		if err != nil {
@@ -136,7 +142,7 @@ func (s *Server) syncChanges(w http.ResponseWriter, r *http.Request) {
 		}
 		etag = fmt.Sprintf(`"sync-%d-%d"`, p.ID, maxSeq)
 		if sinceRaw != "" && since == maxSeq && maxSeq > 0 {
-			if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match == etag || match == "*" {
+			if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match == etag {
 				notModified = true
 				return nil
 			}
@@ -151,17 +157,9 @@ func (s *Server) syncChanges(w http.ResponseWriter, r *http.Request) {
 			reset = resets > 0
 		}
 		if reset {
-			snap, err := s.syncSnapshot(ctx, q, p)
-			if err != nil {
-				return err
-			}
-			resp = map[string]any{
-				"mode": "snapshot", "reset_required": sinceRaw != "" && since != 0,
-				"cursor": encodeCursor(maxSeq), "next_cursor": encodeCursor(maxSeq),
-				"has_more": false, "snapshot": snap,
-				"changes": []syncChange{}, "tombstones": []syncTombstone{},
-			}
-			return nil
+			w.Header().Set("ETag", etag)
+			streamed = true
+			return s.streamSyncSnapshot(ctx, q, p, w, maxSeq, sinceRaw != "" && since != 0)
 		}
 		rows, err := q.QueryContext(ctx,
 			`SELECT seq,entity,entity_id,action,changed_at FROM sync_changes
@@ -230,14 +228,21 @@ func (s *Server) syncChanges(w http.ResponseWriter, r *http.Request) {
 			etag = fmt.Sprintf(`"sync-%d-%d"`, p.ID, nextSeq)
 		}
 		resp = map[string]any{
-			"mode": "delta", "reset_required": false,
+			"mode": "delta", "reset_required": false, "limit": limit,
 			"cursor": encodeCursor(since), "next_cursor": encodeCursor(nextSeq),
 			"has_more": hasMore, "changes": changes, "tombstones": tombstones,
 		}
 		return nil
 	})
 	if err != nil {
+		if streamed {
+			s.logger().Error("sync snapshot failed mid-stream", "err", err)
+			return
+		}
 		s.fail(w, err)
+		return
+	}
+	if streamed {
 		return
 	}
 	if etag != "" {
@@ -250,166 +255,238 @@ func (s *Server) syncChanges(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, resp)
 }
 
-func (s *Server) syncSnapshot(ctx context.Context, q querier, p principal) (map[string]any, error) {
+// streamSyncSnapshot writes the snapshot response incrementally
+// inside the read transaction: items in keyset batches of 500
+// (enriched per batch), other sections row by row. Previously the
+// whole visible inventory was materialised as Go values and then
+// marshalled as one map, so snapshot memory was proportional to
+// inventory size (notes alone can be 10k chars x 100k items).
+func (s *Server) streamSyncSnapshot(ctx context.Context, q querier, p principal, w http.ResponseWriter, maxSeq int64, resetRequired bool) error {
 	frag, fragArgs := p.visibleItemSQL()
-	items := []*models.Item{}
-	rows, err := q.QueryContext(ctx, `SELECT `+itemCols+itemFrom+` WHERE `+frag+` ORDER BY items.id`, fragArgs...)
-	if err != nil {
-		return nil, err
+	enc := json.NewEncoder(w)
+	raw := func(v string) error {
+		_, err := w.Write([]byte(v))
+		return err
 	}
-	for rows.Next() {
-		it, err := scanItem(rows)
+	flush := func() {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+	// section streams one JSON array; scan returns the value to encode.
+	section := func(name string, first bool, query string, args []any, scan func(*sql.Rows) (any, error)) error {
+		prefix := ","
+		if first {
+			prefix = ""
+		}
+		if err := raw(prefix + `"` + name + `":[`); err != nil {
+			return err
+		}
+		rows, err := q.QueryContext(ctx, query, args...)
 		if err != nil {
-			rows.Close()
-			return nil, err
+			return err
 		}
-		items = append(items, it)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := s.enrichBatch(ctx, q, items); err != nil {
-		return nil, err
-	}
-
-	categories := []models.Category{}
-	crows, err := q.QueryContext(ctx, `SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at FROM categories WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
-		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
-			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
-				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) ORDER BY categories.id`, p.visibleArgs()...)
-	if err != nil {
-		return nil, err
-	}
-	for crows.Next() {
-		var c models.Category
-		if err := crows.Scan(&c.ID, &c.Name, &c.Icon, &c.Color, &c.CreatedAt); err != nil {
-			crows.Close()
-			return nil, err
-		}
-		categories = append(categories, c)
-	}
-	crows.Close()
-	if err := crows.Err(); err != nil {
-		return nil, err
-	}
-
-	lfrag, lfragArgs := p.visibleLocationSQL("locations")
-	locations := []models.Location{}
-	lrows, err := q.QueryContext(ctx, `SELECT locations.id,locations.name,locations.parent_id,locations.notes,
-		COALESCE(lv.visibility,'shared'),lv.owner_id FROM locations
-		LEFT JOIN location_visibility lv ON lv.location_id=locations.id
-		WHERE `+lfrag+` ORDER BY locations.id`, lfragArgs...)
-	if err != nil {
-		return nil, err
-	}
-	for lrows.Next() {
-		var loc models.Location
-		var parent, owner sql.NullInt64
-		if err := lrows.Scan(&loc.ID, &loc.Name, &parent, &loc.Notes, &loc.Visibility, &owner); err != nil {
-			lrows.Close()
-			return nil, err
-		}
-		if parent.Valid {
-			loc.ParentID = &parent.Int64
-		}
-		if owner.Valid {
-			loc.OwnerID = &owner.Int64
-		}
-		locations = append(locations, loc)
-	}
-	lrows.Close()
-	if err := lrows.Err(); err != nil {
-		return nil, err
-	}
-	if !p.Admin {
-		visibleIDs := map[int64]bool{}
-		for _, loc := range locations {
-			visibleIDs[loc.ID] = true
-		}
-		for i := range locations {
-			if locations[i].ParentID != nil && !visibleIDs[*locations[i].ParentID] {
-				locations[i].ParentID = nil
+		defer rows.Close()
+		n := 0
+		for rows.Next() {
+			v, err := scan(rows)
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				if err := raw(","); err != nil {
+					return err
+				}
+			}
+			if err := enc.Encode(v); err != nil {
+				return err
+			}
+			if n++; n%500 == 0 {
+				flush()
 			}
 		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return raw("]")
 	}
 
-	tags := []models.Tag{}
-	trows, err := q.QueryContext(ctx, `SELECT t.id,t.name,COUNT(items.id) FROM tags t
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	cursor, _ := json.Marshal(encodeCursor(maxSeq))
+	if err := raw(fmt.Sprintf(`{"mode":"snapshot","reset_required":%t,"cursor":%s,"next_cursor":%s,"has_more":false,"snapshot":{`,
+		resetRequired, cursor, cursor)); err != nil {
+		return err
+	}
+
+	// Items, keyset-batched.
+	if err := raw(`"items":[`); err != nil {
+		return err
+	}
+	var lastID int64
+	firstItem := true
+	for {
+		args := append(append([]any{}, fragArgs...), lastID)
+		rows, err := q.QueryContext(ctx, `SELECT `+itemCols+itemFrom+` WHERE `+frag+` AND items.id>? ORDER BY items.id LIMIT 500`, args...)
+		if err != nil {
+			return err
+		}
+		var batch []*models.Item
+		for rows.Next() {
+			it, err := scanItem(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			batch = append(batch, it)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		if err := s.enrichBatch(ctx, q, batch); err != nil {
+			return err
+		}
+		for _, it := range batch {
+			if !firstItem {
+				if err := raw(","); err != nil {
+					return err
+				}
+			}
+			firstItem = false
+			if err := enc.Encode(it); err != nil {
+				return err
+			}
+		}
+		lastID = batch[len(batch)-1].ID
+		flush()
+		if len(batch) < 500 {
+			break
+		}
+	}
+	if err := raw("]"); err != nil {
+		return err
+	}
+
+	if err := section("categories", false,
+		`SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at FROM categories WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
+		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility<>'shared' AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?)))) ORDER BY categories.id`,
+		p.visibleArgs(),
+		func(rows *sql.Rows) (any, error) {
+			var c models.Category
+			err := rows.Scan(&c.ID, &c.Name, &c.Icon, &c.Color, &c.CreatedAt)
+			return c, err
+		}); err != nil {
+		return err
+	}
+
+	// Locations: parent redaction needs the visible-ID set (IDs
+	// only, not whole rows) before streaming.
+	lfrag, lfragArgs := p.visibleLocationSQL("locations")
+	visibleLoc := map[int64]bool{}
+	if !p.Admin {
+		rows, err := q.QueryContext(ctx, `SELECT locations.id FROM locations
+			LEFT JOIN location_visibility lv ON lv.location_id=locations.id
+			WHERE `+lfrag, lfragArgs...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			visibleLoc[id] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	if err := section("locations", false,
+		`SELECT locations.id,locations.name,locations.parent_id,locations.notes,
+		COALESCE(lv.visibility,'shared'),lv.owner_id FROM locations
+		LEFT JOIN location_visibility lv ON lv.location_id=locations.id
+		WHERE `+lfrag+` ORDER BY locations.id`, lfragArgs,
+		func(rows *sql.Rows) (any, error) {
+			var loc models.Location
+			var parent, owner sql.NullInt64
+			if err := rows.Scan(&loc.ID, &loc.Name, &parent, &loc.Notes, &loc.Visibility, &owner); err != nil {
+				return nil, err
+			}
+			if parent.Valid && (p.Admin || visibleLoc[parent.Int64]) {
+				loc.ParentID = &parent.Int64
+			}
+			if owner.Valid {
+				loc.OwnerID = &owner.Int64
+			}
+			return loc, nil
+		}); err != nil {
+		return err
+	}
+
+	if err := section("tags", false,
+		`SELECT t.id,t.name,COUNT(items.id) FROM tags t
 		LEFT JOIN item_tags it ON it.tag_id=t.id
 		LEFT JOIN items ON items.id=it.item_id AND `+frag+`
 		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_tags it2 WHERE it2.tag_id=t.id)
 		OR EXISTS (SELECT 1 FROM item_tags it2 JOIN items ON items.id=it2.item_id
 			WHERE it2.tag_id=t.id
 			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
-				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?))))
-		GROUP BY t.id ORDER BY t.id`, append(append([]any{}, fragArgs...), p.visibleArgs()...)...)
-	if err != nil {
-		return nil, err
-	}
-	for trows.Next() {
-		var t models.Tag
-		if err := trows.Scan(&t.ID, &t.Name, &t.Count); err != nil {
-			trows.Close()
-			return nil, err
-		}
-		tags = append(tags, t)
-	}
-	trows.Close()
-	if err := trows.Err(); err != nil {
-		return nil, err
+				AND v.visibility<>'shared' AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?))))
+		GROUP BY t.id ORDER BY t.id`,
+		append(append([]any{}, fragArgs...), p.visibleArgs()...),
+		func(rows *sql.Rows) (any, error) {
+			var t models.Tag
+			err := rows.Scan(&t.ID, &t.Name, &t.Count)
+			return t, err
+		}); err != nil {
+		return err
 	}
 
-	loans := []models.Loan{}
-	loanRows, err := q.QueryContext(ctx, `SELECT loans.id,loans.item_id,items.title,loans.borrower,
+	if err := section("loans", false,
+		`SELECT loans.id,loans.item_id,items.title,loans.borrower,
 		loans.loaned_at,loans.due_at,loans.returned_at,loans.notes
-		FROM loans JOIN items ON items.id=loans.item_id WHERE `+frag+` ORDER BY loans.id`, fragArgs...)
-	if err != nil {
-		return nil, err
-	}
-	for loanRows.Next() {
-		var ln models.Loan
-		var due, ret sql.NullString
-		if err := loanRows.Scan(&ln.ID, &ln.ItemID, &ln.ItemTitle, &ln.Borrower, &ln.LoanedAt, &due, &ret, &ln.Notes); err != nil {
-			loanRows.Close()
-			return nil, err
-		}
-		if due.Valid {
-			ln.DueAt = &due.String
-		}
-		if ret.Valid {
-			ln.ReturnedAt = &ret.String
-		}
-		loans = append(loans, ln)
-	}
-	loanRows.Close()
-	if err := loanRows.Err(); err != nil {
-		return nil, err
+		FROM loans JOIN items ON items.id=loans.item_id WHERE `+frag+` ORDER BY loans.id`, fragArgs,
+		func(rows *sql.Rows) (any, error) {
+			var ln models.Loan
+			var due, ret sql.NullString
+			if err := rows.Scan(&ln.ID, &ln.ItemID, &ln.ItemTitle, &ln.Borrower, &ln.LoanedAt, &due, &ret, &ln.Notes); err != nil {
+				return nil, err
+			}
+			if due.Valid {
+				ln.DueAt = &due.String
+			}
+			if ret.Valid {
+				ln.ReturnedAt = &ret.String
+			}
+			return ln, nil
+		}); err != nil {
+		return err
 	}
 
-	photos := []models.Photo{}
-	prows, err := q.QueryContext(ctx, `SELECT photos.id,photos.item_id,photos.filename,photos.mime,photos.size,photos.created_at
-		FROM photos JOIN items ON items.id=photos.item_id WHERE `+frag+` ORDER BY photos.id`, fragArgs...)
-	if err != nil {
-		return nil, err
-	}
-	for prows.Next() {
-		var ph models.Photo
-		if err := prows.Scan(&ph.ID, &ph.ItemID, &ph.Filename, &ph.Mime, &ph.Size, &ph.CreatedAt); err != nil {
-			prows.Close()
-			return nil, err
-		}
-		photos = append(photos, ph)
-	}
-	prows.Close()
-	if err := prows.Err(); err != nil {
-		return nil, err
+	if err := section("photos", false,
+		`SELECT photos.id,photos.item_id,photos.filename,photos.mime,photos.size,photos.created_at
+		FROM photos JOIN items ON items.id=photos.item_id WHERE `+frag+` ORDER BY photos.id`, fragArgs,
+		func(rows *sql.Rows) (any, error) {
+			var ph models.Photo
+			err := rows.Scan(&ph.ID, &ph.ItemID, &ph.Filename, &ph.Mime, &ph.Size, &ph.CreatedAt)
+			return ph, err
+		}); err != nil {
+		return err
 	}
 
-	return map[string]any{
-		"items": items, "categories": categories, "locations": locations,
-		"tags": tags, "loans": loans, "photos": photos,
-	}, nil
+	if err := raw(`},"changes":[],"tombstones":[]}` + "\n"); err != nil {
+		return err
+	}
+	flush()
+	return nil
 }
 
 // PruneSyncChanges bounds the change log: rows older than keepFor or
@@ -527,7 +604,7 @@ func (s *Server) syncEntityDataBatch(ctx context.Context, q querier, p principal
 			CASE WHEN (?=1 OR NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
 		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
 			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
-				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) THEN 1 ELSE 0 END FROM categories WHERE categories.id IN (SELECT value FROM json_each(?))`,
+				AND v.visibility<>'shared' AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?)))) THEN 1 ELSE 0 END FROM categories WHERE categories.id IN (SELECT value FROM json_each(?))`,
 			append(append([]any{}, p.visibleArgs()...), js)...)
 		if err != nil {
 			return nil, err
@@ -664,7 +741,7 @@ func (s *Server) syncEntityDataBatch(ctx context.Context, q querier, p principal
 		OR EXISTS (SELECT 1 FROM item_tags it2 JOIN items ON items.id=it2.item_id
 			WHERE it2.tag_id=t.id
 			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
-				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) THEN 1 ELSE 0 END FROM tags t
+				AND v.visibility<>'shared' AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?)))) THEN 1 ELSE 0 END FROM tags t
 			LEFT JOIN item_tags it ON it.tag_id=t.id
 			LEFT JOIN items ON items.id=it.item_id AND `+frag+`
 			WHERE t.id IN (SELECT value FROM json_each(?)) GROUP BY t.id`,

@@ -164,15 +164,17 @@ func (s *Server) crashLimiter() *crashUploadLimiter {
 var (
 	// scheme://user:pass@host -> scheme://[redacted]@host
 	crashURLCredsRe = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@:?#]+(?::[^/\s@?#]*)?@`)
-	// Authorization: Bearer xxx / Authorization=Basic xxx
-	crashAuthHeaderRe = regexp.MustCompile(`(?i)\b(authorization\s*[:=]\s*)(?:bearer|basic)?\s*\S+`)
+	// Authorization: <scheme> <credentials> — redact to end of
+	// line, whatever the scheme. (Previously only Bearer/Basic
+	// were consumed, so "Authorization: Token abc" left abc.)
+	crashAuthHeaderRe = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization\s*[:=]\s*)[^\r\n]+`)
 	crashBearerRe     = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{4,}`)
 	// "token": "value" (JSON-style, quoted key and value). Keys
 	// include camelCase/compound forms (authToken, userPassword,
 	// myDbPassword) and multiword forms ("user password"): a bare
 	// \btoken\b would miss every one of those.
-	crashQuotedSecretRe       = regexp.MustCompile(`(?i)("(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|key|steamid|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)"\s*:\s*")[^"]*(")`)
-	crashSingleQuotedSecretRe = regexp.MustCompile(`(?i)('(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|key|steamid|private[_-]?key|session(?:[_-]?id)?|cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)'\s*:\s*')[^']*(')`)
+	crashQuotedSecretRe       = regexp.MustCompile(`(?i)("(?:authorization|proxy-authorization|token|password|passwd|pwd|passphrase|secret|api[_-]?key|key|steamid|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)"\s*:\s*")[^"]*(")`)
+	crashSingleQuotedSecretRe = regexp.MustCompile(`(?i)('(?:authorization|proxy-authorization|token|password|passwd|pwd|passphrase|secret|api[_-]?key|key|steamid|private[_-]?key|session(?:[_-]?id)?|cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)'\s*:\s*')[^']*(')`)
 	// Password/secret fields, whose unquoted values may be a
 	// multiword passphrase (password: correct horse battery
 	// staple): the value runs over following plain words, stopping
@@ -197,6 +199,13 @@ var (
 	// an acceptable loss for a crash report.
 	crashJWTRe     = regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b`)
 	crashLongHexRe = regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`)
+	// One-time codes / PINs as key=value.
+	crashOTPRe = regexp.MustCompile(`(?i)\b(otp|pin|one[_-]?time[_-]?code|verification[_-]?code|2fa[_-]?code)(\s*[:=]\s*)\S+`)
+	// Payment-card-shaped digit runs (13-19 digits, optional
+	// space/dash grouping).
+	crashCardRe = regexp.MustCompile(`\b(?:\d[ -]?){12,18}\d\b`)
+	// UNC paths \\\\server\\share\\...
+	crashUNCPathRe = regexp.MustCompile(`\\\\[^\s:'"\\]+\\[^\s:'"\\]+`)
 )
 
 // scrubPhraseSecrets redacts password/secret fields, whose values
@@ -248,6 +257,9 @@ func scrubCrashText(s string) string {
 	s = crashEmailRe.ReplaceAllString(s, `[redacted-email]`)
 	s = crashJWTRe.ReplaceAllString(s, `[redacted]`)
 	s = crashLongHexRe.ReplaceAllString(s, `[redacted]`)
+	s = crashOTPRe.ReplaceAllString(s, `${1}${2}[redacted]`)
+	s = crashUNCPathRe.ReplaceAllString(s, `\\[redacted]`)
+	s = crashCardRe.ReplaceAllString(s, `[redacted]`)
 	return s
 }
 
@@ -526,12 +538,17 @@ func (s *Server) listCrashReports(w http.ResponseWriter, r *http.Request) {
 	}
 	// Summaries omit stack_trace: a list page must not ship
 	// hundreds of traces. GET one report for the full text.
+	// Same retained set as total/get-by-id (newest
+	// maxCrashReportsKept within retention): paging past the cap
+	// previously returned reports total excluded and get 404'd.
 	rows, err := s.DB.QueryContext(ctx,
 		`SELECT id, client_report_id, occurred_at, created_at, app_version,
 		        android_version, device_model, exception_type
 		 FROM crash_reports WHERE created_at >= ?
+		   AND id IN (SELECT id FROM crash_reports WHERE created_at >= ?
+		              ORDER BY created_at DESC, id DESC LIMIT ?)
 		 ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-		cutoff, limit, offset)
+		cutoff, cutoff, maxCrashReportsKept, limit, offset)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -555,6 +572,8 @@ func (s *Server) listCrashReports(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"crash_reports": out, "total": total,
+		"limit": limit, "offset": offset,
+		"has_more": offset+len(out) < total,
 	})
 }
 

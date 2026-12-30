@@ -19,7 +19,7 @@ func seedDataDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := conn.Exec(`INSERT INTO items(title,created_at,updated_at) VALUES('Dune','x','x')`); err != nil {
+	if _, err := conn.Exec(`INSERT INTO items(title,created_at,updated_at) VALUES('Dune','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "photos", "cover.jpg"), []byte("jpeg-bytes"), 0o600); err != nil {
