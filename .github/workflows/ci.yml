@@ -134,7 +134,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: server/go.mod
-          cache-dependency-path: server/go.sum
+          cache: false
       - name: gofmt
         run: |
           unformatted="$(gofmt -l .)"
@@ -186,7 +186,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: server/go.mod
-          cache-dependency-path: server/go.sum
+          cache: false
       # The PR's server code, tested on macOS itself (the formula install
       # below builds the formula's HEAD, i.e. main on GitHub — see note).
       - name: Server tests (macOS)
@@ -503,5 +503,5 @@ jobs:
           python3 -m unittest discover -s tools -p 'test_*.py'
           python3 tools/check_docs.py
           python3 tools/generate_sbom.py --version ci-smoke \
-            --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/sbom.json"
-          python3 -m json.tool "$RUNNER_TEMP/sbom.json" > /dev/null
+            --commit "$GITHUB_SHA" --output sbom.json
+          python3 -m json.tool sbom.json > /dev/null

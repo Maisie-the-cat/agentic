@@ -233,9 +233,9 @@ final class MalformedServerDecodingTests: XCTestCase {
         let tags = (0..<200).map { "\"t\($0)\"" }.joined(separator: ",")
         let photos = (1...200).map(String.init).joined(separator: ",")
         let json = "{\"id\":1,\"tags\":[\(tags)],\"photo_ids\":[\(photos)]}"
-        let item = try JSONDecoder().decode(Item.self, from: Data(json.utf8))
-        XCTAssertEqual(item.tags.count, 50)
-        XCTAssertEqual(item.photoIDs.count, 100)
+        // Chunk M: over-maxima tags/photos are refused, not truncated.
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(Item.self, from: Data(json.utf8)))
     }
 
     func testStatsClampsCountsAndAverages() throws {

@@ -313,9 +313,14 @@ func (s *Server) streamSyncSnapshot(ctx context.Context, q querier, p principal,
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	cursor, _ := json.Marshal(encodeCursor(maxSeq))
-	if err := raw(fmt.Sprintf(`{"mode":"snapshot","reset_required":%t,"cursor":%s,"next_cursor":%s,"has_more":false,"snapshot":{`,
-		resetRequired, cursor, cursor)); err != nil {
+	header, _ := json.Marshal(struct {
+		Mode          string `json:"mode"`
+		ResetRequired bool   `json:"reset_required"`
+		Cursor        string `json:"cursor"`
+		NextCursor    string `json:"next_cursor"`
+		HasMore       bool   `json:"has_more"`
+	}{"snapshot", resetRequired, encodeCursor(maxSeq), encodeCursor(maxSeq), false})
+	if err := raw(string(header[:len(header)-1]) + `,"snapshot":{`); err != nil {
 		return err
 	}
 

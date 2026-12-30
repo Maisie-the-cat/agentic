@@ -19,9 +19,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
-INLINE = re.compile(
-    r"!?\[[^\]]*\]\((?>\s*)(<[^>]+>|[^\s)]+)(?:\s+\"[^\"]*\")?(?>\s*)\)")
-REFERENCE_DEF = re.compile(r"^(?>\s{0,3})\[[^\]]+\]:(?>\s*)(<[^>]+>|\S+)", re.M)
+INLINE = re.compile(r"!?\[[^\]]*\]\((<[^>]+>|[^\s)]+)")
+REFERENCE_DEF = re.compile(r"^\[[^\]]+\]:\s*(<[^>]+>|\S+)", re.M)
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$", re.M)
 USES = re.compile(r"^\s*-?\s*uses:\s*(\S+)", re.M)
 RUNS_ON = re.compile(r"^\s*runs-on:\s*(\S+)", re.M)
