@@ -224,43 +224,87 @@ def location_path(location, by_id):
 
 
 def location_paths(locations):
-    """{id: path} for every location in O(n) total.
+    """{id: path} for every location, iteratively (no recursion).
 
-    Calling location_path per row is O(n^2) on a deep chain, which
-    matters on a Pi with many nested locations. Memoised walk with
-    cycle detection: nodes in (or below) a cycle get the acyclic
-    prefix, matching location_path's behaviour closely enough for
-    display."""
+    The previous memoised recursion crashed with RecursionError on a
+    deep chain presented leaf-first (a malformed/hostile server can
+    send 20,000 nested locations), and copying the trail set per
+    level made it O(depth^2). This walk is explicit-stack: each node
+    is visited once, then its chain is unwound against the memoised
+    prefix. Total work is O(n + total path length) -- the path
+    strings themselves are that large on a deep chain, which is
+    inherent to returning every full path.
+
+    Cycles: members get the walk-until-repeat path (matching
+    location_path), nodes below a cycle get that path as prefix.
+    Non-integer ids (malformed server data) are ignored rather than
+    crashing on unhashable types. Names are capped for display so a
+    megabyte name cannot inflate every descendant path; ids, not
+    paths, are what editors save, so nothing is lost.
+    """
     by_id = {}
     for loc in locations or []:
-        if isinstance(loc, dict) and loc.get("id") is not None:
-            by_id[loc["id"]] = loc
+        if isinstance(loc, dict):
+            loc_id = loc.get("id")
+            if isinstance(loc_id, int) and not isinstance(loc_id, bool) \
+                    and loc_id not in by_id:
+                by_id[loc_id] = loc
+
+    def name_of(loc):
+        return _text(loc.get("name"))[:200]
+
+    def parent_of(loc):
+        parent = loc.get("parent_id")
+        return parent if isinstance(parent, int) \
+            and not isinstance(parent, bool) and parent in by_id else None
+
+    def cap(path):
+        # Display cap: returning every full path of a 20,000-deep
+        # chain is O(n^2) characters. Keep the leaf end (the part
+        # that distinguishes rows) and mark the elision.
+        return path if len(path) <= 1000 else "…" + path[-999:]
+
     paths = {}
-
-    def resolve(loc_id, trail):
-        if loc_id in paths:
-            return paths[loc_id]
-        loc = by_id.get(loc_id)
-        if loc is None:
-            return ""
-        if loc_id in trail:  # cycle: stop, do not memoise the loop
-            return _text(loc.get("name"))
-        parent_id = loc.get("parent_id")
-        name = _text(loc.get("name"))
-        if parent_id is None or parent_id not in by_id:
-            result = name
+    for start_id in by_id:
+        if start_id in paths:
+            continue
+        chain, index = [], {}
+        current = start_id
+        while current is not None and current not in paths \
+                and current not in index:
+            index[current] = len(chain)
+            chain.append(current)
+            current = parent_of(by_id[current])
+        if current is not None and current in index:
+            # Cycle: chain[index[current]:] loops back to current.
+            cycle = chain[index[current]:]
+            for offset, node_id in enumerate(cycle):
+                # Walk-until-repeat from this member: itself, then
+                # parents around the loop, reversed for display.
+                rotated = cycle[offset:] + cycle[:offset]
+                if len(cycle) > 64:
+                    # Rotating a huge cycle per member is O(n^2);
+                    # a malformed cycle only needs a bounded label.
+                    parent = by_id[node_id].get("parent_id")
+                    paths[node_id] = cap("… › {} › {}".format(
+                        name_of(by_id[parent]) if parent in by_id else "?",
+                        name_of(by_id[node_id])))
+                else:
+                    paths[node_id] = cap(" › ".join(
+                        n for n in (name_of(by_id[i])
+                                    for i in reversed(rotated)) if n))
+            chain = chain[:index[current]]
+            prefix = paths[current]
+        elif current is not None:
+            prefix = paths[current]
         else:
-            parent_path = resolve(parent_id, trail | {loc_id})
-            result = f"{parent_path} › {name}" if parent_path and name \
-                else parent_path or name
-        if loc_id not in trail:
-            paths[loc_id] = result
-        return result
-
-    for loc_id in by_id:
-        resolve(loc_id, set())
+            prefix = ""
+        for node_id in reversed(chain):
+            name = name_of(by_id[node_id])
+            prefix = cap(f"{prefix} › {name}" if prefix and name
+                         else prefix or name)
+            paths[node_id] = prefix
     return paths
-
 
 def item_payload(fields):
     """Build a full-replacement ItemInput dict from editor fields."""
