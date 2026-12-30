@@ -406,7 +406,7 @@ requests only the jobs whose inputs changed run (server changes run
 every client job too, since they are API-contract changes; docs-only
 changes run a Markdown link check), and the release build is
 **unsigned**: the signing keystore secrets are only exposed
-on pushes to `main`, version tags and manual runs, never to
+on pushes to `main` and manual runs, never to
 unreviewed PR code. On those trusted events the release APK is
 signed (when the secrets are configured), verified with `apksigner`
 and uploaded as a workflow artifact (30-day retention — an artifact,
@@ -425,9 +425,11 @@ Pending dependency upgrades (AGP/Kotlin/Gradle/OkHttp and friends)
 are tracked in [`docs/DEPENDENCY-UPGRADES.md`](docs/DEPENDENCY-UPGRADES.md).
 
 **Releases** (`.github/workflows/release.yml`): pushing a version
-tag `vMAJOR.MINOR.PATCH` (optional `-prerelease` suffix) first waits
-for the required CI/CodeQL/Sonar checks on that exact commit to pass
-(macOS jobs excluded — cancelled runners; see below), then runs the
+tag `vMAJOR.MINOR.PATCH` (optional `-prerelease` suffix) first runs
+CI and CodeQL directly, pinned to that tag, and waits for that run
+to pass (macOS CI jobs excluded — cancelled runners; see below.
+SonarCloud is not part of the gate: it is not configured in this
+repo, so a release does not claim a Sonar pass), then runs the
 same server/Android/Linux/Mac test bars as CI, builds the **signed**
 phone+Wear APKs (failing if the signing secrets are absent — a
 release is never silently unsigned; `versionName`/`versionCode` come
@@ -435,7 +437,10 @@ from the tag, with a prerelease's code below its final's),
 cross-compiles server tarballs for macOS/Linux/Windows (amd64+arm64
 where applicable, version stamped via `-ldflags`), packages the
 Linux arm64 `.deb` and the macOS `Agentic.app` zip (ad-hoc signed,
-not notarised), writes `SHA256SUMS`, and creates or updates the
+not notarised; if the macOS runner is cancelled before assignment
+the release still publishes without the Mac zip and the release
+notes say so — a real Mac build failure still blocks it), writes
+`SHA256SUMS`, and creates or updates the
 GitHub Release for the tag. Only the highest stable tag is marked
 `--latest`, so re-running an old tag cannot move that pointer
 backwards; releases are serialised across tags. Re-running the

@@ -3,12 +3,30 @@ name: CI
 on:
   push:
     branches: [main]
-    # Version tags get the full run, including the signed release APK
-    # (see the android job: signing secrets are only ever exposed on
-    # push/workflow_dispatch, never on pull_request).
-    tags: ["v*"]
+    # No tag trigger: the release workflow invokes this workflow
+    # directly (workflow_call below) pinned to the tag, so a tag
+    # gets exactly one full CI run and the release gate waits on
+    # that run -- not on stale check-runs left on the same SHA by
+    # an earlier PR/main run.
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Ref/SHA to check out (empty = triggering ref)"
+        type: string
+        required: false
+        default: ""
+      skip_macos:
+        description: "Skip macOS jobs (release gate: cancelled runners must not block a release)"
+        type: boolean
+        required: false
+        default: false
+      release_signing:
+        description: "Expose signing secrets for the signed release APK build"
+        type: boolean
+        required: false
+        default: true
 
 # Least privilege: CI only reads the repo. (setup-gradle's cache and
 # setup-go's cache use the Actions cache service, not GITHUB_TOKEN write.
@@ -42,19 +60,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 0
       - id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
+          SKIP_MACOS: ${{ inputs.skip_macos }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT_NAME" != "pull_request" ]; then
+            macos=true; macapp=true
+            if [ "$SKIP_MACOS" = "true" ]; then macos=false; macapp=false; fi
             echo "server=true" >> "$GITHUB_OUTPUT"
-            echo "macos=true" >> "$GITHUB_OUTPUT"
+            echo "macos=$macos" >> "$GITHUB_OUTPUT"
             echo "android=true" >> "$GITHUB_OUTPUT"
-            echo "macapp=true" >> "$GITHUB_OUTPUT"
+            echo "macapp=$macapp" >> "$GITHUB_OUTPUT"
             echo "linux=true" >> "$GITHUB_OUTPUT"
             echo "docs=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -101,6 +123,7 @@ jobs:
       # the trailing comment records which release the SHA is.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # Go version comes from server/go.mod (currently go 1.26.12) so CI
       # cannot drift from the module's declared version. Note dependencies
@@ -155,6 +178,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -243,6 +267,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Toolchain
         run: |
@@ -295,6 +320,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Toolchain + GTK stack
         run: |
@@ -340,6 +366,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # JDK 17 + Gradle cache + SDK platform 35, shared with codeql.yml.
       - uses: ./.github/actions/setup-android
@@ -365,7 +392,7 @@ jobs:
       # proves shrinking/obfuscation without touching the keystore.
       - name: Assemble release APKs (signed, trusted events only)
         id: release-signed
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && inputs.release_signing != false
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -398,8 +425,8 @@ jobs:
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Assemble release APKs (unsigned, pull requests)
-        if: github.event_name == 'pull_request'
+      - name: Assemble release APKs (unsigned, pull requests / release gate)
+        if: github.event_name == 'pull_request' || inputs.release_signing == false
         run: ./gradlew --no-daemon assembleRelease
       # The signed APKs are the deliverable of a main/tag build: keep
       # them as a workflow artifact instead of building them and
@@ -466,6 +493,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Relative Markdown links resolve
         run: python3 tools/check_docs.py

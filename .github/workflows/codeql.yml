@@ -3,15 +3,25 @@ name: CodeQL
 on:
   push:
     branches: [main]
-    tags: ["v*.*.*"]
-    # Docs-only changes cannot change analysis results; the weekly
-    # schedule below still runs unfiltered.
+    # No tag trigger and the paths-ignore below cannot stall a
+    # release: the release workflow invokes this workflow directly
+    # (workflow_call) pinned to the tag, and a called workflow runs
+    # regardless of paths-ignore, so even a docs-only tag is
+    # analysed instead of the gate waiting for checks that will
+    # never report.
     paths-ignore: ["docs/**", "README.md", "LICENSE"]
   pull_request:
     paths-ignore: ["docs/**", "README.md", "LICENSE"]
   # Weekly, so newly published queries run against unchanged code.
   schedule:
     - cron: "27 4 * * 1"
+  workflow_call:
+    inputs:
+      ref:
+        description: "Ref/SHA to check out (empty = triggering ref)"
+        type: string
+        required: false
+        default: ""
 
 # CodeQL needs to upload results to code scanning; everything else is
 # read-only. Kept in its own workflow so ci.yml stays contents: read.
@@ -46,6 +56,7 @@ jobs:
       # Actions pinned to full commit SHAs, as in ci.yml.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - if: matrix.language == 'go'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
