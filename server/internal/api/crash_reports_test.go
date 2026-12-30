@@ -377,7 +377,7 @@ func TestCrashUploadLimiterRefundInvalidAndReplay(t *testing.T) {
 			t.Fatalf("replay %d: %d %s", i, status, data)
 		}
 	}
-	body["client_report_id"] = "another-report"
+	body["client_report_id"] = "another-report-id-1234"
 	if status, data := do(t, ts, "POST", "/api/v1/crash-reports", testToken, body); status != 201 {
 		t.Fatalf("new upload after replays: %d %s", status, data)
 	}
