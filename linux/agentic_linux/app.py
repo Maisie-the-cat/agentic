@@ -1061,7 +1061,7 @@ class MainWindow(Adw.ApplicationWindow):
         outer.append(label("Server", "title-3"))
         outer.append(label("Server address", "dim-label"))
         self.server_entry = Gtk.Entry(text=self.config.server_url,
-                                      placeholder_text="http://192.168.1.10:8471")
+                                      placeholder_text="your-server.local:8471")
         outer.append(self.server_entry)
         outer.append(label("Token (from `agentic token` on the server)", "dim-label"))
         self.token_entry = Gtk.PasswordEntry(

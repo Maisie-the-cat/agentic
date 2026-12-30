@@ -31,11 +31,14 @@ class URLTests(unittest.TestCase):
                          "http://192.168.1.10:8471")
         self.assertEqual(api.normalise_server_url("http://pi.local:8471/api/v1/"),
                          "http://pi.local:8471")
+        self.assertEqual(api.normalise_server_url("example.com:8471"),
+                         "https://example.com:8471")
         self.assertEqual(api.normalise_server_url("https://example.com/agentic/"),
                          "https://example.com/agentic")
 
     def test_rejects_junk_and_credentials(self):
-        for bad in ("", "ftp://x", "http://user:pass@host:8471"):
+        for bad in ("", "ftp://x", "http://user:pass@host:8471",
+                    "http://example.com:8471"):  # public HTTP would leak token
             with self.assertRaises(api.APIError):
                 api.normalise_server_url(bad)
 

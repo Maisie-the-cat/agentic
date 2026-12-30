@@ -6,6 +6,7 @@ transport is injectable so unit tests never touch the network.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import mimetypes
 import urllib.error
@@ -38,18 +39,38 @@ class APIError(Exception):
         return self.message
 
 
+def _is_local_host(host):
+    """True for localhost, mDNS .local names and private/loopback IPs."""
+    host = (host or "").lower().rstrip(".")
+    if host in ("localhost",) or host.endswith(".local"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
 def normalise_server_url(raw):
     """Return a canonical base URL or raise APIError. Accepts a bare
     host:port (assumes http, the LAN default) and strips any trailing
     slash or /api/v1 suffix the user pasted in."""
     text = (raw or "").strip()
     if not text:
-        raise APIError("Enter the server address, e.g. http://192.168.1.10:8471")
+        raise APIError("Enter the server address, e.g. your-server.local:8471")
     if "://" not in text:
-        text = "http://" + text
+        # Bare host: plain HTTP only for local/LAN servers (the agentic
+        # server's LAN mode); anything public defaults to HTTPS so the
+        # bearer token is never sent in cleartext over the internet.
+        host = text.split("/")[0].rsplit(":", 1)[0].strip("[]")
+        scheme = "http" if _is_local_host(host) else "https"  # NOSONAR LAN-only, see _is_local_host
+        text = scheme + "://" + text
     parts = urllib.parse.urlsplit(text)
     if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise APIError("That server address does not look valid. Use e.g. http://192.168.1.10:8471")
+        raise APIError("That server address does not look valid. Use e.g. your-server.local:8471")
+    if parts.scheme == "http" and not _is_local_host(parts.hostname):
+        raise APIError("Plain HTTP is only allowed for local/LAN servers; "
+                       "use HTTPS for a public address so the token stays private.")
     if parts.username or parts.password:
         raise APIError("Put the token in the token field, not in the server address.")
     path = parts.path.rstrip("/")
