@@ -75,7 +75,13 @@ data class ImporterSettings(
     val discogsUsername: String = "",
     val traktClientId: String = "",
     val traktUsername: String = "",
-)
+) {
+    // Credentials must never reach a log/crash report via toString().
+    override fun toString(): String =
+        "ImporterSettings(steamApiKey=<redacted>, steamId=$steamId, " +
+            "discogsToken=<redacted>, discogsUsername=$discogsUsername, " +
+            "traktClientId=<redacted>, traktUsername=$traktUsername)"
+}
 
 private object KeystoreKey {
     private const val ALIAS = "agentic_inventory_token_key"
@@ -250,6 +256,8 @@ class SettingsRepository(private val context: Context) {
     }
 
     companion object {
+        private const val MAX_COVER_PHOTOS = 5_000
+
         /** "1:7,2:9" -> {1=7, 2=9}; malformed entries ignored. Pure. */
         fun parseCoverPhotos(raw: String?): Map<Long, Long> =
             raw?.split(",")?.mapNotNull { entry ->
@@ -556,6 +564,11 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             val map = parseCoverPhotos(prefs[Keys.COVER_PHOTOS]).toMutableMap()
             map[itemId] = photoId
+            // Bound the stored string: choices for long-deleted
+            // items otherwise accumulate forever.
+            while (map.size > MAX_COVER_PHOTOS) {
+                map.remove(map.keys.first())
+            }
             prefs[Keys.COVER_PHOTOS] =
                 map.entries.joinToString(",") { "${it.key}:${it.value}" }
         }

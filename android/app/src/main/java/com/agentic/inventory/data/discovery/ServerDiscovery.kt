@@ -53,6 +53,8 @@ data class DiscoveryState(
     val searching: Boolean = false,
     val servers: List<DiscoveredServer> = emptyList(),
     val error: String? = null,
+    /** Listed servers are from an ended session and may be gone. */
+    val stale: Boolean = false,
 )
 
 /**
@@ -258,7 +260,12 @@ class ServerDiscovery(context: Context) {
             active = true
             listener = makeDiscoveryListener(gen)
             currentListener = listener
-            publish(searching = true, error = null)
+            // A new search must not keep presenting the previous
+            // session's addresses as current: they may be stale
+            // (DHCP change, server moved) and tappable.
+            serversByKey.clear()
+            resolveQueue.clear()
+            publish(searching = true, error = null, stale = false)
         }
         acquireMulticastLock(gen)
         try {
@@ -316,6 +323,7 @@ class ServerDiscovery(context: Context) {
                 currentListener = null
                 publish(
                     searching = false,
+                    stale = serversByKey.isNotEmpty(),
                     error = if (serversByKey.isEmpty()) {
                         "No servers found. Check the server is " +
                             "running on this network, search again, " +
@@ -427,6 +435,12 @@ class ServerDiscovery(context: Context) {
         holder.callback = callback
         synchronized(lock) {
             if (!isCurrent(gen) || infoCallbacks.size >= MAX_PENDING) return
+            // Repeated found events for one service (or a flood
+            // reusing one name) must not consume every callback
+            // slot and starve other servers.
+            if (infoCallbacks.count { it.name == name } >= MAX_PER_NAME) {
+                return
+            }
             infoCallbacks.add(holder)
         }
         try {
@@ -586,7 +600,7 @@ class ServerDiscovery(context: Context) {
                 ?.let { serversByKey.remove(it) }
             serversByKey[server.key] = server
             holder?.serverKey = server.key
-            publish(error = null)
+            publish(error = null, stale = false)
         }
     }
 
@@ -640,13 +654,18 @@ class ServerDiscovery(context: Context) {
     }
 
     /** Caller must hold [lock]. */
-    private fun publish(searching: Boolean? = null, error: String? = _state.value.error) {
+    private fun publish(
+        searching: Boolean? = null,
+        error: String? = _state.value.error,
+        stale: Boolean? = null,
+    ) {
         _state.value = DiscoveryState(
             searching = searching ?: _state.value.searching,
             servers = serversByKey.values.sortedWith(
                 compareBy({ it.name.lowercase() }, { it.host }, { it.port })
             ),
             error = error,
+            stale = stale ?: _state.value.stale,
         )
     }
 
@@ -716,6 +735,7 @@ class ServerDiscovery(context: Context) {
         /** Caps against unauthenticated advertisement floods. */
         const val MAX_SERVERS = 50
         const val MAX_PENDING = 32
+        const val MAX_PER_NAME = 4
         const val MAX_NAME_LENGTH = 128
         /** One search session; mDNS answers well within this. */
         const val SESSION_TIMEOUT_MS = 60_000L

@@ -65,6 +65,7 @@ object LoanReminders {
     private const val KEY_SCHEDULED_IDS = "scheduled_ids"
     private const val KEY_IDENTITY = "identity"
     private const val KEY_NOTIFIED = "notified"
+    private const val KEY_PLANNED = "planned_fire_at"
     private const val EXTRA_LOAN_ID = "loan_id"
     private const val EXTRA_ITEM_ID = "item_id"
     private const val EXTRA_TITLE = "title"
@@ -89,6 +90,17 @@ object LoanReminders {
             ?.split(",")?.mapNotNull { it.toLongOrNull() }?.toSet()
             ?: emptySet()
 
+    /** Armed fire times by reminder key ("key\tfireAtMillis" lines). */
+    private fun plannedFireAt(context: Context): Map<String, Long> =
+        prefs(context).getString(KEY_PLANNED, "")
+            ?.lineSequence()
+            ?.mapNotNull { line ->
+                val sep = line.lastIndexOf('\t')
+                if (sep <= 0) null
+                else line.substring(0, sep) to
+                    (line.substring(sep + 1).toLongOrNull() ?: return@mapNotNull null)
+            }?.toMap() ?: emptyMap()
+
     private fun notifiedKeys(context: Context): MutableSet<String> =
         prefs(context).getStringSet(KEY_NOTIFIED, emptySet())
             ?.toMutableSet() ?: mutableSetOf()
@@ -98,6 +110,11 @@ object LoanReminders {
      * cancel alarms for every previously scheduled loan not in the
      * list, and for everything if the identity changed.
      */
+    // All prefs read-modify-writes (schedule/cancel/markNotified)
+    // serialise on this object: the receiver marking a catch-up
+    // notified while schedule() rewrites the notified set would
+    // otherwise lose one update and re-notify (or drop) a loan.
+    @Synchronized
     fun schedule(context: Context, loans: List<LoanDto>, identity: String?) {
         val alarm = context.getSystemService(AlarmManager::class.java) ?: return
         ensureChannel(context)
@@ -121,6 +138,13 @@ object LoanReminders {
         }
 
         val notified = notifiedKeys(context)
+        // Fire times already armed, by reminder key. Re-arming a
+        // catch-up (fireAt = now+60s) on every schedule() call —
+        // app start, every sync — perpetually postpones it if
+        // schedule runs more often than the catch-up delay
+        // (reminder starvation). Keep the original fire time.
+        val planned = plannedFireAt(context).toMutableMap()
+        val armedKeys = mutableSetOf<String>()
         val now = ZonedDateTime.now()
         for (loan in active) {
             val plan = reminderPlan(loan, now, notified)
@@ -131,6 +155,18 @@ object LoanReminders {
                 }
             }
             for (reminder in plan) {
+                armedKeys += reminder.key
+                val existingFireAt = planned[reminder.key]
+                if (existingFireAt != null &&
+                    existingFireAt > System.currentTimeMillis() &&
+                    existingFireAt < reminder.fireAtMillis
+                ) {
+                    // Already armed sooner than this plan would
+                    // fire (a catch-up from an earlier schedule):
+                    // leave that alarm untouched.
+                    continue
+                }
+                planned[reminder.key] = reminder.fireAtMillis
                 // One-hour inexact window: battery-friendly and needs
                 // no exact-alarm permission. Catch-ups (fire time a
                 // minute out) use a short window so they are prompt.
@@ -154,10 +190,16 @@ object LoanReminders {
             .putString(KEY_SCHEDULED_IDS, activeIds.joinToString(","))
             .putString(KEY_IDENTITY, identity)
             .putStringSet(KEY_NOTIFIED, keptNotified)
+            .putString(
+                KEY_PLANNED,
+                planned.filterKeys { it in armedKeys }
+                    .entries.joinToString("\n") { "${it.key}\t${it.value}" },
+            )
             .apply()
     }
 
     /** Cancel every persisted alarm (reminders turned off). */
+    @Synchronized
     fun cancelAll(context: Context) {
         val alarm = context.getSystemService(AlarmManager::class.java)
         val identity = prefs(context).getString(KEY_IDENTITY, null)
@@ -171,9 +213,11 @@ object LoanReminders {
         prefs(context).edit()
             .remove(KEY_SCHEDULED_IDS)
             .remove(KEY_IDENTITY)
+            .remove(KEY_PLANNED)
             .apply()
     }
 
+    @Synchronized
     fun cancel(context: Context, loan: LoanDto) {
         val alarm = context.getSystemService(AlarmManager::class.java) ?: return
         val identity = prefs(context).getString(KEY_IDENTITY, null)
@@ -211,6 +255,7 @@ object LoanReminders {
         schedule(context, loans, identity)
     }
 
+    @Synchronized
     internal fun markNotified(context: Context, key: String?) {
         if (key.isNullOrBlank()) return
         val notified = notifiedKeys(context)
