@@ -84,6 +84,7 @@ type Server struct {
 	exportSem chan struct{}
 	importSem chan struct{}
 	uploadSem chan struct{}
+	syncSem   chan struct{}
 }
 
 // acquireHeavy bounds concurrent pool-occupying operations so a
@@ -99,6 +100,7 @@ func (s *Server) acquireHeavy(ctx context.Context, w http.ResponseWriter, kind s
 		s.exportSem = make(chan struct{}, 1)
 		s.importSem = make(chan struct{}, 1)
 		s.uploadSem = make(chan struct{}, 2)
+		s.syncSem = make(chan struct{}, 2)
 	}
 	var sem chan struct{}
 	switch kind {
@@ -106,6 +108,8 @@ func (s *Server) acquireHeavy(ctx context.Context, w http.ResponseWriter, kind s
 		sem = s.exportSem
 	case "import":
 		sem = s.importSem
+	case "sync":
+		sem = s.syncSem
 	default:
 		sem = s.uploadSem
 	}
@@ -1275,6 +1279,7 @@ type tagWriter struct {
 	// insert plus a select, and a fold->id cache so bulk import
 	// does not re-query the same tag for every item carrying it.
 	upsertTag *sql.Stmt
+	selectTag *sql.Stmt
 	link      *sql.Stmt
 	cache     map[string]int64
 }
@@ -1284,7 +1289,12 @@ func newTagWriter(ctx context.Context, tx *sql.Tx) (*tagWriter, error) {
 	var err error
 	if tw.upsertTag, err = tx.PrepareContext(ctx,
 		`INSERT INTO tags(name,name_fold) VALUES(?,?)
-		 ON CONFLICT(name_fold) DO UPDATE SET name=name RETURNING id`); err != nil {
+		 ON CONFLICT(name_fold) DO NOTHING RETURNING id`); err != nil {
+		return nil, err
+	}
+	if tw.selectTag, err = tx.PrepareContext(ctx,
+		`SELECT id FROM tags WHERE name_fold=?`); err != nil {
+		tw.close()
 		return nil, err
 	}
 	if tw.link, err = tx.PrepareContext(ctx,
@@ -1296,7 +1306,7 @@ func newTagWriter(ctx context.Context, tx *sql.Tx) (*tagWriter, error) {
 }
 
 func (tw *tagWriter) close() {
-	for _, stmt := range []*sql.Stmt{tw.upsertTag, tw.link} {
+	for _, stmt := range []*sql.Stmt{tw.upsertTag, tw.selectTag, tw.link} {
 		if stmt != nil {
 			stmt.Close()
 		}
@@ -1327,7 +1337,13 @@ func (tw *tagWriter) tagID(name, fold string) (int64, error) {
 		return id, nil
 	}
 	var id int64
-	if err := tw.upsertTag.QueryRowContext(tw.ctx, name, fold).Scan(&id); err != nil {
+	err := tw.upsertTag.QueryRowContext(tw.ctx, name, fold).Scan(&id)
+	if err == sql.ErrNoRows {
+		// Tag already existed; the no-op upsert avoids firing the
+		// sync trigger for an unchanged tag on every item save.
+		err = tw.selectTag.QueryRowContext(tw.ctx, fold).Scan(&id)
+	}
+	if err != nil {
 		return 0, err
 	}
 	tw.cache[fold] = id
@@ -1371,13 +1387,44 @@ func (tw *tagWriter) set(tx *sql.Tx, itemID int64, names []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(tw.ctx, `DELETE FROM item_tags WHERE item_id=?`, itemID); err != nil {
-		return err
+	// Diff only: deleting and re-inserting every link fired a sync
+	// change per tag on every save, even when tags were unchanged.
+	want := map[int64]bool{}
+	seen := map[string]bool{}
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		fold := db.FoldName(name)
+		if seen[fold] {
+			continue
+		}
+		seen[fold] = true
+		tagID, err := tw.tagID(name, fold)
+		if err != nil {
+			return err
+		}
+		want[tagID] = true
+	}
+	var removed []int64
+	for _, id := range oldIDs {
+		if !want[id] {
+			removed = append(removed, id)
+		}
+	}
+	if len(removed) > 0 {
+		idsJSON, err := json.Marshal(removed)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(tw.ctx,
+			`DELETE FROM item_tags WHERE item_id=? AND tag_id IN (SELECT value FROM json_each(?))`,
+			itemID, string(idsJSON)); err != nil {
+			return err
+		}
 	}
 	if err := tw.linkTags(itemID, names); err != nil {
 		return err
 	}
-	return deleteOrphanTags(tw.ctx, tx, oldIDs)
+	return deleteOrphanTags(tw.ctx, tx, removed)
 }
 
 func itemTagIDs(ctx context.Context, q querier, itemID int64) ([]int64, error) {
@@ -4776,7 +4823,7 @@ func importOwner(ctx context.Context, tx *sql.Tx, owner *int64) (*int64, error) 
 		return nil, nil
 	}
 	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM household_users WHERE id=?`, *owner).Scan(&n); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM household_users WHERE id=? AND revoked_at=''`, *owner).Scan(&n); err != nil {
 		return nil, err
 	}
 	if n == 0 {

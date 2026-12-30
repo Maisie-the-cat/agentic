@@ -220,7 +220,9 @@ func resolveVisibility(p principal, curVis string, curOwner *int64, wantVis *str
 func setItemVisibility(ctx context.Context, tx *sql.Tx, itemID int64, vis string, owner *int64) error {
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO item_visibility(item_id,owner_id,visibility) VALUES(?,?,?)
-		 ON CONFLICT(item_id) DO UPDATE SET owner_id=excluded.owner_id, visibility=excluded.visibility`,
+		 ON CONFLICT(item_id) DO UPDATE SET owner_id=excluded.owner_id, visibility=excluded.visibility
+		 WHERE item_visibility.visibility IS NOT excluded.visibility
+		    OR item_visibility.owner_id IS NOT excluded.owner_id`,
 		itemID, nullableInt(owner), vis)
 	return err
 }
@@ -228,7 +230,9 @@ func setItemVisibility(ctx context.Context, tx *sql.Tx, itemID int64, vis string
 func setLocationVisibility(ctx context.Context, tx *sql.Tx, locationID int64, vis string, owner *int64) error {
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO location_visibility(location_id,owner_id,visibility) VALUES(?,?,?)
-		 ON CONFLICT(location_id) DO UPDATE SET owner_id=excluded.owner_id, visibility=excluded.visibility`,
+		 ON CONFLICT(location_id) DO UPDATE SET owner_id=excluded.owner_id, visibility=excluded.visibility
+		 WHERE location_visibility.visibility IS NOT excluded.visibility
+		    OR location_visibility.owner_id IS NOT excluded.owner_id`,
 		locationID, nullableInt(owner), vis)
 	return err
 }
@@ -510,6 +514,15 @@ func (s *Server) deleteHouseholdUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	// Touch affected items first so their ETag (updated_at) moves
+	// when ownership is cleared below.
+	if _, err := tx.ExecContext(r.Context(),
+		`UPDATE items SET updated_at=CASE WHEN updated_at >= ? THEN strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second') ELSE ? END
+		 WHERE id IN (SELECT item_id FROM item_visibility WHERE owner_id=?)`,
+		now(), now(), id); err != nil {
+		s.fail(w, err)
+		return
+	}
 	for _, stmt := range []string{
 		`UPDATE item_visibility SET owner_id=NULL WHERE owner_id=?`,
 		`UPDATE location_visibility SET owner_id=NULL WHERE owner_id=?`,

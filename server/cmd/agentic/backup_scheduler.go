@@ -40,7 +40,26 @@ const autoBackupPrefix = "agentic-auto-"
 func startBackupScheduler(ctx context.Context, conn *sql.DB, cfg config.Config,
 	interval time.Duration, retain, exportReminderDays int, srv *api.Server, log *slog.Logger) {
 	if interval <= 0 {
-		log.Info("automatic backups disabled (backup interval off)")
+		// Backups off must not disable sync-log pruning, or the
+		// delta-sync change log grows without bound.
+		log.Info("automatic backups disabled (backup interval off); sync pruning still runs")
+		go func() {
+			timer := time.NewTimer(30 * time.Second)
+			defer timer.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+				}
+				if srv != nil {
+					if _, err := srv.PruneSyncChanges(ctx, 180*24*time.Hour, 100_000); err != nil {
+						log.Warn("sync change pruning failed", "err", err)
+					}
+				}
+				timer.Reset(time.Hour)
+			}
+		}()
 		return
 	}
 	backupDir := cfg.ResolvedBackupDir()
@@ -381,6 +400,11 @@ func userCmd(args []string) error {
 			return err
 		}
 		defer tx.Rollback()
+		if _, err := tx.Exec(
+			`UPDATE items SET updated_at=CASE WHEN updated_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now') THEN strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second') ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END
+			 WHERE id IN (SELECT item_id FROM item_visibility WHERE owner_id=?)`, id); err != nil {
+			return err
+		}
 		for _, stmt := range []string{
 			`UPDATE item_visibility SET owner_id=NULL WHERE owner_id=?`,
 			`UPDATE location_visibility SET owner_id=NULL WHERE owner_id=?`,
