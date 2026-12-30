@@ -301,8 +301,11 @@ func validateCrashReport(in *models.CrashReportInput, nowT time.Time) string {
 		}
 	}
 	if in.ClientReportID != "" {
-		if len(in.ClientReportID) > 64 {
-			return "client_report_id must be at most 64 characters"
+		// Real clients send a UUID. Short guessable ids would let
+		// another principal replay (and read back) someone else's
+		// report, so require enough entropy-bearing length.
+		if len(in.ClientReportID) < 16 || len(in.ClientReportID) > 64 {
+			return "client_report_id must be 16-64 characters"
 		}
 		for _, r := range in.ClientReportID {
 			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
@@ -363,6 +366,14 @@ func (s *Server) maybePruneCrashReports(ctx context.Context, nowT time.Time) {
 	}
 }
 
+// unscopedReportID strips the internal principal scope prefix.
+func unscopedReportID(id string) string {
+	if i := strings.Index(id, ":"); i > 0 && id[0] == 'p' {
+		return id[i+1:]
+	}
+	return id
+}
+
 func scanCrashReport(row interface{ Scan(...any) error }) (*models.CrashReport, error) {
 	var r models.CrashReport
 	err := row.Scan(&r.ID, &r.ClientReportID, &r.OccurredAt, &r.CreatedAt,
@@ -371,6 +382,7 @@ func scanCrashReport(row interface{ Scan(...any) error }) (*models.CrashReport, 
 	if err != nil {
 		return nil, err
 	}
+	r.ClientReportID = unscopedReportID(r.ClientReportID)
 	return &r, nil
 }
 
@@ -416,14 +428,21 @@ func (s *Server) createCrashReport(w http.ResponseWriter, r *http.Request) {
 	}
 	// client_report_id makes a retried upload (response lost after
 	// the server stored it) return the original report instead of
-	// a duplicate. The partial unique index only covers non-empty
-	// ids, so reports without one always insert.
+	// a duplicate. The stored id is scoped to the uploading
+	// principal, so another household member replaying the same
+	// client id inserts their own report and never reads back
+	// someone else's. The partial unique index only covers
+	// non-empty ids, so reports without one always insert.
+	storedReportID := in.ClientReportID
+	if storedReportID != "" {
+		storedReportID = fmt.Sprintf("p%d:%s", principalFrom(ctx).ID, storedReportID)
+	}
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO crash_reports(client_report_id, occurred_at, created_at,
 		   app_version, android_version, device_model, exception_type, stack_trace)
 		 VALUES(?,?,?,?,?,?,?,?)
 		 ON CONFLICT(client_report_id) WHERE client_report_id <> '' DO NOTHING`,
-		in.ClientReportID, in.OccurredAt, nowT.Format(time.RFC3339),
+		storedReportID, in.OccurredAt, nowT.Format(time.RFC3339),
 		in.AppVersion, in.AndroidVersion, in.DeviceModel,
 		in.ExceptionType, in.StackTrace)
 	if err != nil {
@@ -454,11 +473,12 @@ func (s *Server) createCrashReport(w http.ResponseWriter, r *http.Request) {
 			`SELECT id, client_report_id, occurred_at, created_at,
 			        app_version, android_version, device_model, exception_type, stack_trace
 			 FROM crash_reports WHERE client_report_id=?`,
-			in.ClientReportID))
+			storedReportID))
 		if err != nil {
 			s.fail(w, err)
 			return
 		}
+		report.ClientReportID = in.ClientReportID
 	}
 	if inserted > 0 {
 		// Enforce the count cap for the row just added. A replay
@@ -526,6 +546,7 @@ func (s *Server) listCrashReports(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, err)
 			return
 		}
+		sum.ClientReportID = unscopedReportID(sum.ClientReportID)
 		out = append(out, sum)
 	}
 	if err := rows.Err(); err != nil {
