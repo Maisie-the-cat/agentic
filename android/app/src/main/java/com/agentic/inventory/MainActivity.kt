@@ -235,6 +235,7 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val app = application as InventoryApplication
+        handleSteamCallback(intent?.data)
         setContent {
             val settings by app.container.settingsRepository.settings
                 .collectAsStateWithLifecycle(initialValue = null)
@@ -261,6 +262,33 @@ class MainActivity : FragmentActivity() {
                         InventoryApp(app.container, current, locked)
                     }
                 }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleSteamCallback(intent.data)
+    }
+
+    /**
+     * Steam OpenID return (agentic://steam-auth?...). The signed
+     * assertion is verified with Steam before anything is stored;
+     * only the SteamID64 is kept. A forged deep link fails
+     * verification and changes nothing.
+     */
+    private fun handleSteamCallback(uri: Uri?) {
+        if (uri == null || uri.scheme != "agentic" || uri.host != "steam-auth") return
+        val params = uri.queryParameterNames.associateWith { name ->
+            uri.getQueryParameter(name) ?: ""
+        }
+        val app = application as InventoryApplication
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val steamId = com.agentic.inventory.data.importers.ImporterHttp()
+                .verifySteamOpenId(params)
+            if (steamId != null) {
+                app.container.settingsRepository.saveSteamId(steamId)
             }
         }
     }

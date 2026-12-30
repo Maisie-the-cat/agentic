@@ -45,6 +45,13 @@ your data stays on hardware you own, and can be exported at any time.
 - Backup command: database only, or database + photos as a tarball.
 - Android: barcode scanning (CameraX + ML Kit) to add or find items,
   offline browsing from cache, JSON/CSV export sharing.
+- Android importers (Settings → Import): Steam games (OpenID sign-in
+  plus your Steam Web API key), Goodreads books (official CSV export;
+  Goodreads retired its API for new developers), Discogs music
+  collection (personal access token), Trakt public film/TV collection
+  (free API client ID), and generic CSV. Re-running an import skips
+  items already present (stable source tag per item); covers are
+  fetched from the source CDN where available.
 
 ## Install the server on a Mac (Homebrew)
 
@@ -167,11 +174,18 @@ See [`android/README.md`](android/README.md) for design notes and details.
 - Barcode scanning uses the bundled ML Kit model, so it works on
   Play-services-free devices (at a cost of roughly 6 MB of native
   libraries in the APK); manual barcode entry always works.
-- The one feature that talks to a third party is optional ISBN
-  metadata lookup (off by default): when you use it, it sends only
-  the ISBN to Open Library, falling back to Google Books, and only
-  prefills fields after you confirm. Nothing else leaves your
-  network: no cloud, no telemetry, no other third-party calls.
+- Optional ISBN metadata lookup (off by default) sends only the
+  ISBN to Open Library, falling back to Google Books, and only
+  prefills fields after you confirm.
+- Library importers are user-triggered and talk only to their own
+  service (Steam, Discogs, Trakt) with credentials you enter in the
+  app. Those keys/tokens are encrypted with the Android Keystore on
+  the device and are never sent to the agentic server. Steam sign-in
+  is OpenID in the browser — the app never sees your Steam password,
+  and the signed assertion is verified with Steam before the
+  SteamID64 is stored. Goodreads and generic CSV imports read a file
+  you pick; nothing is uploaded to Goodreads. Beyond these opt-in
+  features: no cloud, no telemetry, no other third-party calls.
 
 ## Data, export and backup
 
@@ -312,8 +326,8 @@ CI last reported, not this section)
   multiple users/roles with per-user tokens (today: one shared
   token); audit log of changes; item history/undo; barcode lookup
   for non-book media; label printing (QR codes for shelves/boxes);
-  Android home-screen widget and Wear OS companion; importers for
-  Goodreads/Letterboxd/Steam libraries; Prometheus metrics endpoint
+  Android home-screen widget and Wear OS companion; Letterboxd
+  importer; Prometheus metrics endpoint
   alongside /health.
 
 ## Licence

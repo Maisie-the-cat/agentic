@@ -53,6 +53,15 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Steam OpenID return: steamcommunity.com redirects
+                 here with the signed assertion; MainActivity
+                 verifies it with Steam before storing the SteamID. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="agentic" android:host="steam-auth" />
+            </intent-filter>
         </activity>
 
         <provider

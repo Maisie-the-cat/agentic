@@ -69,6 +69,16 @@ object TokenCrypto {
     }
 }
 
+/** User-supplied importer credentials (see SettingsRepository). */
+data class ImporterSettings(
+    val steamApiKey: String = "",
+    val steamId: String = "",
+    val discogsToken: String = "",
+    val discogsUsername: String = "",
+    val traktClientId: String = "",
+    val traktUsername: String = "",
+)
+
 private object KeystoreKey {
     private const val ALIAS = "agentic_inventory_token_key"
 
@@ -130,6 +140,14 @@ class SettingsRepository(private val context: Context) {
         /** Opt-in crash reporting; absent = off (the default). */
         val CRASH_REPORTING_ENABLED =
             booleanPreferencesKey("crash_reporting_enabled")
+        // Importer credentials, each Keystore-encrypted like the
+        // server token and never sent to the agentic server.
+        val STEAM_API_KEY_ENCRYPTED = stringPreferencesKey("steam_api_key_encrypted")
+        val STEAM_ID = stringPreferencesKey("steam_id")
+        val DISCOGS_TOKEN_ENCRYPTED = stringPreferencesKey("discogs_token_encrypted")
+        val DISCOGS_USERNAME = stringPreferencesKey("discogs_username")
+        val TRAKT_CLIENT_ID_ENCRYPTED = stringPreferencesKey("trakt_client_id_encrypted")
+        val TRAKT_USERNAME = stringPreferencesKey("trakt_username")
     }
 
     /** Serialises read-modify-write sequences (migration, saveServer)
@@ -378,6 +396,46 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[Keys.CRASH_REPORTING_ENABLED] = enabled
         }
+    }
+
+    /**
+     * Importer credentials. Keys/tokens are Keystore-encrypted at
+     * rest (same mechanism as the server token); usernames and the
+     * SteamID64 are identifiers, not secrets. Nothing here is ever
+     * sent to the agentic server.
+     */
+    val importerSettings: Flow<ImporterSettings> =
+        context.dataStore.data.map { prefs ->
+            ImporterSettings(
+                steamApiKey = decryptToken(prefs[Keys.STEAM_API_KEY_ENCRYPTED]),
+                steamId = prefs[Keys.STEAM_ID] ?: "",
+                discogsToken = decryptToken(prefs[Keys.DISCOGS_TOKEN_ENCRYPTED]),
+                discogsUsername = prefs[Keys.DISCOGS_USERNAME] ?: "",
+                traktClientId = decryptToken(prefs[Keys.TRAKT_CLIENT_ID_ENCRYPTED]),
+                traktUsername = prefs[Keys.TRAKT_USERNAME] ?: "",
+            )
+        }.distinctUntilChanged()
+
+    suspend fun importerSettingsNow(): ImporterSettings = importerSettings.first()
+
+    suspend fun saveImporterSettings(settings: ImporterSettings) {
+        context.dataStore.edit { prefs ->
+            fun putEncrypted(key: androidx.datastore.preferences.core.Preferences.Key<String>, value: String) {
+                if (value.isBlank()) prefs.remove(key)
+                else prefs[key] = encryptToken(value.trim())
+            }
+            putEncrypted(Keys.STEAM_API_KEY_ENCRYPTED, settings.steamApiKey)
+            putEncrypted(Keys.DISCOGS_TOKEN_ENCRYPTED, settings.discogsToken)
+            putEncrypted(Keys.TRAKT_CLIENT_ID_ENCRYPTED, settings.traktClientId)
+            prefs[Keys.STEAM_ID] = settings.steamId.trim()
+            prefs[Keys.DISCOGS_USERNAME] = settings.discogsUsername.trim()
+            prefs[Keys.TRAKT_USERNAME] = settings.traktUsername.trim()
+        }
+        decryptCache = null
+    }
+
+    suspend fun saveSteamId(steamId: String) {
+        context.dataStore.edit { it[Keys.STEAM_ID] = steamId.trim() }
     }
 
     /**
