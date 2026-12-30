@@ -14,6 +14,10 @@ type Location struct {
 	Name     string `json:"name"`
 	ParentID *int64 `json:"parent_id"`
 	Notes    string `json:"notes"`
+	// Visibility is "shared" (every household member) or "private"
+	// (only OwnerID and the admin token). Legacy rows are shared.
+	Visibility string `json:"visibility"`
+	OwnerID    *int64 `json:"owner_id"`
 }
 
 type Loan struct {
@@ -57,6 +61,8 @@ type Item struct {
 	Tags               []string `json:"tags"`
 	PhotoIDs           []int64  `json:"photo_ids"`
 	ActiveLoan         *Loan    `json:"active_loan"`
+	Visibility         string   `json:"visibility"`
+	OwnerID            *int64   `json:"owner_id"`
 	CreatedAt          string   `json:"created_at"`
 	UpdatedAt          string   `json:"updated_at"`
 }
@@ -83,6 +89,11 @@ type ItemInput struct {
 	// applies if the item is still at that updated_at, else 409.
 	// Absent means unconditional, so older clients keep working.
 	ExpectedUpdatedAt *string `json:"expected_updated_at,omitempty"`
+	// Visibility/OwnerID are optional household fields. Absent on
+	// create means shared, owned by the creator; absent on PUT means
+	// unchanged. Only the owner or admin may change them.
+	Visibility *string `json:"visibility,omitempty"`
+	OwnerID    *int64  `json:"owner_id,omitempty"`
 }
 
 type Tag struct {

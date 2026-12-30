@@ -37,12 +37,28 @@ your data stays on hardware you own, and can be exported at any time.
   category/location/tag/on-loan filters and sorting.
 - Loan tracking: lend an item, see what's out, mark it returned.
   Double-loans are rejected by the server.
-- Statistics: totals, counts by category/location, total recorded value,
-  active loans.
+- Statistics: totals, counts/value by category/location, by
+  tag/format/platform/condition/purchase year, ratings, value
+  aggregates, completeness (missing photos/locations/barcodes,
+  duplicate barcodes), growth and loan detail — always scoped to
+  what the requesting user may see.
+- Household users: per-person tokens (member or read-only) alongside
+  the original admin token. Items and locations are shared by
+  default or private to their owner; private data is invisible to
+  other members everywhere (lists, search, stats, sync, web UI).
+- Delta sync API (`GET /api/v1/sync`): snapshot or cursor-based
+  changes with delete tombstones and ETag revalidation, so offline
+  clients do not need a full re-download.
+- Read-only web UI at `/ui`, served by the server itself: sign in
+  with the same token, browse/search items, loans and stats.
+  Nothing can be changed from the browser.
 - Export to JSON (categories, locations, tags, items and loans;
   photos are metadata-only in JSON — photo files travel in the tar
   backup, not the export) or CSV; transactional JSON import.
 - Backup command: database only, or database + photos as a tarball.
+  While serving, automatic backups run daily by default (retention
+  7, each one restore-tested immediately), with an export reminder
+  surfaced via `GET /api/v1/backup-status`.
 - Android: barcode scanning (CameraX + ML Kit) to add or find items,
   offline browsing from cache, JSON/CSV export sharing.
 - Android importers (Settings → Import): Steam games (OpenID sign-in
@@ -187,12 +203,57 @@ See [`android/README.md`](android/README.md) for design notes and details.
   you pick; nothing is uploaded to Goodreads. Beyond these opt-in
   features: no cloud, no telemetry, no other third-party calls.
 
+## Household users and the web UI
+
+The original token is the **admin** token: it sees everything,
+manages household users, and is the only token that may
+export/import. Give each person their own token instead of sharing
+the admin one:
+
+```sh
+agentic user add Ada                 # member token, shown once
+agentic user add Reader --role readonly
+agentic user list
+agentic user rotate Ada              # new token; old one dies
+agentic user remove Ada              # private data becomes admin-only
+```
+
+(Or use the admin-only `/api/v1/household/users` endpoints.)
+Members read/write **shared** items and locations plus their own
+**private** ones (`"visibility": "private"` on create/update;
+shared is the default, and all pre-household data is shared).
+Private items/locations of another member are indistinguishable
+from absent — 404s, omitted from lists/search/stats/sync, and a
+shared item sitting in someone else's private location shows no
+location. Read-only users cannot write at all. Deleting a user
+never publishes their private data: it becomes admin-only private.
+
+Open `http://<server>:8471/ui` in a browser for the read-only web
+UI (sign in with any token; 12-hour HttpOnly session cookie, same
+visibility rules, no write actions).
+
 ## Data, export and backup
 
 ```sh
 agentic backup ~/agentic-backup.tar.gz   # database + photos
 agentic backup ~/agentic.db              # database only
+agentic verify-backup ~/agentic-backup.tar.gz   # restore-test only
 ```
+
+**Automatic backups** run while serving: daily by default into
+`<data-dir>/backups` as `agentic-auto-<timestamp>.tar.gz`, keeping
+the newest 7, each restore-tested immediately after writing (full
+restore validation against a staging copy; live data untouched),
+plus a weekly restore test of the newest backup. Configure with
+`--backup-dir`, `--backup-interval` (a duration like `12h`, or
+`off`), `--backup-retain`, or the `AGENTIC_BACKUP_*` environment
+variables. Only files matching the automatic naming pattern are
+ever pruned. `GET /api/v1/backup-status` reports the last backup /
+restore-test / export times and due flags, including an **export
+reminder** when no export has been recorded for 30 days
+(`--export-reminder-days`); the server also logs a daily warning.
+Point `--backup-dir` at another disk/NAS for real protection —
+backups inside the data directory do not survive losing that disk.
 
 Export in the app (Settings) or via `GET /api/v1/export?format=json|csv`.
 JSON export is not a complete backup: it carries photo *metadata*
@@ -218,7 +279,12 @@ brew services start agentic
 Upgrading note: this version migrates the database to schema v3 on
 first open (v2 merged case-fold-duplicate category/tag names and
 clamped out-of-range prices; v3 only adds the crash_reports table
-for opt-in crash reporting). Old binaries refuse a newer-schema
+for opt-in crash reporting). Household users, visibility, the
+delta-sync change log and web sessions are additive auxiliary
+tables created on first serve without a schema-version bump, so
+older backups still restore; note an older binary serving a newer
+database would ignore visibility, so do not downgrade once private
+items exist. Old binaries refuse a newer-schema
 database, so take a
 backup before upgrading. `agentic backup` requires an existing
 data directory and creates nothing if it is missing; `agentic
@@ -270,6 +336,17 @@ GitHub macOS runners have been cancelled for this account before.
 Pending dependency upgrades (AGP/Kotlin/Gradle/OkHttp and friends)
 are tracked in [`docs/DEPENDENCY-UPGRADES.md`](docs/DEPENDENCY-UPGRADES.md).
 
+**Releases** (`.github/workflows/release.yml`): pushing a version
+tag `vMAJOR.MINOR.PATCH` (optional `-prerelease` suffix) runs the
+server and Android tests, builds the **signed** APK (failing if the
+signing secrets are absent — a release is never silently unsigned;
+`versionName`/`versionCode` come from the tag), cross-compiles
+server tarballs for macOS/Linux/Windows (amd64+arm64 where
+applicable, version stamped via `-ldflags`), writes `SHA256SUMS`,
+and creates or updates the GitHub Release for the tag. Re-running
+the workflow for an existing tag (manual dispatch) refreshes the
+assets.
+
 ## Status and honesty
 
 **Verified** (historical snapshot: 2026-12-16, in the build VM.
@@ -319,12 +396,9 @@ CI last reported, not this section)
   server `/api/v1/crash-reports`, reports section in the app;
   off by default, your server only) — what remains is on-device
   verification of a real crash, queue upload and the reports UI.
-- Production-use suggestions not yet built: scheduled automatic
-  backups with retention (today: manual `agentic backup`, plus the
-  new read-only `agentic doctor` for cron/monitoring); TLS or a
+- Production-use suggestions not yet built: TLS or a
   documented reverse-proxy recipe for use beyond a trusted LAN;
-  multiple users/roles with per-user tokens (today: one shared
-  token); audit log of changes; item history/undo; barcode lookup
+  audit log of changes; item history/undo; barcode lookup
   for non-book media; label printing (QR codes for shelves/boxes);
   Android home-screen widget and Wear OS companion; Letterboxd
   importer; Prometheus metrics endpoint

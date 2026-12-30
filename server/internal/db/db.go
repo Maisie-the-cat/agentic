@@ -165,6 +165,94 @@ func checkCoreTables(q interface {
 	return nil
 }
 
+// SyncTriggerSQL mirrors the delta-sync triggers in migrations.sql.
+// Import drops and recreates them around its bulk load (then leaves a
+// single 'reset' change), and restore validation compares trigger
+// bodies against these canonical definitions.
+var SyncTriggerSQL = []string{
+	`CREATE TRIGGER sync_items_ai AFTER INSERT ON items BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_items_au AFTER UPDATE ON items BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_items_ad AFTER DELETE ON items BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_categories_ai AFTER INSERT ON categories BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('category',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_categories_au AFTER UPDATE ON categories BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('category',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_categories_ad AFTER DELETE ON categories BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('category',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_locations_ai AFTER INSERT ON locations BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_locations_au AFTER UPDATE ON locations BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_locations_ad AFTER DELETE ON locations BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_tags_ai AFTER INSERT ON tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('tag',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_tags_au AFTER UPDATE ON tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('tag',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_tags_ad AFTER DELETE ON tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('tag',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_loans_ai AFTER INSERT ON loans BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('loan',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_loans_au AFTER UPDATE ON loans BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('loan',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_loans_ad AFTER DELETE ON loans BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('loan',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_photos_ai AFTER INSERT ON photos BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('photo',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_photos_au AFTER UPDATE ON photos BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('photo',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_photos_ad AFTER DELETE ON photos BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('photo',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_item_tags_ai AFTER INSERT ON item_tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_item_tags_au AFTER UPDATE ON item_tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_item_tags_ad AFTER DELETE ON item_tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',old.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_item_visibility_ai AFTER INSERT ON item_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_item_visibility_au AFTER UPDATE ON item_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_item_visibility_ad AFTER DELETE ON item_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',old.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_location_visibility_ai AFTER INSERT ON location_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',new.location_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_location_visibility_au AFTER UPDATE ON location_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',new.location_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+	`CREATE TRIGGER sync_location_visibility_ad AFTER DELETE ON location_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',old.location_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`,
+}
+
 // auxObjects are the non-core tables and their indexes, with the
 // same definitions as migrations.sql (keep in sync). They are not
 // CoreTables: backup/token/doctor (OpenExisting) and restore accept
@@ -207,6 +295,126 @@ var auxObjects = []struct {
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_crash_reports_client_id ON crash_reports(client_report_id) WHERE client_report_id <> ''`},
 	{"index", "idx_crash_reports_created",
 		`CREATE INDEX IF NOT EXISTS idx_crash_reports_created ON crash_reports(created_at DESC, id DESC)`},
+	{"table", "household_users", `CREATE TABLE IF NOT EXISTS household_users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL CHECK (length(name) > 0),
+  name_fold TEXT NOT NULL DEFAULT '',
+  token_hash TEXT NOT NULL CHECK (length(token_hash) > 0),
+  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member','readonly')),
+  created_at TEXT NOT NULL,
+  revoked_at TEXT NOT NULL DEFAULT ''
+)`},
+	{"index", "idx_household_users_name_fold", `CREATE UNIQUE INDEX IF NOT EXISTS idx_household_users_name_fold ON household_users(name_fold)`},
+	{"index", "idx_household_users_token_hash", `CREATE UNIQUE INDEX IF NOT EXISTS idx_household_users_token_hash ON household_users(token_hash)`},
+	{"table", "item_visibility", `CREATE TABLE IF NOT EXISTS item_visibility (
+  item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  owner_id INTEGER REFERENCES household_users(id) ON DELETE SET NULL,
+  visibility TEXT NOT NULL DEFAULT 'shared' CHECK (visibility IN ('shared','private'))
+)`},
+	{"index", "idx_item_visibility_owner", `CREATE INDEX IF NOT EXISTS idx_item_visibility_owner ON item_visibility(owner_id, visibility)`},
+	{"table", "location_visibility", `CREATE TABLE IF NOT EXISTS location_visibility (
+  location_id INTEGER PRIMARY KEY REFERENCES locations(id) ON DELETE CASCADE,
+  owner_id INTEGER REFERENCES household_users(id) ON DELETE SET NULL,
+  visibility TEXT NOT NULL DEFAULT 'shared' CHECK (visibility IN ('shared','private'))
+)`},
+	{"index", "idx_location_visibility_owner", `CREATE INDEX IF NOT EXISTS idx_location_visibility_owner ON location_visibility(owner_id, visibility)`},
+	{"table", "sync_changes", `CREATE TABLE IF NOT EXISTS sync_changes (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity TEXT NOT NULL CHECK (length(entity) > 0),
+  entity_id INTEGER NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('upsert','delete','reset')),
+  changed_at TEXT NOT NULL
+)`},
+	{"index", "idx_sync_changes_entity", `CREATE INDEX IF NOT EXISTS idx_sync_changes_entity ON sync_changes(entity, entity_id, seq)`},
+	{"table", "web_sessions", `CREATE TABLE IF NOT EXISTS web_sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL DEFAULT 0,
+  token_fingerprint TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+)`},
+	{"index", "idx_web_sessions_expires", `CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions(expires_at)`},
+	{"trigger", "sync_items_ai", `CREATE TRIGGER IF NOT EXISTS sync_items_ai AFTER INSERT ON items BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_items_au", `CREATE TRIGGER IF NOT EXISTS sync_items_au AFTER UPDATE ON items BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_items_ad", `CREATE TRIGGER IF NOT EXISTS sync_items_ad AFTER DELETE ON items BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_categories_ai", `CREATE TRIGGER IF NOT EXISTS sync_categories_ai AFTER INSERT ON categories BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('category',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_categories_au", `CREATE TRIGGER IF NOT EXISTS sync_categories_au AFTER UPDATE ON categories BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('category',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_categories_ad", `CREATE TRIGGER IF NOT EXISTS sync_categories_ad AFTER DELETE ON categories BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('category',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_locations_ai", `CREATE TRIGGER IF NOT EXISTS sync_locations_ai AFTER INSERT ON locations BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_locations_au", `CREATE TRIGGER IF NOT EXISTS sync_locations_au AFTER UPDATE ON locations BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_locations_ad", `CREATE TRIGGER IF NOT EXISTS sync_locations_ad AFTER DELETE ON locations BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_tags_ai", `CREATE TRIGGER IF NOT EXISTS sync_tags_ai AFTER INSERT ON tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('tag',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_tags_au", `CREATE TRIGGER IF NOT EXISTS sync_tags_au AFTER UPDATE ON tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('tag',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_tags_ad", `CREATE TRIGGER IF NOT EXISTS sync_tags_ad AFTER DELETE ON tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('tag',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_loans_ai", `CREATE TRIGGER IF NOT EXISTS sync_loans_ai AFTER INSERT ON loans BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('loan',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_loans_au", `CREATE TRIGGER IF NOT EXISTS sync_loans_au AFTER UPDATE ON loans BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('loan',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_loans_ad", `CREATE TRIGGER IF NOT EXISTS sync_loans_ad AFTER DELETE ON loans BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('loan',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_photos_ai", `CREATE TRIGGER IF NOT EXISTS sync_photos_ai AFTER INSERT ON photos BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('photo',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_photos_au", `CREATE TRIGGER IF NOT EXISTS sync_photos_au AFTER UPDATE ON photos BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('photo',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_photos_ad", `CREATE TRIGGER IF NOT EXISTS sync_photos_ad AFTER DELETE ON photos BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('photo',old.id,'delete',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_item_tags_ai", `CREATE TRIGGER IF NOT EXISTS sync_item_tags_ai AFTER INSERT ON item_tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_item_tags_au", `CREATE TRIGGER IF NOT EXISTS sync_item_tags_au AFTER UPDATE ON item_tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_item_tags_ad", `CREATE TRIGGER IF NOT EXISTS sync_item_tags_ad AFTER DELETE ON item_tags BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',old.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_item_visibility_ai", `CREATE TRIGGER IF NOT EXISTS sync_item_visibility_ai AFTER INSERT ON item_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_item_visibility_au", `CREATE TRIGGER IF NOT EXISTS sync_item_visibility_au AFTER UPDATE ON item_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_item_visibility_ad", `CREATE TRIGGER IF NOT EXISTS sync_item_visibility_ad AFTER DELETE ON item_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',old.item_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_location_visibility_ai", `CREATE TRIGGER IF NOT EXISTS sync_location_visibility_ai AFTER INSERT ON location_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',new.location_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_location_visibility_au", `CREATE TRIGGER IF NOT EXISTS sync_location_visibility_au AFTER UPDATE ON location_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',new.location_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
+	{"trigger", "sync_location_visibility_ad", `CREATE TRIGGER IF NOT EXISTS sync_location_visibility_ad AFTER DELETE ON location_visibility BEGIN
+  INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('location',old.location_id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+END`},
 }
 
 // ensureAuxTables recreates any missing auxiliary table/index. The
@@ -219,6 +427,9 @@ func ensureAuxTables(conn *sql.DB) error {
 	// schema-version bump (which would make older backups
 	// unrestorable) is needed.
 	if err := ensureIdempotencyColumns(conn); err != nil {
+		return err
+	}
+	if err := ensureWebSessionColumns(conn); err != nil {
 		return err
 	}
 	var missing []string
@@ -283,6 +494,37 @@ func ensureIdempotencyColumns(conn *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func ensureWebSessionColumns(conn *sql.DB) error {
+	rows, err := conn.Query(`PRAGMA table_info(web_sessions)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	cols := 0
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		cols++
+		if name == "token_fingerprint" {
+			found = true
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if cols == 0 || found {
+		return nil
+	}
+	_, err = conn.Exec(`ALTER TABLE web_sessions ADD COLUMN token_fingerprint TEXT NOT NULL DEFAULT ''`)
+	return err
 }
 
 // Open creates the data directory, opens agentic.db inside it with WAL

@@ -484,6 +484,9 @@ func (s *Server) createCrashReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listCrashReports(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
 	limit, offset, msg := crashListPaging(r)
 	if msg != "" {
 		writeErr(w, http.StatusBadRequest, "validation", msg)
@@ -555,6 +558,9 @@ func crashListPaging(r *http.Request) (limit, offset int, msg string) {
 }
 
 func (s *Server) getCrashReport(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
 	id, ok := pathID(r)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "not_found", "resource not found")
@@ -585,6 +591,9 @@ func (s *Server) getCrashReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteCrashReport(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
 	id, ok := pathID(r)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "not_found", "resource not found")

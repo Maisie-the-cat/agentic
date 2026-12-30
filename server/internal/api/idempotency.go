@@ -196,6 +196,13 @@ func (s *Server) maybePruneIdempotency(ctx context.Context, nowT time.Time) {
 func (s *Server) idempotency(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		// Scope keys to the principal: a replay must never return
+		// another household member's response (which may describe
+		// their private item).
+		if key != "" {
+			p := principalFrom(r.Context())
+			key = "u" + strconv.FormatInt(p.ID, 10) + ":" + key
+		}
 		if key == "" || !idempotentRoute(r) {
 			next.ServeHTTP(w, r)
 			return

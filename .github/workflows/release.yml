@@ -1,0 +1,232 @@
+name: Release
+
+# Tag-driven release pipeline: pushing a version tag (vMAJOR.MINOR.PATCH,
+# optionally with a -prerelease suffix) builds the signed Android APK
+# and cross-compiled server tarballs, generates SHA256SUMS, and
+# publishes (or updates) the GitHub Release for that tag.
+#
+# Signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+# ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are required: unlike CI,
+# a release build fails rather than shipping an unsigned APK.
+# workflow_dispatch exists for re-running a release for an existing
+# tag; it never creates a tag.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to (re)build the release for, e.g. v0.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Release metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::tag '$tag' is not a version tag like v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          version="${tag#v}"
+          core="${version%%-*}"
+          major="${core%%.*}"; rest="${core#*.}"
+          minor="${rest%%.*}"; patch="${rest#*.}"
+          # versionCode: major*10000 + minor*100 + patch (each < 100
+          # for sane versions; fail loudly rather than collide).
+          if [ "$minor" -ge 100 ] || [ "$patch" -ge 100 ]; then
+            echo "::error::minor/patch >= 100 breaks the versionCode scheme"
+            exit 1
+          fi
+          version_code=$((major * 10000 + minor * 100 + patch))
+          prerelease=false
+          case "$version" in *-*) prerelease=true ;; esac
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "version_code=$version_code"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag (versionName $version, versionCode $version_code, prerelease $prerelease)"
+
+  server:
+    name: Server tarballs
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Test server
+        working-directory: server
+        run: go vet ./... && go test -count=1 ./...
+      - name: Cross-compile and package server tarballs
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64; do
+            goos="${target%/*}"; goarch="${target#*/}"
+            name="agentic-${TAG}-${goos}-${goarch}"
+            stage="$(mktemp -d)"
+            mkdir -p "$stage/$name"
+            bin="agentic"
+            [ "$goos" = "windows" ] && bin="agentic.exe"
+            echo "building $name"
+            (cd server && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "-s -w -X main.Version=${TAG}" \
+              -o "$stage/$name/$bin" ./cmd/agentic)
+            cp README.md LICENSE "$stage/$name/"
+            mkdir -p "$stage/$name/docs"
+            cp docs/API.md "$stage/$name/docs/"
+            tar -czf "dist/${name}.tar.gz" -C "$stage" "$name"
+            rm -rf "$stage"
+          done
+          ls -l dist
+      - name: Smoke-test the linux/amd64 binary
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          tar -xzf "dist/agentic-${TAG}-linux-amd64.tar.gz" -C "$work"
+          got="$("$work/agentic-${TAG}-linux-amd64/agentic" version)"
+          echo "$got"
+          [ "$got" = "agentic ${TAG}" ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-tarballs
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    name: Signed Android APK
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-android
+      - name: Unit tests
+        run: ./gradlew --no-daemon testDebugUnitTest
+      - name: Assemble signed release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          AGENTIC_VERSION_NAME: ${{ needs.meta.outputs.version }}
+          AGENTIC_VERSION_CODE: ${{ needs.meta.outputs.version_code }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Android signing secrets are not set; refusing to build an unsigned release APK"
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          ./gradlew --no-daemon assembleRelease
+          APK="$(find app/build/outputs/apk/release -name '*.apk' | head -1)"
+          test -n "$APK"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/agentic-${TAG}.apk"
+          ls -l "$GITHUB_WORKSPACE/dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-apk
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: GitHub Release
+    needs: [meta, server, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ls -l
+          sha256sum agentic-* > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          {
+            echo "## agentic ${TAG}"
+            echo
+            echo "- **Android**: \`agentic-${TAG}.apk\` (signed release build; sideload it, or update in place over a previous signed build)."
+            echo "- **Server**: \`agentic-${TAG}-<os>-<arch>.tar.gz\` for macOS (darwin), Linux and Windows. Unpack and run \`agentic serve\`; see the README in the tarball."
+            echo "- **Checksums**: verify downloads with \`sha256sum -c SHA256SUMS\`."
+            echo
+            echo "Back up your data directory before upgrading; the server migrates its database on first start."
+          } > "$notes"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "release $TAG exists; updating assets"
+            gh release upload "$TAG" dist/agentic-* dist/SHA256SUMS --clobber
+            gh release edit "$TAG" --notes-file "$notes" \
+              $([ "$PRERELEASE" = "true" ] && echo --prerelease || echo --latest)
+          else
+            gh release create "$TAG" dist/agentic-* dist/SHA256SUMS \
+              --title "agentic ${TAG}" --notes-file "$notes" \
+              $([ "$PRERELEASE" = "true" ] && echo --prerelease || echo --latest)
+          fi
+          gh release view "$TAG"

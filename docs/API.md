@@ -15,6 +15,9 @@ agentic token                     # generate/rotate API token (printed once)
 agentic backup backup.tar.gz      # DB + photos (.db path = database only)
 agentic restore backup.tar.gz     # restore a backup (server stopped;
                                   # --force replaces existing data, kept aside)
+agentic verify-backup backup.tar.gz  # restore-test a backup, no changes
+agentic user add Ada [--role readonly]  # household token (shown once)
+agentic user list|rotate Ada|remove Ada
 agentic version
 ```
 
@@ -71,7 +74,20 @@ the token to it.
 
 ## Authentication & errors
 
-All endpoints except `GET /api/v1/health` require:
+There are two kinds of token. The original token (`agentic token`,
+or `AGENTIC_TOKEN`) is the **admin** token: full access, household
+user management, export/import. **Household tokens** (one per
+person, created by the admin) have a role — `member` (read/write
+shared data plus their own private data) or `readonly` (no writes,
+crash-report upload excepted). Items and locations carry
+`visibility` (`shared` default, or `private`) and `owner_id`;
+private data belonging to another member is indistinguishable from
+absent (404 / omitted), never 403. See "Household users" below.
+`GET /api/v1/me` returns `{id, name, role, is_admin}` for the
+presented token (admin is id 0). The read-only web UI at `/ui` uses
+a session cookie instead of a bearer header (see below).
+
+All `/api/v1` endpoints except `GET /api/v1/health` require:
 
 ```
 Authorization: Bearer <token>
@@ -88,6 +104,7 @@ Errors are JSON with a stable machine-readable code:
 | 400 | `validation` | Field/query validation failed (message says which) |
 | 400 | `bad_json` | Malformed JSON, unknown field, or more than one JSON value |
 | 401 | `unauthorized` | Missing/invalid bearer token (`WWW-Authenticate` header set) |
+| 403 | `forbidden` | Authenticated but not allowed: read-only token writing, member calling an admin-only endpoint (export/import, household management, crash-report read/delete, category/tag delete), or changing another owner's visibility |
 | 404 | `not_found` | Unknown route, or no such resource (a non-numeric/non-positive `{id}` is also 404, not 400) |
 | 405 | `method_not_allowed` | Right path, wrong method (`Allow` header lists the valid ones) |
 | 409 | `conflict` | Duplicate category name, category/location in use, already on loan, loan already returned, photo limit reached |
@@ -162,7 +179,7 @@ Item object:
   "purchase_price_cents": 1299, "purchase_date": "2026-01-02",
   "purchase_source": "Bookshop", "notes": "", "rating": 5,
   "tags": ["sci-fi"], "photo_ids": [7],
-  "active_loan": null,
+  "active_loan": null, "visibility": "shared", "owner_id": null,
   "created_at": "2026-12-15T22:00:00Z", "updated_at": "2026-12-15T22:00:00Z"
 }
 ```
@@ -201,7 +218,15 @@ DELETE /items/{id}   → 204        (photos and loans are removed too)
 ```
 
 Create/update body (only `title` is required; `tags` are names, created
-on demand):
+on demand). Optional household fields: `"visibility": "shared"|"private"`
+and `"owner_id": <household user id>`. Absent on create means shared,
+owned by the creator (admin-created: `owner_id` null); absent on PUT
+means unchanged. Only the owner or admin may change them; members may
+only own data themselves. A shared item in another member's private
+location is returned with `location_id: null, location_name: ""`, and
+a PUT that leaves `location_id` null preserves that hidden location.
+`GET /items/{id}` sends `ETag: "<updated_at>"` and honours
+`If-None-Match` with 304.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -270,8 +295,8 @@ Locations may nest via `parent_id` (cycles are rejected). `name`
 required, ≤200 chars; `notes` ≤2000 chars.
 
 ```
-GET    /locations         → 200 [{"id":1,"name":"Shelf A","parent_id":null,"notes":""}]
-POST   /locations         {"name":"Shelf A","parent_id":null,"notes":""} → 201
+GET    /locations         → 200 [{"id":1,"name":"Shelf A","parent_id":null,"notes":"","visibility":"shared","owner_id":null}]
+POST   /locations         {"name":"Shelf A","parent_id":null,"notes":"","visibility":"private"} → 201
 PUT    /locations/{id}    → 200
 DELETE /locations/{id}    → 204 | 409 if items or child locations use it
 DELETE /locations/{id}?force=true → 204, clearing references
@@ -308,18 +333,53 @@ At most one active loan per item, enforced by the database.
 
 ## Stats
 
+All figures cover only items visible to the requesting principal.
+The original fields keep their shapes; the rest are additive.
+`by_category`/`by_location` entries also carry `value_cents`.
+Responses carry an `ETag`; `If-None-Match` yields 304.
+
 ```
 GET /stats → 200 {
   "total_items": 42,
-  "by_category": [{"id":1,"name":"Books","count":30},
-                  {"id":null,"name":"Uncategorised","count":2}],
-  "by_location": [{"id":3,"name":"Shelf A","count":10}, ...],
+  "by_category": [{"id":1,"name":"Books","count":30,"value_cents":12345},
+                  {"id":null,"name":"Uncategorised","count":2,"value_cents":0}],
+  "by_location": [{"id":3,"name":"Shelf A","count":10,"value_cents":999}, ...],
   "total_value_cents": 123456,
-  "active_loans": 2
+  "active_loans": 2,
+  "by_tag": [{"name":"sci-fi","count":12}, ...],        // top 100
+  "by_format": [...], "by_platform": [...], "by_condition": [...],
+  "by_purchase_year": [{"name":"2024","count":5}, ...],
+  "top_creators": [{"name":"Frank Herbert","count":4}, ...],  // top 20
+  "ratings": {"rated":30,"unrated":12,"average":4.2,
+              "distribution":[{"rating":5,"count":10}, ...]},
+  "value": {"priced_items":35,"unpriced_items":7,"min_cents":100,
+            "max_cents":9999,"average_cents":3527.4},
+  "completeness": {"without_photo":3,"without_location":1,
+            "without_category":2,"without_barcode_or_isbn":9,
+            "photos":51,"duplicate_barcode_groups":1,
+            "duplicate_barcode_items":2},
+  "visibility": {"shared":40,"private":2},
+  "added": {"last_30_days":3,"last_90_days":8,"last_365_days":42},
+  "added_by_month": [{"name":"2026-12","count":3}, ...],
+  "loans": {"active":2,"overdue":1,"due_next_7_days":1,"returned":17,
+            "average_loan_days":21.5}
 }
 ```
 
+Averages are `null` when there is nothing to average. A shared item
+in another member's private location counts under "No location" in
+that member's `by_location`.
+
 ## Export / import
+
+Export and import are **admin-only** (403 for household tokens):
+an export contains every member's private data. Item/location
+objects in the export carry `visibility`/`owner_id`; importing a
+document whose `owner_id` does not exist on this server keeps the
+item/location private with `owner_id: null` (admin-only) rather
+than sharing it or failing. Pre-household exports (no visibility
+fields) import as shared. A successful export records
+`last_export_at` for the export reminder (see backup status).
 
 ```
 GET  /export?format=json  → inventory dump (default; photos metadata-only, see below)
@@ -456,3 +516,119 @@ Limits and privacy:
   resurrects them. They are in the database (schema v3 table
   `crash_reports`), so a database backup includes them; delete
   reports first if you do not want them in a backup you share.
+
+## Household users
+
+Admin-only management; tokens are returned exactly once and only
+their SHA-256 hashes are stored. Names are unique case-insensitively.
+
+```
+GET    /household/users            → 200 {"users":[{"id":1,"name":"Ada","role":"member","created_at":"..."}]}
+POST   /household/users            {"name":"Ada","role":"member"|"readonly"}
+                                   → 201 {"id":1,"name":"Ada","role":"member","created_at":"...","token":"<shown once>"}
+PUT    /household/users/{id}       {"name":"Ada","role":"readonly","revoked":true}
+                                   → 200 user (revoked absent/false un-revokes)
+POST   /household/users/{id}/token → 200 {"id":1,"token":"<shown once>"} (old token dies, sessions dropped)
+DELETE /household/users/{id}       → 204
+GET    /me                         → 200 {"id":1,"name":"Ada","role":"member","is_admin":false}
+```
+
+Deleting a user clears ownership of their items/locations: private
+ones become admin-only private (never silently shared), shared ones
+stay shared. Category/tag deletion and location force-delete are
+admin-only because they would otherwise touch or reveal private
+items. Crash reports may be uploaded by any token but read/deleted
+only by admin. Idempotency keys are scoped per principal.
+
+## Delta sync
+
+For offline clients; replaces full re-downloads after the first sync.
+
+```
+GET /sync                          → snapshot
+GET /sync?since=<cursor>&limit=500 → delta (limit default 500, max 1000)
+```
+
+Snapshot response:
+
+```json
+{"mode":"snapshot","reset_required":false,
+ "cursor":"<opaque>","next_cursor":"<opaque>","has_more":false,
+ "snapshot":{"items":[...],"categories":[...],"locations":[...],
+             "tags":[...],"loans":[...],"photos":[...]},
+ "changes":[],"tombstones":[]}
+```
+
+Delta response:
+
+```json
+{"mode":"delta","reset_required":false,
+ "cursor":"<opaque>","next_cursor":"<opaque>","has_more":true,
+ "changes":[{"seq":123,"entity":"item","id":7,"action":"upsert",
+             "changed_at":"2026-12-30T07:00:00Z","data":{...item...}},
+            {"seq":124,"entity":"item","id":9,"action":"delete",
+             "changed_at":"...","data":null}],
+ "tombstones":[{"entity":"item","id":9,"seq":124,"changed_at":"..."}]}
+```
+
+Contract for clients (Android):
+
+- Treat cursors as opaque strings; store `next_cursor` after
+  applying a page. Apply each page atomically, then page while
+  `has_more` is true.
+- Entities are `item`, `category`, `location`, `tag`, `loan`,
+  `photo`. `data` is the entity's current full object (same shape
+  as the corresponding GET endpoint; photo data is metadata only —
+  fetch bytes via `GET /photos/{id}`).
+- Changes in a page are coalesced to the latest change per entity.
+- `action:"delete"` is a tombstone: remove the entity from the
+  local cache. An entity that became private to another household
+  member is delivered to you as a delete tombstone, so cached
+  copies are evicted. Snapshot/delta content is always scoped to
+  the presenting token's visibility.
+- `reset_required:true` with `mode:"snapshot"` means the cursor
+  was too old (change log pruned: tombstones kept 180 days /
+  100k rows), from the future, or crossed an import: discard the
+  local cache and store the snapshot + `next_cursor`.
+- When already at the head cursor, send the previous response's
+  `ETag` as `If-None-Match` to get `304` with no body.
+- A malformed cursor is 400 `validation`.
+
+## Automatic backups and backup status
+
+While serving, automatic backups run every 24h by default
+(`--backup-interval`/`AGENTIC_BACKUP_INTERVAL`, a duration or
+`off`; `--backup-dir`/`AGENTIC_BACKUP_DIR`, default
+`<data-dir>/backups`; `--backup-retain`/`AGENTIC_BACKUP_RETAIN`,
+default 7). Each `agentic-auto-<timestamp>.tar.gz` backup is
+restore-tested immediately (extracted to staging and put through
+full restore validation), the newest backup is re-tested weekly,
+and only automatic-pattern files are pruned. `agentic
+verify-backup <path>` runs the same restore test manually.
+
+```
+GET /backup-status → 200 {
+  "last_backup_at": "..."|null, "last_restore_test_at": "..."|null,
+  "last_export_at": "..."|null,
+  "backup_due": false, "restore_test_due": false,
+  "export_reminder_due": true,
+  "backup_interval_hours": 24, "export_reminder_days": 30,
+  "last_backup_error": null, "last_restore_test_error": null,
+  "last_backup_path": "/path/..."   // admin only
+}
+```
+
+`export_reminder_due` turns true when no export has been recorded
+for `--export-reminder-days` (default 30); clients should surface
+it as a reminder to export a copy in addition to backups.
+
+## Read-only web UI
+
+`GET /` redirects to `/ui`. Sign in at `/ui/login` with any token
+(admin or household); the server sets an HttpOnly, SameSite=Strict
+session cookie (12h, hash stored server-side, dropped on logout /
+token rotation / user deletion). Pages: `/ui` (search + item grid),
+`/ui/items/{id}`, `/ui/loans`, `/ui/stats`, `/ui/photos/{id}`.
+The UI is strictly read-only and enforces the same visibility
+rules as the API for the signed-in principal. Failed logins share
+the API auth rate limiter.
