@@ -62,12 +62,69 @@ public enum AgenticDate {
             return calendar.date(from: components)
         }
         guard isStrictTimestamp(trimmed) else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: trimmed) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: trimmed)
+        return timestampDate(trimmed)
+    }
+
+    /// Date for a string `isStrictTimestamp` has already validated,
+    /// computed from its fields rather than via
+    /// `ISO8601DateFormatter`: the formatter rejects some shapes the
+    /// validator (and RFC 3339 / the Go server) accept — offsets
+    /// without a colon (`-0530`, `+05`), lowercase `t`/`z`, and
+    /// fractional seconds beyond millisecond precision
+    /// (RFC3339Nano emits up to nine digits) — which made `parse`
+    /// return nil for valid server timestamps.
+    static func timestampDate(_ text: String) -> Date? {
+        let chars = Array(text)
+        guard let fields = plainDateFields(String(chars[0..<10])) else {
+            return nil
+        }
+        func digits(_ range: Range<Int>) -> Int {
+            range.reduce(0) { $0 * 10 + (chars[$1].wholeNumberValue ?? 0) }
+        }
+        var index = 19
+        var fraction = 0.0
+        if index < chars.count, chars[index] == "." {
+            index += 1
+            var numerator = 0
+            var scale = 1.0
+            // Nanosecond precision is plenty; further digits are
+            // validated but cannot move the instant.
+            while index < chars.count, chars[index].isASCII,
+                  let digit = chars[index].wholeNumberValue {
+                if scale < 1_000_000_000 {
+                    numerator = numerator * 10 + digit
+                    scale *= 10
+                }
+                index += 1
+            }
+            fraction = Double(numerator) / scale
+        }
+        var offsetSeconds = 0
+        if index < chars.count, chars[index] == "+" || chars[index] == "-" {
+            let sign = chars[index] == "-" ? -1 : 1
+            let offsetDigits = chars[(index + 1)...]
+                .filter { $0 != ":" }
+                .compactMap(\.wholeNumberValue)
+            let offsetHour = offsetDigits.count >= 2
+                ? offsetDigits[0] * 10 + offsetDigits[1] : 0
+            let offsetMinute = offsetDigits.count == 4
+                ? offsetDigits[2] * 10 + offsetDigits[3] : 0
+            offsetSeconds = sign * (offsetHour * 3600 + offsetMinute * 60)
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone.gmt
+        var components = DateComponents()
+        components.year = fields.year
+        components.month = fields.month
+        components.day = fields.day
+        components.hour = digits(11..<13)
+        components.minute = digits(14..<16)
+        components.second = digits(17..<19)
+        guard let wallClockAsUTC = calendar.date(from: components) else {
+            return nil
+        }
+        return wallClockAsUTC.addingTimeInterval(
+            fraction - Double(offsetSeconds))
     }
 
     /// Structural RFC 3339 check: valid plain date, `T`, hh:mm:ss
@@ -185,10 +242,14 @@ public enum Money {
     /// Decimal, never Double (which cannot represent large cent
     /// values) and never `abs` (which traps on Int64.min).
     public static func format(cents: Int64) -> String {
-        let magnitude = NSDecimalNumber(value: cents.magnitude).decimalValue
-        let amount = Decimal(sign: cents < 0 ? .minus : .plus,
-                             exponent: -2, significand: magnitude)
-        return format(amount: NSDecimalNumber(decimal: amount))
+        // mantissa/exponent form: `NSDecimalNumber(value:)` has no
+        // UInt64 overload (only Int/UInt/Double/Bool), so passing
+        // `cents.magnitude` (UInt64) does not compile, and routing
+        // through UInt/Double would lose exactness at the extremes.
+        let amount = NSDecimalNumber(mantissa: cents.magnitude,
+                                     exponent: -2,
+                                     isNegative: cents < 0)
+        return format(amount: amount)
     }
 
     public static func format(cents: Double) -> String {

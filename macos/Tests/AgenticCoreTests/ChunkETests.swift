@@ -174,6 +174,17 @@ final class DateEdgeCaseTests: XCTestCase {
         XCTAssertNotNil(AgenticDate.parse("2026-12-15T22:00:00.123456Z"))
         XCTAssertNotNil(AgenticDate.parse("2026-12-15T22:00:00+01:00"))
         XCTAssertNotNil(AgenticDate.parse("2026-12-15T22:00:00-0530"))
+        // Shapes ISO8601DateFormatter rejects but the validator and
+        // RFC 3339 accept: hour-only offset, lowercase t/z, and
+        // nanosecond fractional seconds (Go RFC3339Nano).
+        XCTAssertNotNil(AgenticDate.parse("2026-12-15T22:00:00+05"))
+        XCTAssertNotNil(AgenticDate.parse("2026-12-15t22:00:00z"))
+        XCTAssertNotNil(AgenticDate.parse("2026-12-15T22:00:00.123456789Z"))
+        // The same instant in different offsets parses equally.
+        XCTAssertEqual(AgenticDate.parse("2026-12-15T22:00:00Z"),
+                       AgenticDate.parse("2026-12-15T23:00:00+01:00"))
+        XCTAssertEqual(AgenticDate.parse("2026-12-15T22:00:00Z"),
+                       AgenticDate.parse("2026-12-15T16:30:00-0530"))
         XCTAssertNil(AgenticDate.parse("2026-02-30T22:00:00Z"))
         XCTAssertNil(AgenticDate.parse("2026-12-15T24:00:00Z"))
         XCTAssertNil(AgenticDate.parse("2026-12-15T22:60:00Z"))

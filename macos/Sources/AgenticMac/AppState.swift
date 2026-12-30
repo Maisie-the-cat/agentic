@@ -384,9 +384,11 @@ final class AppState: ObservableObject {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetCount(source) > 0 else { return nil }
         if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
-            as? [CFString: Any],
-           let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-           let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue {
+            as? [String: Any],
+           let width = (properties[kCGImagePropertyPixelWidth as String]
+                        as? NSNumber)?.intValue,
+           let height = (properties[kCGImagePropertyPixelHeight as String]
+                         as? NSNumber)?.intValue {
             guard width > 0, height > 0, width <= 20_000, height <= 20_000,
                   Int64(width) * Int64(height) <= 60_000_000 else { return nil }
         }
