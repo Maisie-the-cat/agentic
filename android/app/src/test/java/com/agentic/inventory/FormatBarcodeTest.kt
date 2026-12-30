@@ -35,6 +35,10 @@ class FormatTest {
         assertEquals(129900L, Format.parsePriceToCents("1,299"))
         assertNull(Format.parsePriceToCents("12.999"))
         assertNull(Format.parsePriceToCents("1.2.3"))
+        // European grouping and bare decimal forms.
+        assertEquals(129999L, Format.parsePriceToCents("1.299,99"))
+        assertEquals(99L, Format.parsePriceToCents(".99"))
+        assertEquals(1200L, Format.parsePriceToCents("12."))
     }
 
     @Test

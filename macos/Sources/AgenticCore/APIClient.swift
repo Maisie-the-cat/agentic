@@ -325,6 +325,46 @@ public final class APIClient {
         return try validatedList(response.users, limit: APILimits.referenceListCount)
     }
 
+    private func householdInput(name: String, role: String,
+                                revoked: Bool? = nil) throws -> HouseholdUserInput {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 200,
+              role == "member" || role == "readonly" else {
+            throw APIError.http(status: 400, code: "validation",
+                                message: "Enter a household user name and a member/readonly role.")
+        }
+        return HouseholdUserInput(name: trimmed, role: role, revoked: revoked)
+    }
+
+    public func createHouseholdUser(name: String, role: String,
+                                    idempotencyKey: String = UUID().uuidString) async throws -> HouseholdUser {
+        try await send("household/users", method: "POST",
+                       body: try householdInput(name: name, role: role),
+                       idempotencyKey: idempotencyKey)
+    }
+
+    public func updateHouseholdUser(id: Int64, name: String, role: String,
+                                    revoked: Bool) async throws -> HouseholdUser {
+        try await send("household/users/\(id)", method: "PUT",
+                       body: try householdInput(name: name, role: role,
+                                                revoked: revoked))
+    }
+
+    public func rotateHouseholdToken(id: Int64) async throws -> HouseholdTokenResponse {
+        let (data, _) = try await perform(
+            try request(path: "household/users/\(id)/token", method: "POST"))
+        let response: HouseholdTokenResponse = try decode(data)
+        guard !response.token.isEmpty else {
+            throw APIError.decoding("server did not return a new token")
+        }
+        return response
+    }
+
+    public func deleteHouseholdUser(id: Int64) async throws {
+        try await sendNoContent("household/users/\(id)", method: "DELETE",
+                                body: Optional<String>.none)
+    }
+
     // MARK: - Items
 
     public struct ItemQuery {
@@ -364,6 +404,9 @@ public final class APIClient {
         let page: ItemPage = try await get("items", query: query.queryItems())
         guard page.items.count <= query.clampedLimit else {
             throw APIError.tooManyResults(limit: query.clampedLimit)
+        }
+        guard page.total <= 10_000_000 else {
+            throw APIError.tooManyResults(limit: 10_000_000)
         }
         return ItemPage(items: try validatedList(page.items, limit: query.clampedLimit),
                         total: page.total)
@@ -529,6 +572,16 @@ public final class APIClient {
             + stats.topCreators.count + stats.addedByMonth.count
         guard bucketCount <= APILimits.statsBucketCount else {
             throw APIError.tooManyResults(limit: APILimits.statsBucketCount)
+        }
+        // Per-list cap too: one list of 200,000 buckets is a
+        // rendering/memory problem even under the total cap, and
+        // silently showing the first 50 would misrepresent it.
+        let lists = [stats.byCategory, stats.byLocation, stats.byTag,
+                     stats.byFormat, stats.byPlatform, stats.byCondition,
+                     stats.byPurchaseYear, stats.topCreators,
+                     stats.addedByMonth]
+        guard lists.allSatisfy({ $0.count <= 20_000 }) else {
+            throw APIError.tooManyResults(limit: 20_000)
         }
         return stats
     }

@@ -33,8 +33,10 @@ class _Job:
 
 class JobRunner:
     def __init__(self, max_workers=4, max_pending=128):
-        self.max_workers = max(1, max_workers)
-        self.max_pending = max(1, max_pending)
+        # Clamp both ends: a caller passing an absurd cap must not
+        # turn this back into thread-per-job / unbounded queue.
+        self.max_workers = min(32, max(1, max_workers))
+        self.max_pending = min(4096, max(1, max_pending))
         self._cond = threading.Condition()
         self._queue = collections.deque()
         self._latest = {}          # key -> token of newest submission
@@ -53,9 +55,15 @@ class JobRunner:
         with self._cond:
             if self._closed:
                 return None
-            replaces = key is not None and any(
-                job.key == key for job in self._queue)
-            if len(self._queue) >= self.max_pending and not replaces:
+            if key is not None:
+                # Drop superseded queued jobs now instead of leaving
+                # them occupying queue slots until a worker pops
+                # them: hammering a keyed search could otherwise fill
+                # the whole queue with dead jobs and starve real
+                # work. Their callbacks never fire (unchanged).
+                self._queue = collections.deque(
+                    job for job in self._queue if job.key != key)
+            if len(self._queue) >= self.max_pending:
                 return None
             self._token += 1
             token = self._token
@@ -73,6 +81,20 @@ class JobRunner:
         with self._cond:
             return self._latest.get(key) == token
 
+    def forget(self, key, token):
+        """Drop the latest-token record for key if it is token's.
+
+        Callers with per-entity keys (photo:<id>) would otherwise
+        grow _latest for the whole session. Call after the result
+        has been delivered/dropped; a newer submission for the same
+        key is left alone.
+        """
+        if key is None:
+            return
+        with self._cond:
+            if self._latest.get(key) == token:
+                del self._latest[key]
+
     def pending(self):
         with self._cond:
             return len(self._queue)
@@ -81,6 +103,7 @@ class JobRunner:
         with self._cond:
             self._closed = True
             self._queue.clear()
+            self._latest.clear()
             self._cond.notify_all()
 
     def _worker(self):

@@ -226,6 +226,20 @@ final class AppState: ObservableObject {
 
     private func resetSessionState() {
         dataVersion += 1
+        // Cancel coalesced fetches too, and clear their pending
+        // flags: otherwise a new session's refresh waits on (or is
+        // swallowed by) the previous server's in-flight fetch, and
+        // a stale connection error banners the new session.
+        referenceRefreshTask?.cancel()
+        referenceRefreshTask = nil
+        referenceRefreshPending = false
+        backupRefreshTask?.cancel()
+        backupRefreshTask = nil
+        backupRefreshPending = false
+        statsTask?.cancel()
+        statsTask = nil
+        statsTaskKey = nil
+        connectionError = nil
         client?.cancelAllRequests()
         client = nil
         me = nil

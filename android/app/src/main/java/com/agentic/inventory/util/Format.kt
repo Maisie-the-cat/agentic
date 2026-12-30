@@ -39,6 +39,9 @@ object Format {
         var cleaned = text.trim().replace(Regex("[^0-9.,\\-]"), "")
         if (cleaned.isEmpty() || cleaned.startsWith("-")) return null
         cleaned = when {
+            // European grouping: 1.299,99 (dot thousands, comma decimal).
+            Regex("^\\d{1,3}(\\.\\d{3})+,\\d{1,2}$").matches(cleaned) ->
+                cleaned.replace(".", "").replace(",", ".")
             cleaned.contains('.') -> cleaned.replace(",", "")
             Regex("^\\d{1,3}(,\\d{3})+$").matches(cleaned) ->
                 cleaned.replace(",", "")
@@ -46,6 +49,9 @@ object Format {
                 cleaned.replace(",", ".")
             else -> cleaned
         }
+        // ".99" and "12." are plainly meant as amounts.
+        if (cleaned.startsWith(".")) cleaned = "0$cleaned"
+        if (cleaned.endsWith(".")) cleaned = cleaned.dropLast(1)
         if (!Regex("^\\d+(\\.\\d{1,2})?$").matches(cleaned)) return null
         return runCatching {
             BigDecimal(cleaned).movePointRight(2).longValueExact()
@@ -76,6 +82,11 @@ object Format {
         }
         runCatching {
             return Instant.parse(iso).atZone(ZoneId.systemDefault())
+                .toLocalDate().format(formatter)
+        }
+        // Offset-less date-time: its calendar date as written.
+        runCatching {
+            return java.time.LocalDateTime.parse(iso)
                 .toLocalDate().format(formatter)
         }
         return iso

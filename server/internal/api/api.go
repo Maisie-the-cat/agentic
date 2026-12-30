@@ -85,6 +85,19 @@ type Server struct {
 	importSem chan struct{}
 	uploadSem chan struct{}
 	syncSem   chan struct{}
+	// MaxPhotoTotalBytes caps total stored photo bytes (0 = default).
+	MaxPhotoTotalBytes int64
+}
+
+const defaultMaxPhotoTotalBytes = 10 << 30 // 10 GiB
+
+type heavyHeldKey struct{}
+
+// withHeavyHeld marks ctx as already holding admission for kind, so a
+// handler reached through the idempotency middleware (which acquires
+// admission before buffering the request body) does not acquire twice.
+func withHeavyHeld(ctx context.Context, kind string) context.Context {
+	return context.WithValue(ctx, heavyHeldKey{}, kind)
 }
 
 // acquireHeavy bounds concurrent pool-occupying operations so a
@@ -95,6 +108,9 @@ type Server struct {
 // Returns a release func, or nil if admission was refused (the
 // error response has already been written).
 func (s *Server) acquireHeavy(ctx context.Context, w http.ResponseWriter, kind string) func() {
+	if held, _ := ctx.Value(heavyHeldKey{}).(string); held == kind && kind != "" {
+		return func() {}
+	}
 	s.mu.Lock()
 	if s.exportSem == nil {
 		s.exportSem = make(chan struct{}, 1)
@@ -110,8 +126,14 @@ func (s *Server) acquireHeavy(ctx context.Context, w http.ResponseWriter, kind s
 		sem = s.importSem
 	case "sync":
 		sem = s.syncSem
-	default:
+	case "upload":
 		sem = s.uploadSem
+	default:
+		// Unknown kind is a programming error; fail closed rather
+		// than silently sharing the upload semaphore.
+		s.mu.Unlock()
+		writeErr(w, http.StatusInternalServerError, "internal", "internal server error")
+		return nil
 	}
 	s.mu.Unlock()
 	timer := time.NewTimer(15 * time.Second)
@@ -754,6 +776,24 @@ func pathID(r *http.Request) (int64, bool) {
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
 
+// parseDateFlex parses YYYY-MM-DD or RFC3339 (any offset).
+func parseDateFlex(s string) (time.Time, bool) {
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t, true
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	return t, err == nil
+}
+
+// normalizeTimestamp rewrites an RFC3339 timestamp to UTC so stored
+// values sort/compare as strings; date-only values pass through.
+func normalizeTimestamp(s string) string {
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	return s
+}
+
 func validDate(s string) bool {
 	if s == "" {
 		return true
@@ -817,6 +857,9 @@ func validateItem(in *models.ItemInput) string {
 	}
 	if !validDate(in.PurchaseDate) {
 		return "purchase_date must be YYYY-MM-DD or RFC3339"
+	}
+	if t, err := time.Parse(time.RFC3339, in.PurchaseDate); err == nil {
+		in.PurchaseDate = t.UTC().Format("2006-01-02")
 	}
 	if len(in.Tags) > 50 {
 		return "at most 50 tags"
@@ -1236,7 +1279,7 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "total": total})
+	writeJSON(w, 200, map[string]any{"items": items, "total": total, "limit": limit, "offset": offset})
 }
 
 // checkRefs verifies category/location exist; returns error message
@@ -1631,6 +1674,33 @@ func (s *Server) createItem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, it)
 }
 
+// itemETag is scoped to the principal: the representation differs
+// per principal (private-location redaction, visibility fields), so
+// an ETag minted for one member must never validate another's copy.
+// Format "u<principalID>-<updated_at>" keeps If-Match parseable.
+func itemETag(p principal, updatedAt string) string {
+	return fmt.Sprintf(`"u%d-%s"`, p.ID, updatedAt)
+}
+
+// parseItemIfMatch extracts the expected updated_at from an If-Match
+// value minted by itemETag for this principal, or a legacy bare
+// updated_at. A value scoped to another principal never matches.
+func parseItemIfMatch(p principal, v string) string {
+	v = strings.Trim(strings.TrimSpace(v), `"`)
+	prefix := fmt.Sprintf("u%d-", p.ID)
+	if strings.HasPrefix(v, prefix) {
+		return strings.TrimPrefix(v, prefix)
+	}
+	if strings.HasPrefix(v, "u") {
+		if i := strings.Index(v, "-"); i > 1 {
+			if _, err := strconv.ParseInt(v[1:i], 10, 64); err == nil {
+				return "\x00other-principal"
+			}
+		}
+	}
+	return v
+}
+
 func (s *Server) getItemHandler(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -1651,9 +1721,9 @@ func (s *Server) getItemHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	etag := `"` + it.UpdatedAt + `"`
+	etag := itemETag(principalFrom(r.Context()), it.UpdatedAt)
 	w.Header().Set("ETag", etag)
-	if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match == etag || match == "*" {
+	if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -1743,7 +1813,7 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 	if in.ExpectedUpdatedAt != nil {
 		expected = strings.TrimSpace(*in.ExpectedUpdatedAt)
 	}
-	if ifMatch := strings.Trim(strings.TrimSpace(r.Header.Get("If-Match")), `"`); ifMatch != "" && ifMatch != "*" {
+	if ifMatch := parseItemIfMatch(principalFrom(ctx), r.Header.Get("If-Match")); ifMatch != "" && ifMatch != "*" {
 		if expected != "" && expected != ifMatch {
 			writeErr(w, 400, "validation", "expected_updated_at and If-Match disagree")
 			return
@@ -1753,6 +1823,45 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 	if expected != "" && expected != prevUpdated {
 		writeErr(w, 409, "conflict", "item was modified since "+expected+"; current updated_at is "+prevUpdated+"; reload and retry")
 		return
+	}
+	// No-op PUT: identical fields/tags/visibility must not move
+	// updated_at (ETag) or emit sync churn on every save.
+	if cur, err := s.fetchItem(ctx, tx, id); err == nil {
+		samePtr := func(a, b *int64) bool {
+			return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
+		}
+		var curLoc *int64
+		if prevLocation.Valid {
+			curLoc = &prevLocation.Int64
+		}
+		curTags := map[string]bool{}
+		for _, t := range cur.Tags {
+			curTags[db.FoldName(t)] = true
+		}
+		wantTags := map[string]bool{}
+		for _, t := range in.Tags {
+			wantTags[db.FoldName(strings.TrimSpace(t))] = true
+		}
+		sameTags := len(curTags) == len(wantTags)
+		for t := range wantTags {
+			if !curTags[t] {
+				sameTags = false
+			}
+		}
+		sameRating := (cur.Rating == nil && in.Rating == nil) ||
+			(cur.Rating != nil && in.Rating != nil && *cur.Rating == *in.Rating)
+		if cur.Title == in.Title && cur.Creator == in.Creator &&
+			samePtr(cur.CategoryID, in.CategoryID) && cur.Format == in.Format &&
+			cur.Platform == in.Platform && cur.Condition == in.Condition &&
+			samePtr(curLoc, in.LocationID) && cur.Barcode == in.Barcode &&
+			cur.ISBN == in.ISBN && samePtr(cur.PurchasePriceCents, in.PurchasePriceCents) &&
+			cur.PurchaseDate == in.PurchaseDate && cur.PurchaseSource == in.PurchaseSource &&
+			cur.Notes == in.Notes && sameRating && sameTags &&
+			curVis == vis && samePtr(curOwner, owner) {
+			w.Header().Set("ETag", itemETag(principalFrom(ctx), cur.UpdatedAt))
+			writeJSON(w, 200, cur)
+			return
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE items SET title=?,creator=?,category_id=?,format=?,platform=?,
 		condition=?,location_id=?,barcode=?,isbn=?,purchase_price_cents=?,purchase_date=?,
@@ -1785,7 +1894,7 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	w.Header().Set("ETag", `"`+it.UpdatedAt+`"`)
+	w.Header().Set("ETag", itemETag(principalFrom(ctx), it.UpdatedAt))
 	writeJSON(w, 200, it)
 }
 
@@ -1919,7 +2028,7 @@ func (s *Server) listCategories(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.DB.QueryContext(r.Context(), `SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at FROM categories WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
 		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
 			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
-				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) ORDER BY categories.name_fold LIMIT 100000`, principalFrom(r.Context()).visibleArgs()...)
+				AND v.visibility<>'shared' AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?)))) ORDER BY categories.name_fold LIMIT 100001`, principalFrom(r.Context()).visibleArgs()...)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -1938,6 +2047,10 @@ func (s *Server) listCategories(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	if len(out) > 100000 {
+		out = out[:100000]
+		w.Header().Set("X-Agentic-Truncated", "true")
+	}
 	writeJSON(w, 200, out)
 }
 
@@ -1948,6 +2061,15 @@ func (s *Server) createCategory(w http.ResponseWriter, r *http.Request) {
 	}
 	if msg := validateNameIconColor(&in); msg != "" {
 		writeErr(w, 400, "validation", msg)
+		return
+	}
+	var catCount int
+	if err := s.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM categories`).Scan(&catCount); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if catCount >= maxImportRows {
+		writeErr(w, http.StatusInsufficientStorage, "quota_exceeded", "category limit reached")
 		return
 	}
 	ts := now()
@@ -1985,6 +2107,22 @@ func (s *Server) updateCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	var curCat models.Category
+	err = tx.QueryRowContext(r.Context(), `SELECT id,name,icon,color,created_at FROM categories WHERE id=?`, id).
+		Scan(&curCat.ID, &curCat.Name, &curCat.Icon, &curCat.Color, &curCat.CreatedAt)
+	if err == sql.ErrNoRows {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if curCat.Name == in.Name && curCat.Icon == in.Icon && curCat.Color == in.Color {
+		// No-op PUT: no UPDATE, no item touches, no sync churn.
+		writeJSON(w, 200, curCat)
+		return
+	}
 	res, err := tx.ExecContext(r.Context(), `UPDATE categories SET name=?,name_fold=?,icon=?,color=? WHERE id=?`, in.Name, db.FoldName(in.Name), in.Icon, in.Color, id)
 	if err != nil {
 		if isUniqueErr(err) {
@@ -1998,9 +2136,13 @@ func (s *Server) updateCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
-	if err := touchItemsWhere(r.Context(), tx, touchByCategory, id); err != nil {
-		s.fail(w, err)
-		return
+	// Items embed only the category name; icon/color changes do
+	// not move item ETags or emit per-item sync changes.
+	if curCat.Name != in.Name {
+		if err := touchItemsWhere(r.Context(), tx, touchByCategory, id); err != nil {
+			s.fail(w, err)
+			return
+		}
 	}
 	var c models.Category
 	err = tx.QueryRowContext(r.Context(), `SELECT id,name,icon,color,created_at FROM categories WHERE id=?`, id).
@@ -2060,11 +2202,10 @@ func (s *Server) deleteCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "conflict", fmt.Sprintf("category is used by %d item(s); retry with ?force=true to clear it on those items", inUse))
 		return
 	}
-	if err := touchItemsWhere(r.Context(), tx, touchByCategory, id); err != nil {
-		s.fail(w, err)
-		return
-	}
-	if _, err := tx.ExecContext(r.Context(), `UPDATE items SET category_id=NULL WHERE category_id=?`, id); err != nil {
+	// Clear + touch in one UPDATE: one sync change per item, not two.
+	if _, err := tx.ExecContext(r.Context(), `UPDATE items SET category_id=NULL,
+		updated_at=CASE WHEN updated_at >= ? THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?) ELSE ? END
+		WHERE category_id=?`, now(), now(), now(), id); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -2146,8 +2287,8 @@ func (s *Server) listLocations(w http.ResponseWriter, r *http.Request) {
 		COALESCE(lv.visibility,'shared'),lv.owner_id FROM locations
 		LEFT JOIN location_visibility lv ON lv.location_id=locations.id
 		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM location_visibility v
-		WHERE v.location_id=locations.id AND v.visibility='private'
-		AND (v.owner_id IS NULL OR v.owner_id<>?))) ORDER BY locations.name COLLATE NOCASE LIMIT 100000`, p.visibleArgs()...)
+		WHERE v.location_id=locations.id AND v.visibility<>'shared'
+		AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?))) ORDER BY locations.name COLLATE NOCASE LIMIT 100001`, p.visibleArgs()...)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -2174,6 +2315,10 @@ func (s *Server) listLocations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows.Close()
+	if len(out) > 100000 {
+		out = out[:100000]
+		w.Header().Set("X-Agentic-Truncated", "true")
+	}
 	// Redact parent_id pointing at a location this principal cannot
 	// see (shared child under another member's private parent).
 	if !p.Admin {
@@ -2228,6 +2373,15 @@ func (s *Server) createLocation(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if !ok {
 		writeErr(w, 400, "validation", "owner_id does not exist")
+		return
+	}
+	var locCount int
+	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM locations`).Scan(&locCount); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if locCount >= maxImportRows {
+		writeErr(w, http.StatusInsufficientStorage, "quota_exceeded", "location limit reached")
 		return
 	}
 	res, err := tx.ExecContext(r.Context(), `INSERT INTO locations(name,parent_id,notes) VALUES(?,?,?)`,
@@ -2304,7 +2458,8 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 	// current parent this principal cannot see when the request
 	// sends null (only admin/the parent's owner can clear it).
 	var curParent sql.NullInt64
-	if err := tx.QueryRowContext(r.Context(), `SELECT parent_id FROM locations WHERE id=?`, id).Scan(&curParent); err != nil {
+	var curLocName, curLocNotes string
+	if err := tx.QueryRowContext(r.Context(), `SELECT parent_id,name,notes FROM locations WHERE id=?`, id).Scan(&curParent, &curLocName, &curLocNotes); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -2327,6 +2482,18 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	sameParent := (curParent.Valid && in.ParentID != nil && curParent.Int64 == *in.ParentID) ||
+		(!curParent.Valid && in.ParentID == nil)
+	sameOwner := (curOwner == nil && owner == nil) ||
+		(curOwner != nil && owner != nil && *curOwner == *owner)
+	if curLocName == in.Name && curLocNotes == in.Notes && sameParent && curVis == vis && sameOwner {
+		respParent := in.ParentID
+		if preserveParent {
+			respParent = nil
+		}
+		writeJSON(w, 200, models.Location{ID: id, Name: in.Name, ParentID: respParent, Notes: in.Notes, Visibility: vis, OwnerID: owner})
+		return
+	}
 	res, err := tx.ExecContext(r.Context(), `UPDATE locations SET name=?,parent_id=?,notes=? WHERE id=?`,
 		in.Name, nullableInt(in.ParentID), in.Notes, id)
 	if err != nil {
@@ -2341,9 +2508,12 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	if err := touchItemsWhere(r.Context(), tx, touchByLocation, id); err != nil {
-		s.fail(w, err)
-		return
+	// Items embed only the location name.
+	if curLocName != in.Name {
+		if err := touchItemsWhere(r.Context(), tx, touchByLocation, id); err != nil {
+			s.fail(w, err)
+			return
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		s.fail(w, err)
@@ -2402,11 +2572,9 @@ func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "forbidden", "only the admin may force-delete a location that is in use")
 		return
 	}
-	if err := touchItemsWhere(r.Context(), tx, touchByLocation, id); err != nil {
-		s.fail(w, err)
-		return
-	}
-	if _, err := tx.ExecContext(r.Context(), `UPDATE items SET location_id=NULL WHERE location_id=?`, id); err != nil {
+	if _, err := tx.ExecContext(r.Context(), `UPDATE items SET location_id=NULL,
+		updated_at=CASE WHEN updated_at >= ? THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?) ELSE ? END
+		WHERE location_id=?`, now(), now(), now(), id); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -2438,14 +2606,14 @@ func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.DB.QueryContext(r.Context(), `SELECT t.id,t.name,COUNT(items.id) FROM tags t
 		LEFT JOIN item_tags it ON it.tag_id=t.id
 		LEFT JOIN items ON items.id=it.item_id AND (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
-		WHERE v.item_id=items.id AND v.visibility='private'
-		AND (v.owner_id IS NULL OR v.owner_id<>?)))
+		WHERE v.item_id=items.id AND v.visibility<>'shared'
+		AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?)))
 		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_tags it2 WHERE it2.tag_id=t.id)
 		OR EXISTS (SELECT 1 FROM item_tags it2 JOIN items ON items.id=it2.item_id
 			WHERE it2.tag_id=t.id
 			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
-				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?))))
-		GROUP BY t.id ORDER BY t.name_fold LIMIT 100000`, append(p.visibleArgs(), p.visibleArgs()...)...)
+				AND v.visibility<>'shared' AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?))))
+		GROUP BY t.id ORDER BY t.name_fold LIMIT 100001`, append(p.visibleArgs(), p.visibleArgs()...)...)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -2463,6 +2631,10 @@ func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
 	if err := rows.Err(); err != nil {
 		s.fail(w, err)
 		return
+	}
+	if len(out) > 100000 {
+		out = out[:100000]
+		w.Header().Set("X-Agentic-Truncated", "true")
 	}
 	writeJSON(w, 200, out)
 }
@@ -2485,6 +2657,16 @@ func (s *Server) createTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	var tagCount, tagExists int
+	if err := tx.QueryRowContext(r.Context(), `SELECT (SELECT COUNT(*) FROM tags),
+		(SELECT COUNT(*) FROM tags WHERE name_fold=?)`, db.FoldName(in.Name)).Scan(&tagCount, &tagExists); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if tagExists == 0 && tagCount >= maxImportRows {
+		writeErr(w, http.StatusInsufficientStorage, "quota_exceeded", "tag limit reached")
+		return
+	}
 	res, err := tx.ExecContext(r.Context(), `INSERT INTO tags(name,name_fold) VALUES(?,?) ON CONFLICT(name_fold) DO NOTHING`, in.Name, db.FoldName(in.Name))
 	if err != nil {
 		s.fail(w, err)
@@ -2494,8 +2676,8 @@ func (s *Server) createTag(w http.ResponseWriter, r *http.Request) {
 	if err := tx.QueryRowContext(r.Context(), `SELECT t.id,t.name,COUNT(items.id) FROM tags t
 		LEFT JOIN item_tags it ON it.tag_id=t.id
 		LEFT JOIN items ON items.id=it.item_id AND (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
-		WHERE v.item_id=items.id AND v.visibility='private'
-		AND (v.owner_id IS NULL OR v.owner_id<>?)))
+		WHERE v.item_id=items.id AND v.visibility<>'shared'
+		AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?)))
 		WHERE t.name_fold=? GROUP BY t.id`,
 		append(principalFrom(r.Context()).visibleArgs(), db.FoldName(in.Name))...).Scan(&t.ID, &t.Name, &t.Count); err != nil {
 		s.fail(w, err)
@@ -3145,7 +3327,8 @@ func sanitizeWebP(data []byte) ([]byte, error) {
 	var chunks bytes.Buffer
 	pos := 12
 	first := true
-	seenImage, seenAnim, seenANMF := false, false, false
+	seenImage, seenAnim, seenANMF, seenVP8X, seenALPH := false, false, false, false, false
+	var vp8xFlags byte
 	frames := 0
 	for pos < end {
 		if pos+8 > end {
@@ -3186,15 +3369,30 @@ func sanitizeWebP(data []byte) ([]byte, error) {
 			seenImage = true
 			emit(data[pos : pos+8+size])
 		case "VP8X":
-			if size < 10 {
-				return nil, fmt.Errorf("truncated WebP VP8X")
+			// Exactly one VP8X, first, exactly 10 bytes: a second
+			// VP8X later in the file previously went unchecked, so
+			// its (huge) canvas could bypass the dimension guard
+			// for decoders that honour the later header.
+			if seenVP8X || pos != 12 {
+				return nil, fmt.Errorf("WebP has a misplaced or duplicate VP8X chunk")
 			}
+			if size != 10 {
+				return nil, fmt.Errorf("malformed WebP VP8X")
+			}
+			seenVP8X = true
+			vp8xFlags = payload[0]
 			chunk := make([]byte, 8+size)
 			copy(chunk, data[pos:pos+8+size])
 			// Clear ICC/EXIF/XMP flags: those chunks are stripped.
 			chunk[8] &^= 0x20 | 0x08 | 0x04
 			emit(chunk)
 		case "ANIM":
+			if !seenVP8X || vp8xFlags&0x02 == 0 {
+				return nil, fmt.Errorf("WebP ANIM without VP8X animation flag")
+			}
+			if seenAnim {
+				return nil, fmt.Errorf("WebP has multiple ANIM chunks")
+			}
 			if size != 6 {
 				return nil, fmt.Errorf("malformed WebP ANIM")
 			}
@@ -3275,6 +3473,13 @@ func sanitizeWebP(data []byte) ([]byte, error) {
 			chunks.Write(hdr[:])
 			emit(sub.Bytes())
 		case "ALPH":
+			if !seenVP8X || vp8xFlags&0x10 == 0 {
+				return nil, fmt.Errorf("WebP ALPH without VP8X alpha flag")
+			}
+			if seenALPH || seenImage {
+				return nil, fmt.Errorf("WebP has a misplaced or duplicate ALPH chunk")
+			}
+			seenALPH = true
 			emit(data[pos : pos+8+size])
 		default:
 			// EXIF, XMP , ICCP and unknown chunks stripped.
@@ -3283,6 +3488,12 @@ func sanitizeWebP(data []byte) ([]byte, error) {
 	}
 	if first || (!seenImage && !seenANMF) {
 		return nil, fmt.Errorf("WebP has no image chunk")
+	}
+	if seenVP8X && vp8xFlags&0x02 != 0 && !seenANMF {
+		return nil, fmt.Errorf("WebP animation flag set but no animation frames")
+	}
+	if seenANMF && seenImage {
+		return nil, fmt.Errorf("WebP has both a still image and animation frames")
 	}
 	var out bytes.Buffer
 	out.WriteString("RIFF")
@@ -3295,6 +3506,7 @@ func sanitizeWebP(data []byte) ([]byte, error) {
 }
 
 var errPhotoCap = errors.New("photo cap reached")
+var errPhotoQuota = errors.New("photo storage quota reached")
 
 func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 	release := s.acquireHeavy(r.Context(), w, "upload")
@@ -3420,18 +3632,31 @@ func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		defer tx.Rollback()
-		var itemExists, existing int
-		if err := tx.QueryRowContext(ctx,
-			`SELECT (SELECT COUNT(*) FROM items WHERE id=?),
-			        (SELECT COUNT(*) FROM photos WHERE item_id=?)`,
-			itemID, itemID).Scan(&itemExists, &existing); err != nil {
+		// Re-check visibility inside the insert transaction: the
+		// pre-upload check raced with a concurrent privatisation /
+		// ownership change during the (slow) upload and sanitise.
+		if visible, err := itemVisibleTo(ctx, tx, principalFrom(ctx), itemID); err != nil {
 			return err
-		}
-		if itemExists == 0 {
+		} else if !visible {
 			return errNotFound
+		}
+		var existing int
+		var totalBytes int64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT (SELECT COUNT(*) FROM photos WHERE item_id=?),
+			        COALESCE((SELECT SUM(size) FROM photos),0)`,
+			itemID).Scan(&existing, &totalBytes); err != nil {
+			return err
 		}
 		if existing >= maxPhotosPerItm {
 			return errPhotoCap
+		}
+		quota := s.MaxPhotoTotalBytes
+		if quota <= 0 {
+			quota = defaultMaxPhotoTotalBytes
+		}
+		if totalBytes+int64(len(data)) > quota {
+			return errPhotoQuota
 		}
 		res, err := tx.ExecContext(ctx, `INSERT INTO photos(item_id,filename,mime,size,created_at) VALUES(?,?,?,?,?)`,
 			itemID, filename, mime, len(data), ts)
@@ -3451,6 +3676,8 @@ func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, "not_found", "resource not found")
 		case errors.Is(err, errPhotoCap):
 			writeErr(w, 409, "conflict", fmt.Sprintf("item already has the maximum of %d photos", maxPhotosPerItm))
+		case errors.Is(err, errPhotoQuota):
+			writeErr(w, http.StatusInsufficientStorage, "quota_exceeded", "photo storage quota reached; delete photos or raise the server quota")
 		default:
 			s.fail(w, err)
 		}
@@ -3498,6 +3725,15 @@ func (s *Server) servePhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	if !info.Mode().IsRegular() {
 		writeErr(w, 404, "not_found", "photo file missing on disk")
+		return
+	}
+	// Re-check visibility after opening: the item may have been
+	// made private between the first check and now.
+	if visible, err := itemVisibleTo(r.Context(), s.DB, principalFrom(r.Context()), itemID); err != nil {
+		s.fail(w, err)
+		return
+	} else if !visible {
+		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
 	// Filenames are random and content never changes under a name,
@@ -3826,8 +4062,8 @@ func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.DB.QueryContext(r.Context(), `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
 		loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
 		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
-		WHERE v.item_id=items.id AND v.visibility='private'
-		AND (v.owner_id IS NULL OR v.owner_id<>?)))
+		WHERE v.item_id=items.id AND v.visibility<>'shared'
+		AND (v.visibility<>'private' OR v.owner_id IS NULL OR v.owner_id<>?)))
 		AND (?='' OR (?='true' AND loans.returned_at IS NULL)
 			OR (?='false' AND loans.returned_at IS NOT NULL))
 		ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`, append(fragArgs, active, active, active, limit, offset)...)
@@ -3856,6 +4092,8 @@ func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	w.Header().Set("X-Agentic-Limit", strconv.Itoa(limit))
+	w.Header().Set("X-Agentic-Offset", strconv.Itoa(offset))
 	writeJSON(w, 200, out)
 }
 
@@ -4001,9 +4239,11 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 		wrote, err = s.streamExport(r.Context(), q, w, format)
 		return err
 	})
-	if err == nil && wrote {
-		// Export-reminder bookkeeping (see backup-status). Best
-		// effort: a settings write must not fail a completed export.
+	if err == nil && wrote && format == "json" {
+		// Export-reminder bookkeeping (see backup-status). Only a
+		// JSON export is a restorable copy, so CSV does not clear
+		// the reminder. Best effort: a settings write must not
+		// fail a completed export.
 		_ = db.SetSettingContext(context.WithoutCancel(r.Context()), s.DB, "last_export_at", now())
 	}
 	if err != nil {
@@ -4025,6 +4265,9 @@ func (s *Server) streamExport(ctx context.Context, q querier, w http.ResponseWri
 		}
 	}
 	if format == "csv" {
+		w.Header().Set("X-Agentic-Reimportable", "false")
+		w.Header().Set("X-Agentic-Export-Warning",
+			"CSV export is for spreadsheets and cannot be re-imported; use the JSON export or agentic backup for a restorable copy")
 		rows, err := q.QueryContext(ctx, exportItemsQuery)
 		if err != nil {
 			return false, err
@@ -4084,20 +4327,32 @@ func (s *Server) streamExport(ctx context.Context, q querier, w http.ResponseWri
 	// client can warn before relying on it as a backup.
 	var catN, locN, tagN, itemN, loanN, photoN int
 	var approxBytes int64
+	// Estimate in bytes, not characters: length(text) counts
+	// characters, so a notes field of multibyte runes (or quotes /
+	// backslashes / control characters, which JSON escapes)
+	// previously underestimated the document size and the
+	// reimportable header could claim true for a document over
+	// the 32 MiB import cap. CAST AS BLOB gives UTF-8 bytes;
+	// the replace() terms add an escape allowance per quote,
+	// backslash and newline; per-row constants cover field names,
+	// numbers, nulls and punctuation with headroom. Overestimating
+	// (warning unnecessarily) is the safe direction.
 	if err := q.QueryRowContext(ctx, `SELECT
 		(SELECT COUNT(*) FROM categories), (SELECT COUNT(*) FROM locations),
 		(SELECT COUNT(*) FROM tags), (SELECT COUNT(*) FROM items),
 		(SELECT COUNT(*) FROM loans), (SELECT COUNT(*) FROM photos),
-		COALESCE((SELECT SUM(length(title)+length(creator)+length(format)+
-			length(platform)+length(condition)+length(barcode)+length(isbn)+
-			length(purchase_date)+length(purchase_source)+length(notes)+300)
-			FROM items),0) +
-		COALESCE((SELECT SUM(length(name)+length(icon)+length(color)+120) FROM categories),0) +
-		COALESCE((SELECT SUM(length(name)+length(notes)+120) FROM locations),0) +
-		COALESCE((SELECT SUM(length(name)+80) FROM tags),0) +
-		COALESCE((SELECT SUM(length(borrower)+length(notes)+160) FROM loans),0) +
-		COALESCE((SELECT SUM(length(filename)+length(mime)+160) FROM photos),0) +
-		COALESCE((SELECT SUM(length(t.name)+8) FROM item_tags it JOIN tags t ON t.id=it.tag_id),0)`).Scan(&catN, &locN, &tagN, &itemN, &loanN, &photoN, &approxBytes); err != nil {
+		COALESCE((SELECT SUM(length(CAST(title||creator||format||platform||condition||barcode||isbn||purchase_date||purchase_source||notes||created_at||updated_at AS BLOB))
+			+ (length(notes)-length(replace(notes,'"','')))
+			+ (length(notes)-length(replace(notes,'\','')))
+			+ 5*(length(notes)-length(replace(notes,char(10),'')))
+			+ 600) FROM items),0) +
+		COALESCE((SELECT SUM(length(CAST(name||icon||color||created_at AS BLOB))+200) FROM categories),0) +
+		COALESCE((SELECT SUM(length(CAST(name||notes AS BLOB))+200) FROM locations),0) +
+		COALESCE((SELECT SUM(length(CAST(name AS BLOB))+120) FROM tags),0) +
+		COALESCE((SELECT SUM(length(CAST(borrower||loaned_at||notes AS BLOB))+260) FROM loans),0) +
+		COALESCE((SELECT SUM(length(CAST(filename||mime||created_at AS BLOB))+220) FROM photos),0) +
+		COALESCE((SELECT SUM(length(CAST(t.name AS BLOB))+12) FROM item_tags it JOIN tags t ON t.id=it.tag_id),0) +
+		COALESCE((SELECT SUM(12) FROM photos),0)`).Scan(&catN, &locN, &tagN, &itemN, &loanN, &photoN, &approxBytes); err != nil {
 		return false, err
 	}
 	reimportable := approxBytes <= maxImportBytes &&
@@ -4264,6 +4519,24 @@ func validateImport(doc *ExportDoc) string {
 	if doc.ExportedAt != "" && !validDate(doc.ExportedAt) {
 		return "exported_at is not a valid date"
 	}
+	doc.ExportedAt = normalizeTimestamp(doc.ExportedAt)
+	nowT := time.Now().UTC()
+	// checkTimestamp validates a stored timestamp field: parseable,
+	// not implausibly future, normalised to UTC in place.
+	checkTimestamp := func(kind string, id int64, field string, v *string) string {
+		if *v == "" {
+			return ""
+		}
+		t, ok := parseDateFlex(*v)
+		if !ok {
+			return fmt.Sprintf("%s %d: %s is not a valid date", kind, id, field)
+		}
+		if t.After(nowT.Add(24 * time.Hour)) {
+			return fmt.Sprintf("%s %d: %s is in the future", kind, id, field)
+		}
+		*v = normalizeTimestamp(*v)
+		return ""
+	}
 	const maxRows = maxImportRows
 	for _, c := range []struct {
 		name string
@@ -4314,8 +4587,8 @@ func validateImport(doc *ExportDoc) string {
 			return "duplicate category name " + strconv.Quote(c.Name)
 		}
 		catNames[key] = true
-		if c.CreatedAt != "" && !validDate(c.CreatedAt) {
-			return fmt.Sprintf("category %d: created_at is not a valid date", c.ID)
+		if msg := checkTimestamp("category", c.ID, "created_at", &c.CreatedAt); msg != "" {
+			return msg
 		}
 	}
 
@@ -4388,8 +4661,12 @@ func validateImport(doc *ExportDoc) string {
 		}
 		for i := len(path) - 1; i >= 0; i-- {
 			depth++
-			if depth > 10000 {
-				return fmt.Sprintf("location %d: parent chain too deep", loc.ID)
+			if depth > 100 {
+				// Same bound checkParent enforces for API writes;
+				// import previously allowed 10000-deep hierarchies
+				// that then could not be edited and could overflow
+				// recursive clients.
+				return fmt.Sprintf("location %d: parent chain too deep (max 100)", loc.ID)
 			}
 			depthOf[path[i]] = depth
 			state[path[i]] = done
@@ -4462,11 +4739,14 @@ func validateImport(doc *ExportDoc) string {
 		if it.OwnerID != nil && *it.OwnerID <= 0 {
 			return fmt.Sprintf("item %d: owner_id must be a positive integer", it.ID)
 		}
-		for _, f := range []struct{ name, v string }{
-			{"created_at", it.CreatedAt}, {"updated_at", it.UpdatedAt}} {
-			if f.v != "" && !validDate(f.v) {
-				return fmt.Sprintf("item %d: %s is not a valid date", it.ID, f.name)
-			}
+		if msg := checkTimestamp("item", it.ID, "created_at", &it.CreatedAt); msg != "" {
+			return msg
+		}
+		if msg := checkTimestamp("item", it.ID, "updated_at", &it.UpdatedAt); msg != "" {
+			return msg
+		}
+		if it.CreatedAt != "" && it.UpdatedAt != "" && it.UpdatedAt < it.CreatedAt {
+			return fmt.Sprintf("item %d: updated_at is before created_at", it.ID)
 		}
 	}
 
@@ -4501,12 +4781,19 @@ func validateImport(doc *ExportDoc) string {
 				} else if !validDate(trimmed) {
 					return fmt.Sprintf("loan %d: %s must be YYYY-MM-DD or RFC3339", ln.ID, f.name)
 				} else {
+					trimmed = normalizeTimestamp(trimmed)
 					*f.v = &trimmed
 				}
 			}
 		}
-		if ln.LoanedAt != "" && !validDate(ln.LoanedAt) {
-			return fmt.Sprintf("loan %d: loaned_at must be YYYY-MM-DD or RFC3339", ln.ID)
+		if msg := checkTimestamp("loan", ln.ID, "loaned_at", &ln.LoanedAt); msg != "" {
+			return msg
+		}
+		if ln.ReturnedAt != nil && ln.LoanedAt != "" && *ln.ReturnedAt < ln.LoanedAt {
+			return fmt.Sprintf("loan %d: returned_at is before loaned_at", ln.ID)
+		}
+		if ln.DueAt != nil && ln.LoanedAt != "" && *ln.DueAt < ln.LoanedAt {
+			return fmt.Sprintf("loan %d: due_at is before loaned_at", ln.ID)
 		}
 		if ln.ReturnedAt == nil {
 			if activeByItem[ln.ItemID] {
@@ -4558,8 +4845,8 @@ func validateImport(doc *ExportDoc) string {
 		if ph.Size <= 0 || ph.Size > maxPhotoBytes {
 			return fmt.Sprintf("photo %d: size must be between 1 and %d", ph.ID, maxPhotoBytes)
 		}
-		if ph.CreatedAt != "" && !validDate(ph.CreatedAt) {
-			return fmt.Sprintf("photo %d: created_at is not a valid date", ph.ID)
+		if msg := checkTimestamp("photo", ph.ID, "created_at", &ph.CreatedAt); msg != "" {
+			return msg
 		}
 	}
 	return ""
@@ -4666,9 +4953,11 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		`DELETE FROM loans`, `DELETE FROM item_tags`, `DELETE FROM photos`,
 		`DELETE FROM items`, `DELETE FROM tags`, `DELETE FROM locations`, `DELETE FROM categories`,
 		// Stored idempotency responses may reference replaced
-		// inventory; clear them (the import's own key, if any, is
-		// re-stored by the middleware after this handler returns).
-		`DELETE FROM idempotency_keys`,
+		// inventory; clear completed ones. In-flight claims
+		// (status=0) are preserved: deleting them let a concurrent
+		// duplicate of a still-running create execute a second
+		// time, and deleted this import's own claim.
+		`DELETE FROM idempotency_keys WHERE status <> 0`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			s.fail(w, err)
@@ -4676,6 +4965,36 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ts := now()
+	// Preload household user ids once: importOwner previously ran
+	// one query per location and per item (up to 200k queries).
+	ownerSet := map[int64]bool{}
+	{
+		orows, err := tx.QueryContext(ctx, `SELECT id FROM household_users WHERE revoked_at=''`)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		for orows.Next() {
+			var id int64
+			if err := orows.Scan(&id); err != nil {
+				orows.Close()
+				s.fail(w, err)
+				return
+			}
+			ownerSet[id] = true
+		}
+		orows.Close()
+		if err := orows.Err(); err != nil {
+			s.fail(w, err)
+			return
+		}
+	}
+	mapOwner := func(owner *int64) *int64 {
+		if owner == nil || !ownerSet[*owner] {
+			return nil
+		}
+		return owner
+	}
 	prepare := func(query string) (*sql.Stmt, error) {
 		return tx.PrepareContext(ctx, query)
 	}
@@ -4702,18 +5021,25 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer insertLocation.Close()
+	insertLocVis, err := prepare(`INSERT INTO location_visibility(location_id,owner_id,visibility) VALUES(?,?,?)`)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer insertLocVis.Close()
+	insertItemVis, err := prepare(`INSERT INTO item_visibility(item_id,owner_id,visibility) VALUES(?,?,?)`)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer insertItemVis.Close()
 	for _, loc := range doc.Locations {
 		if _, err := insertLocation.ExecContext(ctx,
 			loc.ID, loc.Name, nullableInt(loc.ParentID), loc.Notes); err != nil {
 			failImport("location", err)
 			return
 		}
-		owner, err := importOwner(ctx, tx, loc.OwnerID)
-		if err != nil {
-			failImport("location owner", err)
-			return
-		}
-		if err := setLocationVisibility(ctx, tx, loc.ID, loc.Visibility, owner); err != nil {
+		if _, err := insertLocVis.ExecContext(ctx, loc.ID, nullableInt(mapOwner(loc.OwnerID)), loc.Visibility); err != nil {
 			failImport("location visibility", err)
 			return
 		}
@@ -4766,12 +5092,7 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 			failImport("item", err)
 			return
 		}
-		owner, err := importOwner(ctx, tx, it.OwnerID)
-		if err != nil {
-			failImport("item owner", err)
-			return
-		}
-		if err := setItemVisibility(ctx, tx, it.ID, it.Visibility, owner); err != nil {
+		if _, err := insertItemVis.ExecContext(ctx, it.ID, nullableInt(mapOwner(it.OwnerID)), it.Visibility); err != nil {
 			failImport("item visibility", err)
 			return
 		}
@@ -4849,24 +5170,6 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		},
 		"note": "photo files are not part of JSON import; existing photo records and files were cleared",
 	})
-}
-
-// importOwner maps an exported owner_id to a household user on this
-// server. Household users are not part of export/import, so an owner
-// that does not exist here becomes null: a private item stays private
-// (admin-only) rather than becoming shared or failing the import.
-func importOwner(ctx context.Context, tx *sql.Tx, owner *int64) (*int64, error) {
-	if owner == nil {
-		return nil, nil
-	}
-	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM household_users WHERE id=? AND revoked_at=''`, *owner).Scan(&n); err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	return owner, nil
 }
 
 // captureFTSTriggers returns the current FTS trigger definitions so

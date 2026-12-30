@@ -45,3 +45,46 @@ DerivedData/
 # Linux / Python
 __pycache__/
 linux/dist/
+
+# Secrets / credentials (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.jks
+id_rsa*
+id_ed25519*
+credentials*.json
+*token*.txt
+config.json
+
+# Local data / exports / release artifacts
+*.sqlite
+*.sqlite3
+*.db-journal
+agentic-*.zip
+agentic-*.deb
+agentic-*.tar.gz
+agentic-*-sbom.cdx.json
+agentic-*-provenance.json
+SHA256SUMS
+dist/
+*.log
+*.orig
+*.rej
+*~
+*.swp
+
+# Python / SwiftPM / Gradle local state
+.venv/
+*.egg-info/
+.coverage
+htmlcov/
+macos/.swiftpm/
+Agentic.app/
+android/.cxx/
+android/.externalNativeBuild/

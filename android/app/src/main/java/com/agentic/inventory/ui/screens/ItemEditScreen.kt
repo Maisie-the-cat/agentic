@@ -230,6 +230,10 @@ fun ItemEditScreen(
                         else -> "jpg"
                     }
                     val file = withContext(Dispatchers.IO) {
+                        // Sweep covers from abandoned earlier edits.
+                        context.cacheDir.listFiles()
+                            ?.filter { it.name.startsWith("isbn-cover-") }
+                            ?.forEach { runCatching { it.delete() } }
                         java.io.File(
                             context.cacheDir,
                             "isbn-cover-${System.currentTimeMillis()}.$ext",
@@ -747,5 +751,16 @@ internal suspend fun readPhoto(
         throw t // never swallow cancellation as a photo error
     } catch (t: Throwable) {
         Result.failure(t)
+    } finally {
+        // Our own cache files (downloaded ISBN covers) are deleted
+        // once read; user-picked content:// photos never are.
+        if (uri.scheme == "file") {
+            val path = uri.path
+            if (path != null &&
+                path.startsWith(context.cacheDir.absolutePath)
+            ) {
+                runCatching { java.io.File(path).delete() }
+            }
+        }
     }
 }

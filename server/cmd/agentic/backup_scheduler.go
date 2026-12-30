@@ -164,17 +164,20 @@ func runAutomaticBackup(conn *sql.DB, dataDir, backupDir string, retain int, log
 	if err := backupInternal(conn, dataDir, dest, true); err != nil {
 		return err
 	}
-	nowStr := time.Now().UTC().Format(time.RFC3339)
-	_ = db.SetSetting(conn, "last_backup_at", nowStr)
-	_ = db.SetSetting(conn, "last_backup_path", dest)
 	log.Info("automatic backup written", "path", dest)
-	// Restore-test every automatic backup immediately: a backup that
-	// cannot be restored is discovered now, not during a disaster.
+	// Restore-test every automatic backup immediately, and only
+	// record success after it passes: previously last_backup_at
+	// was set before verification, so a failed restore test still
+	// suppressed the next backup for a whole interval and
+	// backup-status reported a fresh backup.
 	if err := verifyBackupFile(dest); err != nil {
 		_ = db.SetSetting(conn, "last_restore_test_error", err.Error())
 		return fmt.Errorf("restore test of %s failed: %w", dest, err)
 	}
-	_ = db.SetSetting(conn, "last_restore_test_at", time.Now().UTC().Format(time.RFC3339))
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	_ = db.SetSetting(conn, "last_backup_at", nowStr)
+	_ = db.SetSetting(conn, "last_backup_path", dest)
+	_ = db.SetSetting(conn, "last_restore_test_at", nowStr)
 	_ = db.SetSetting(conn, "last_restore_test_error", "")
 	log.Info("automatic backup restore test passed", "path", dest)
 	return pruneAutomaticBackups(backupDir, retain, log)

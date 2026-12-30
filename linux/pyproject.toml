@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=61,<82"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,9 @@ name = "agentic-linux"
 version = "0.1.0"
 description = "Native GTK4/libadwaita Linux client for the agentic home inventory server"
 requires-python = ">=3.11"
+# Implemented licence metadata is GPL-3.0-only; GPL-3.0-only vs
+# GPL-3.0-or-later is Samuel's open decision (see ../README.md
+# "Licence") -- this records the implemented metadata only.
 license = { text = "GPL-3.0-only" }
 # No pip dependencies: GTK4/libadwaita/libsecret come from the distro
 # (python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-secret-1), which

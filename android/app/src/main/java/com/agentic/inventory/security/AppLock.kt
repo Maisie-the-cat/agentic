@@ -220,16 +220,38 @@ class AppLockSession {
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
-    /** A system prompt is on screen; don't stack a second one. */
-    var promptInFlight: Boolean = false
+    /**
+     * A system prompt is on screen; don't stack a second one.
+     * Timestamped: if its callback is ever lost (activity torn
+     * down under the prompt), the flag must not wedge the Unlock
+     * button forever — after [PROMPT_STALE_MS] a new prompt may
+     * be shown.
+     */
+    private var promptStartedAtElapsedMs: Long? = null
+
+    fun promptInFlight(nowElapsedMs: Long): Boolean {
+        val started = promptStartedAtElapsedMs ?: return false
+        return nowElapsedMs - started in 0 until PROMPT_STALE_MS
+    }
+
+    fun setPromptInFlight(inFlight: Boolean, nowElapsedMs: Long) {
+        promptStartedAtElapsedMs = if (inFlight) nowElapsedMs else null
+    }
 
     /** elapsedRealtime when the app last went to the background. */
     private var backgroundedAtElapsedMs: Long? = null
 
-    fun markUnlocked() {
+    /** Whether the activity is currently in the foreground. */
+    private var foreground: Boolean = true
+
+    fun markUnlocked(nowElapsedMs: Long) {
         _unlocked.value = true
         _error.value = null
-        backgroundedAtElapsedMs = null
+        // An unlock callback delivered while backgrounded must not
+        // clear the background timestamp: the timeout then runs
+        // from the unlock, so returning much later re-locks
+        // instead of walking into an unlocked session.
+        backgroundedAtElapsedMs = if (foreground) null else nowElapsedMs
     }
 
     fun setError(message: String?) {
@@ -237,6 +259,7 @@ class AppLockSession {
     }
 
     fun onBackground(nowElapsedMs: Long) {
+        foreground = false
         // Only an unlocked session can time out; if already locked,
         // returning must stay locked however long it was away.
         if (_unlocked.value) backgroundedAtElapsedMs = nowElapsedMs
@@ -244,6 +267,7 @@ class AppLockSession {
 
     /** Re-lock if the background stay reached the chosen timeout. */
     fun onForeground(settings: AppLockSettings, nowElapsedMs: Long) {
+        foreground = true
         val backgroundedAt = backgroundedAtElapsedMs
         backgroundedAtElapsedMs = null
         if (shouldLockOnForeground(
@@ -259,6 +283,9 @@ class AppLockSession {
     }
 
     companion object {
+        /** A prompt older than this is assumed callback-lost. */
+        const val PROMPT_STALE_MS = 120_000L
+
         /** Pure timeout decision, kept separate so it is easy to reason about. */
         fun shouldLockOnForeground(
             settings: AppLockSettings,

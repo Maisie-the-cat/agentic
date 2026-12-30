@@ -52,6 +52,7 @@ const (
 	idempotencyHeartbeat = 10 * time.Second
 	idempotencyWait      = 5 * time.Second
 	maxIdempotencyKeyLen = 200
+	maxIdempotencyKeys   = 100_000
 )
 
 func idempotentRoute(r *http.Request) bool {
@@ -191,6 +192,11 @@ func (s *Server) maybePruneIdempotency(ctx context.Context, nowT time.Time) {
 	s.mu.Unlock()
 	_, _ = s.DB.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE created_at < ? AND status <> 0`,
 		nowT.Add(-idempotencyRetention).Format(time.RFC3339))
+	// Storage quota: at most maxIdempotencyKeys completed records,
+	// newest kept, however fast keys are minted inside retention.
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE status <> 0 AND rowid NOT IN
+		(SELECT rowid FROM idempotency_keys WHERE status <> 0 ORDER BY created_at DESC, rowid DESC LIMIT ?)`,
+		maxIdempotencyKeys)
 }
 
 func (s *Server) idempotency(next http.Handler) http.Handler {
@@ -212,10 +218,27 @@ func (s *Server) idempotency(next http.Handler) http.Handler {
 			return
 		}
 		limit := int64(maxImportBytes)
+		heavyKind := ""
 		if strings.HasSuffix(r.URL.Path, "/photos") {
 			limit = maxPhotoBytes + (1 << 20)
-		} else if r.URL.Path != "/api/v1/import" {
+			heavyKind = "upload"
+		} else if r.URL.Path == "/api/v1/import" {
+			heavyKind = "import"
+		} else {
 			limit = maxJSONBytes
+		}
+		// Admission BEFORE buffering: previously every concurrent
+		// idempotent import/photo request buffered its whole body
+		// (32/11 MiB) before the handler's semaphore, so aggregate
+		// memory was unbounded. The handler sees the held kind in
+		// the request context and does not acquire a second time.
+		if heavyKind != "" {
+			release := s.acquireHeavy(r.Context(), w, heavyKind)
+			if release == nil {
+				return
+			}
+			defer release()
+			r = r.WithContext(withHeavyHeld(r.Context(), heavyKind))
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 		if err != nil {
@@ -328,9 +351,16 @@ func (s *Server) idempotency(next http.Handler) http.Handler {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 		cw := &captureWriter{ResponseWriter: w}
-		next.ServeHTTP(cw, r)
-		close(stopHeartbeat)
-		<-heartbeatDone
+		// Stop the heartbeat even if the handler panics: a leaked
+		// heartbeat kept renewing the lease forever, so the key
+		// could never be taken over after a panic.
+		func() {
+			defer func() {
+				close(stopHeartbeat)
+				<-heartbeatDone
+			}()
+			next.ServeHTTP(cw, r)
+		}()
 
 		storeCtx := context.WithoutCancel(ctx)
 		if cw.status >= 200 && cw.status < 300 {
@@ -409,10 +439,10 @@ type idempotencyRecord struct {
 func (rec *idempotencyRecord) leaseExpired(nowT time.Time) bool {
 	if rec.leaseExpiry != "" {
 		expiry, err := time.Parse(time.RFC3339, rec.leaseExpiry)
-		return err == nil && nowT.After(expiry)
+		return err != nil || nowT.After(expiry)
 	}
 	created, err := time.Parse(time.RFC3339, rec.createdAt)
-	return err == nil && nowT.Sub(created) > idempotencyStale
+	return err != nil || nowT.Sub(created) > idempotencyStale
 }
 
 func (s *Server) lookupIdempotencyKey(ctx context.Context, key string, r *http.Request) (*idempotencyRecord, error) {

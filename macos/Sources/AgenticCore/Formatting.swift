@@ -492,7 +492,9 @@ public enum ServerURL {
 public func parseTags(_ text: String) -> [String] {
     var seen = Set<String>()
     var result: [String] = []
-    for part in text.split(separator: ",") {
+    // Bound the scan: a pasted megabyte is not a tags field. The
+    // editor rejects >50 tags, so stopping early still errors there.
+    for part in text.prefix(100_000).split(separator: ",") {
         let tag = part.trimmingCharacters(in: .whitespaces)
         if tag.isEmpty { continue }
         let key = tag.lowercased()
@@ -539,6 +541,12 @@ public func locationPath(for location: Location, in locations: [Location]) -> St
 /// keep the first occurrence. Cycles terminate: members of a cycle
 /// get the path obtained by walking until the repeat, matching
 /// `locationPath(for:in:)`.
+/// Display cap for a location path: every full path of a
+/// 20,000-deep chain is O(n^2) characters. Keep the leaf end.
+func cappedPath(_ path: String) -> String {
+    path.count <= 1000 ? path : "…" + String(path.suffix(999))
+}
+
 public func locationPaths(for locations: [Location]) -> [Int64: String] {
     let byID = locationsByID(locations)
     var paths: [Int64: String] = [:]
@@ -571,15 +579,26 @@ public func locationPaths(for locations: [Location]) -> [Int64: String] {
             // walk-until-repeat rule; do not memoise cycle members
             // from this walk or their paths would differ from a
             // direct walk. (Cycles are malformed input; correctness
-            // and termination matter, not speed.)
-            paths[location.id] = chain.reversed().map(\.name)
-                .joined(separator: " › ")
+            // and termination matter, not speed.) A huge cycle is
+            // bounded to a short label instead of an O(n^2) rotation
+            // per member.
+            if chain.count > 64 {
+                let parentName = location.parentID
+                    .flatMap { byID[$0]?.name } ?? "?"
+                paths[location.id] = "… › \(String(parentName.prefix(200)))"
+                    + " › \(String(location.name.prefix(200)))"
+            } else {
+                paths[location.id] = cappedPath(
+                    chain.reversed().map { String($0.name.prefix(200)) }
+                        .joined(separator: " › "))
+            }
             cycleTainted.formUnion(chain.map(\.id))
             continue
         }
         var prefix = resolvedPrefix
         for node in chain.reversed() {
-            let path = prefix.map { $0 + " › " + node.name } ?? node.name
+            let name = String(node.name.prefix(200))
+            let path = cappedPath(prefix.map { $0 + " › " + name } ?? name)
             paths[node.id] = path
             prefix = path
         }

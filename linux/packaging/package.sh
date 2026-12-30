@@ -39,6 +39,21 @@ for size in 16 22 24 32 48 64 128 256 512; do
     "$ROOT/usr/share/icons/hicolor/${size}x${size}/apps/"
 done
 install -m 0644 README.md "$ROOT/usr/share/doc/agentic-linux/"
+# Licence notice: implemented metadata is GPL-3.0-only, only-vs-
+# or-later is Samuel's open decision (see README "Licence").
+if [ -f ../LICENSE ]; then
+  install -m 0644 ../LICENSE "$ROOT/usr/share/doc/agentic-linux/LICENSE"
+fi
+cat > "$ROOT/usr/share/doc/agentic-linux/copyright" <<'COPYRIGHT'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: agentic
+Source: https://github.com/Maisie-the-cat/agentic
+
+Files: *
+Copyright: Samuel Thornhill
+License: GPL-3.0-only (implemented metadata; only-vs-or-later
+ decision open, see LICENSE and the project README)
+COPYRIGHT
 cat > "$ROOT/DEBIAN/control" <<CONTROL
 Package: agentic-linux
 Version: $VERSION
@@ -64,6 +79,7 @@ dpkg-deb --root-owner-group --build "$ROOT" "$DEB"
 mkdir -p "$STAGE/tarball"
 cp -r "$ROOT/usr" "$STAGE/tarball/"
 cp README.md "$STAGE/tarball/"
+[ -f ../LICENSE ] && cp ../LICENSE "$STAGE/tarball/" || true
 tar -czf "dist/agentic-linux_${VERSION}_${ARCH}.tar.gz" \
   -C "$STAGE/tarball" .
 echo "built $DEB and dist/agentic-linux_${VERSION}_${ARCH}.tar.gz"

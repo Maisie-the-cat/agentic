@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,10 +36,10 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	sum := sha256.Sum256(body)
-	etag := `"stats-` + hex.EncodeToString(sum[:16]) + `"`
+	sum := sha256.Sum256(append([]byte(strconv.FormatInt(p.ID, 10)+":"), body...))
+	etag := `"stats-` + strconv.FormatInt(p.ID, 10) + `-` + hex.EncodeToString(sum[:16]) + `"`
 	w.Header().Set("ETag", etag)
-	if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match == etag || match == "*" {
+	if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -64,6 +65,8 @@ func computeStats(ctx context.Context, q querier, p principal) (map[string]any, 
 		return nil, err
 	}
 
+	const maxStatsGroups = 1000
+	truncated := map[string]bool{}
 	byIDName := func(query string) ([]map[string]any, error) {
 		rows, err := q.QueryContext(ctx, query, args...)
 		if err != nil {
@@ -93,7 +96,7 @@ func computeStats(ctx context.Context, q querier, p principal) (map[string]any, 
 		COALESCE(SUM(items.purchase_price_cents),0)
 		FROM items LEFT JOIN categories c ON c.id=items.category_id
 		WHERE ` + frag + `
-		GROUP BY c.id ORDER BY COUNT(items.id) DESC, COALESCE(c.name_fold,'')`)
+		GROUP BY c.id ORDER BY COUNT(items.id) DESC, COALESCE(c.name_fold,'') LIMIT 1001`)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +104,7 @@ func computeStats(ctx context.Context, q querier, p principal) (map[string]any, 
 		COALESCE(SUM(items.purchase_price_cents),0)
 		FROM items LEFT JOIN locations l ON l.id=items.location_id
 		WHERE ` + frag + `
-		GROUP BY l.id ORDER BY COUNT(items.id) DESC, COALESCE(l.name,'No location') COLLATE NOCASE`)
+		GROUP BY l.id ORDER BY COUNT(items.id) DESC, COALESCE(l.name,'No location') COLLATE NOCASE LIMIT 1001`)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +162,15 @@ func computeStats(ctx context.Context, q querier, p principal) (map[string]any, 
 		}
 	}
 
-	byName := func(query string, extra ...any) ([]map[string]any, error) {
+	if len(byCategory) > maxStatsGroups {
+		byCategory = byCategory[:maxStatsGroups]
+		truncated["by_category"] = true
+	}
+	if len(byLocation) > maxStatsGroups {
+		byLocation = byLocation[:maxStatsGroups]
+		truncated["by_location"] = true
+	}
+	byName := func(name string, limit int, query string, extra ...any) ([]map[string]any, error) {
 		rows, err := q.QueryContext(ctx, query, append(append([]any{}, args...), extra...)...)
 		if err != nil {
 			return nil, err
@@ -174,38 +185,45 @@ func computeStats(ctx context.Context, q querier, p principal) (map[string]any, 
 			}
 			out = append(out, map[string]any{"name": name, "count": count})
 		}
-		return out, rows.Err()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if len(out) > limit {
+			out = out[:limit]
+			truncated[name] = true
+		}
+		return out, nil
 	}
-	byTag, err := byName(`SELECT t.name, COUNT(items.id) FROM tags t
+	byTag, err := byName("by_tag", 100, `SELECT t.name, COUNT(items.id) FROM tags t
 		JOIN item_tags it ON it.tag_id=t.id JOIN items ON items.id=it.item_id
-		WHERE ` + frag + ` GROUP BY t.id ORDER BY COUNT(items.id) DESC, t.name_fold LIMIT 100`)
+		WHERE `+frag+` GROUP BY t.id ORDER BY COUNT(items.id) DESC, t.name_fold LIMIT 101`)
 	if err != nil {
 		return nil, err
 	}
-	byFormat, err := byName(`SELECT CASE WHEN items.format='' THEN 'Unknown' ELSE items.format END, COUNT(*)
-		FROM items WHERE ` + frag + ` GROUP BY 1 ORDER BY COUNT(*) DESC, 1 COLLATE NOCASE LIMIT 100`)
+	byFormat, err := byName("by_format", 100, `SELECT CASE WHEN items.format='' THEN 'Unknown' ELSE items.format END, COUNT(*)
+		FROM items WHERE `+frag+` GROUP BY 1 ORDER BY COUNT(*) DESC, 1 COLLATE NOCASE LIMIT 101`)
 	if err != nil {
 		return nil, err
 	}
-	byPlatform, err := byName(`SELECT CASE WHEN items.platform='' THEN 'Unknown' ELSE items.platform END, COUNT(*)
-		FROM items WHERE ` + frag + ` GROUP BY 1 ORDER BY COUNT(*) DESC, 1 COLLATE NOCASE LIMIT 100`)
+	byPlatform, err := byName("by_platform", 100, `SELECT CASE WHEN items.platform='' THEN 'Unknown' ELSE items.platform END, COUNT(*)
+		FROM items WHERE `+frag+` GROUP BY 1 ORDER BY COUNT(*) DESC, 1 COLLATE NOCASE LIMIT 101`)
 	if err != nil {
 		return nil, err
 	}
-	byCondition, err := byName(`SELECT CASE WHEN items.condition='' THEN 'Unknown' ELSE items.condition END, COUNT(*)
-		FROM items WHERE ` + frag + ` GROUP BY 1 ORDER BY COUNT(*) DESC, 1 COLLATE NOCASE LIMIT 100`)
+	byCondition, err := byName("by_condition", 100, `SELECT CASE WHEN items.condition='' THEN 'Unknown' ELSE items.condition END, COUNT(*)
+		FROM items WHERE `+frag+` GROUP BY 1 ORDER BY COUNT(*) DESC, 1 COLLATE NOCASE LIMIT 101`)
 	if err != nil {
 		return nil, err
 	}
-	topCreators, err := byName(`SELECT items.creator, COUNT(*) FROM items
-		WHERE items.creator<>'' AND ` + frag + `
-		GROUP BY items.creator ORDER BY COUNT(*) DESC, items.creator COLLATE NOCASE LIMIT 20`)
+	topCreators, err := byName("top_creators", 20, `SELECT items.creator, COUNT(*) FROM items
+		WHERE items.creator<>'' AND `+frag+`
+		GROUP BY items.creator ORDER BY COUNT(*) DESC, items.creator COLLATE NOCASE LIMIT 21`)
 	if err != nil {
 		return nil, err
 	}
-	byPurchaseYear, err := byName(`SELECT substr(items.purchase_date,1,4), COUNT(*) FROM items
-		WHERE length(items.purchase_date)>=4 AND ` + frag + `
-		GROUP BY 1 ORDER BY 1`)
+	byPurchaseYear, err := byName("by_purchase_year", maxStatsGroups, `SELECT substr(items.purchase_date,1,4), COUNT(*) FROM items
+		WHERE length(items.purchase_date)>=4 AND `+frag+`
+		GROUP BY 1 ORDER BY 1 LIMIT 1001`)
 	if err != nil {
 		return nil, err
 	}
@@ -340,6 +358,7 @@ func computeStats(ctx context.Context, q querier, p principal) (map[string]any, 
 		"by_category":       byCategory,
 		"by_location":       byLocation,
 		"total_value_cents": totalValue.Int64,
+		"truncated":         truncated,
 		"active_loans":      activeLoans,
 		// Extensions (additive).
 		"by_tag":           byTag,

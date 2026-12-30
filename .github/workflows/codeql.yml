@@ -15,20 +15,20 @@ on:
   # Weekly, so newly published queries run against unchanged code.
   schedule:
     - cron: "27 4 * * 1"
+  # As in ci.yml: no caller-supplied checkout ref. The release
+  # gate calls this from a tag push, so the inherited context
+  # already points at the tagged commit.
   workflow_call:
     inputs:
-      ref:
-        description: "Ref/SHA to check out (empty = triggering ref)"
-        type: string
+      skip_macos:
+        description: "Skip the Swift/macOS job (release gate: cancelled runners must not block a release)"
+        type: boolean
         required: false
-        default: ""
+        default: false
 
 # CodeQL needs to upload results to code scanning; everything else is
 # read-only. Kept in its own workflow so ci.yml stays contents: read.
-permissions:
-  contents: read
-  security-events: write
-  actions: read
+permissions: {}
 
 concurrency:
   group: codeql-${{ github.workflow }}-${{ github.ref }}
@@ -37,7 +37,11 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -61,20 +65,19 @@ jobs:
       # Actions pinned to full commit SHAs, as in ci.yml.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       - if: matrix.language == 'go'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: server/go.mod
-          cache-dependency-path: server/go.sum
+          cache: false
       - if: matrix.language == 'java-kotlin'
         uses: ./.github/actions/setup-android
       - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-          queries: security-extended
+          config-file: ./.github/codeql/codeql-config.yml
       # --- manual build: go (mirrors ci.yml's server job)
       - if: matrix.language == 'go'
         name: Build Go server for CodeQL extraction
@@ -90,3 +93,33 @@ jobs:
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: "/language:${{ matrix.language }}"
+
+  # Swift (macOS app): CodeQL's Swift extractor needs a macOS runner
+  # and a manual build. Separate job so the release gate can skip it
+  # exactly like the macOS CI jobs (cancelled-before-assignment
+  # runners must not block a release; a skipped Swift analysis is
+  # then unverified, not green -- see release.yml).
+  analyze-swift:
+    name: Analyze (swift)
+    if: inputs.skip_macos != true
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: swift
+          build-mode: manual
+          queries: security-extended
+      - name: Build Swift package for CodeQL extraction
+        working-directory: macos
+        run: swift build --disable-automatic-resolution
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: "/language:swift"

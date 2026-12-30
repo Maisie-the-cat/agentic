@@ -10,6 +10,12 @@ struct SettingsView: View {
     @State private var errorMessage: String?
     @State private var showingForgetConfirm = false
     @State private var loadGeneration = 0
+    @State private var newUserName = ""
+    @State private var newUserRole = "member"
+    @State private var newUserKey = UUID().uuidString
+    @State private var shownToken: (name: String, token: String)?
+    @State private var householdBusy = false
+    @State private var deleteUserTarget: HouseholdUser?
 
     var body: some View {
         Form {
@@ -73,20 +79,64 @@ struct SettingsView: View {
             if state.isAdmin {
                 Section("Household") {
                     if householdUsers.isEmpty {
-                        Text("No household users. Create them on the server with "
-                             + "`agentic user add <name> [--role readonly]`; each person gets "
-                             + "their own token instead of sharing the admin token.")
+                        Text("No household users yet. Each person gets their own "
+                             + "token instead of sharing the admin token.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(householdUsers) { user in
-                            LabeledContent(user.name, value: user.role)
+                        ForEach(Array(householdUsers.prefix(1000))) { user in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(user.name)
+                                    Text(user.role + (user.revoked ? " · revoked" : ""))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Menu("Manage") {
+                                    Button("Rotate Token") {
+                                        Task { await rotate(user) }
+                                    }
+                                    Button(user.revoked ? "Unrevoke" : "Revoke") {
+                                        Task { await update(user, revoked: !user.revoked) }
+                                    }
+                                    Button(user.role == "member"
+                                           ? "Make Read-only" : "Make Member") {
+                                        Task {
+                                            await update(
+                                                user,
+                                                role: user.role == "member"
+                                                    ? "readonly" : "member")
+                                        }
+                                    }
+                                    Button("Delete", role: .destructive) {
+                                        deleteUserTarget = user
+                                    }
+                                }
+                                .disabled(householdBusy)
+                            }
                         }
-                        Text("Tokens are shown once at creation and managed on the server "
-                             + "(`agentic user list|rotate|remove`). This list is read-only here.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if householdUsers.count > 1000 {
+                            Text("Showing the first 1000 of \(householdUsers.count) household users.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
+                    HStack {
+                        TextField("New user name", text: $newUserName)
+                        Picker("Role", selection: $newUserRole) {
+                            Text("Member").tag("member")
+                            Text("Read-only").tag("readonly")
+                        }
+                        .labelsHidden()
+                        Button("Add User") { Task { await addUser() } }
+                            .disabled(householdBusy
+                                      || newUserName.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    Text("Tokens are shown once, at creation or rotation; only "
+                         + "their hashes are stored on the server.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -141,6 +191,102 @@ struct SettingsView: View {
             Text("The token is removed from this Mac's Keychain and you will be disconnected. "
                  + "The token itself stays valid on the server until rotated with `agentic token`.")
         }
+        .confirmationDialog(
+            "Delete household user \(deleteUserTarget?.name ?? "")?",
+            isPresented: Binding(get: { deleteUserTarget != nil },
+                                 set: { if !$0 { deleteUserTarget = nil } }),
+            titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                if let deleteUserTarget {
+                    Task { await deleteUser(deleteUserTarget) }
+                }
+                deleteUserTarget = nil
+            }
+            Button("Cancel", role: .cancel) { deleteUserTarget = nil }
+        } message: {
+            Text("Their token stops working. Their private items become "
+                 + "admin-only private (never silently shared); shared "
+                 + "items stay shared.")
+        }
+        .sheet(isPresented: Binding(get: { shownToken != nil },
+                                    set: { if !$0 { shownToken = nil } })) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Token for \(shownToken?.name ?? "")").font(.headline)
+                Text("Copy it now: it is shown once and only its hash is "
+                     + "stored on the server. Rotating replaces it.")
+                    .foregroundStyle(.secondary)
+                TextField("Token", text: .constant(shownToken?.token ?? ""))
+                    .textSelection(.enabled)
+                HStack {
+                    Spacer()
+                    Button("Done") { shownToken = nil }
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20)
+            .frame(width: 460)
+        }
+    }
+
+    private func addUser() async {
+        guard let client = state.client else { return }
+        householdBusy = true
+        defer { householdBusy = false }
+        let session = state.currentSession
+        var created: HouseholdUser?
+        let ok = await perform($errorMessage) {
+            created = try await client.createHouseholdUser(
+                name: newUserName, role: newUserRole,
+                idempotencyKey: newUserKey)
+        }
+        if ok, let created {
+            newUserName = ""
+            newUserKey = UUID().uuidString
+            if let token = created.token {
+                shownToken = (created.name, token)
+            }
+            state.markDataChanged(from: session)
+        }
+    }
+
+    private func rotate(_ user: HouseholdUser) async {
+        guard let client = state.client else { return }
+        householdBusy = true
+        defer { householdBusy = false }
+        let session = state.currentSession
+        var token: String?
+        let ok = await perform($errorMessage) {
+            token = try await client.rotateHouseholdToken(id: user.id).token
+        }
+        if ok, let token {
+            shownToken = (user.name, token)
+            state.markDataChanged(from: session)
+        }
+    }
+
+    private func update(_ user: HouseholdUser, role: String? = nil,
+                        revoked: Bool? = nil) async {
+        guard let client = state.client else { return }
+        householdBusy = true
+        defer { householdBusy = false }
+        let session = state.currentSession
+        let ok = await perform($errorMessage) {
+            _ = try await client.updateHouseholdUser(
+                id: user.id, name: user.name, role: role ?? user.role,
+                revoked: revoked ?? user.revoked)
+        }
+        if ok { state.markDataChanged(from: session) }
+    }
+
+    private func deleteUser(_ user: HouseholdUser) async {
+        guard let client = state.client else { return }
+        householdBusy = true
+        defer { householdBusy = false }
+        let session = state.currentSession
+        let ok = await perform($errorMessage) {
+            try await client.deleteHouseholdUser(id: user.id)
+        }
+        if ok { state.markDataChanged(from: session) }
     }
 
     private func loadHousehold() async {

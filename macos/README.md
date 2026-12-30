@@ -53,8 +53,9 @@ modern file importer/exporter).
   deletes photo files (see `docs/API.md`).
 - **Settings** — appearance (System / Light / **Dark**), server
   connection and token management (disconnect, forget token),
-  signed-in identity, household user list (admin, read-only — tokens
-  are managed on the server), backup/export status.
+  signed-in identity, household management (admin: add, rotate,
+  revoke, change role, delete; tokens shown once), backup/export
+  status including the export reminder.
 
 Keyboard: ⌘1–⌘5 switch sections, ⌘N new item, ⌘R refresh.
 
@@ -66,6 +67,9 @@ Keyboard: ⌘1–⌘5 switch sections, ⌘N new item, ⌘R refresh.
   permits the LAN HTTP server while still blocking arbitrary internet
   HTTP. A server on a public hostname over plain HTTP will be refused
   by ATS — put it behind HTTPS if you need that.
+- Lists render bounded (first 1000 categories/locations/household
+  users, with a note when there are more; item/loan paging stops at
+  5000 loaded rows and on duplicate-only pages instead of looping).
 - Server responses are size-capped while streaming (32 MiB JSON,
   10 MiB per photo matching the server cap, 128 MiB export), redirects
   are only followed within the connected origin so the token cannot

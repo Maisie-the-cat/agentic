@@ -9,14 +9,15 @@ on:
     # that run -- not on stale check-runs left on the same SHA by
     # an earlier PR/main run.
   pull_request:
-  workflow_dispatch:
+  # No workflow_dispatch and no caller-supplied checkout ref: the
+  # release gate invokes this workflow from a tag push, so the
+  # inherited github context already points at the tagged commit
+  # and every checkout below uses that triggering ref. Passing a
+  # dispatch-supplied tag through inputs into checkout is what
+  # CodeQL flagged as cache poisoning (untrusted ref checked out
+  # in a workflow whose setup steps can write shared caches).
   workflow_call:
     inputs:
-      ref:
-        description: "Ref/SHA to check out (empty = triggering ref)"
-        type: string
-        required: false
-        default: ""
       skip_macos:
         description: "Skip macOS jobs (release gate: cancelled runners must not block a release)"
         type: boolean
@@ -28,8 +29,8 @@ on:
         required: false
         default: true
 
-# Least privilege: CI only reads the repo. (setup-gradle's cache and
-# setup-go's cache use the Actions cache service, not GITHUB_TOKEN write.
+# Least privilege: CI only reads the repo. (No step writes a shared
+# Actions cache: setup-go runs cache:false and setup-java cache:"".
 # CodeQL lives in codeql.yml because it needs security-events: write.
 # upload-artifact needs no extra permission either.)
 permissions:
@@ -48,7 +49,7 @@ jobs:
   # success, so this is safe with required status checks.
   changes:
     name: Changed paths
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       server: ${{ steps.filter.outputs.server }}
@@ -60,7 +61,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 0
       - id: filter
@@ -97,7 +97,7 @@ jobs:
               assets/*|tools/*) server=true; android=true; macapp=true; linux=true; docs=true ;;
               docs/*|*.md|LICENSE) docs=true ;;
               .github/workflows/ci.yml|.github/workflows/release.yml|.github/actions/*) server=true; macos=true; android=true; macapp=true; linux=true; docs=true ;;
-              .github/workflows/codeql.yml) server=true; android=true ;;
+              .github/workflows/codeql.yml) server=true; android=true; macapp=true; docs=true ;;
               .github/go-tools/*) server=true ;;
               .github/dependabot.yml) docs=true ;;
               # Unknown paths fail closed: run everything rather
@@ -116,7 +116,7 @@ jobs:
     name: Server (Go)
     needs: changes
     if: needs.changes.outputs.server == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
       run:
@@ -126,7 +126,6 @@ jobs:
       # the trailing comment records which release the SHA is.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       # Go version comes from server/go.mod (currently go 1.26.12) so CI
       # cannot drift from the module's declared version. Note dependencies
@@ -134,7 +133,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: server/go.mod
-          cache-dependency-path: server/go.sum
+          cache: false
       - name: gofmt
         run: |
           unformatted="$(gofmt -l .)"
@@ -162,7 +161,7 @@ jobs:
           test -n "$v"
           echo "govulncheck $v"
           go run "golang.org/x/vuln/cmd/govulncheck@$v" ./...
-      # -race needs cgo/gcc, present on ubuntu-latest. -count=1 defeats
+      # -race needs cgo/gcc, present on the pinned Ubuntu runner. -count=1 defeats
       # the test-result cache so CI always really runs the suite.
       - run: go test -race -count=1 ./...
 
@@ -176,17 +175,16 @@ jobs:
     name: macOS + Homebrew formula
     needs: changes
     if: needs.changes.outputs.macos == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: server/go.mod
-          cache-dependency-path: server/go.sum
+          cache: false
       # The PR's server code, tested on macOS itself (the formula install
       # below builds the formula's HEAD, i.e. main on GitHub — see note).
       - name: Server tests (macOS)
@@ -262,7 +260,7 @@ jobs:
     name: macOS app (SwiftUI, arm64)
     needs: changes
     if: needs.changes.outputs.macapp == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     defaults:
       run:
@@ -270,7 +268,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Toolchain
         run: |
@@ -323,14 +320,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Toolchain + GTK stack
         run: |
           uname -m
           python3 --version
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-secret-1 xvfb
           python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1'); from gi.repository import Gtk, Adw; print('GTK', Gtk.get_major_version(), Gtk.get_minor_version(), 'libadwaita', Adw.get_major_version(), Adw.get_minor_version())"
       - name: Unit tests (core, no display)
@@ -361,7 +357,7 @@ jobs:
     name: Android
     needs: changes
     if: needs.changes.outputs.android == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
@@ -369,9 +365,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
-      # JDK 17 + Gradle cache + SDK platform 35, shared with codeql.yml.
+      # JDK 17 + SDK platform 35, shared with codeql.yml (no caches).
       - uses: ./.github/actions/setup-android
       # One Gradle invocation for everything unsigned: unit tests,
       # lint (lintDebug fails the build on lint errors — intentional),
@@ -389,7 +384,7 @@ jobs:
           ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug \
             compileDebugAndroidTestKotlin 2>&1 | tee /tmp/gradle.log
       # Release/R8 build. Signing secrets are exposed ONLY on trusted
-      # events (push to main, version tags, manual dispatch) — never
+      # events (push to main, version tags via the release gate) — never
       # on pull_request, where the code being built is unreviewed.
       # PRs get the unsigned R8 build in the next step instead, which
       # proves shrinking/obfuscation without touching the keystore.
@@ -491,12 +486,16 @@ jobs:
     name: Docs links
     needs: changes
     if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
-      - name: Relative Markdown links resolve
-        run: python3 tools/check_docs.py
+      - name: Relative Markdown links/anchors resolve, CI pinned
+        run: |
+          python3 -m unittest discover -s tools -p 'test_*.py'
+          python3 tools/check_docs.py
+          python3 tools/generate_sbom.py --version ci-smoke \
+            --commit "$GITHUB_SHA" --output sbom.json
+          python3 -m json.tool sbom.json > /dev/null

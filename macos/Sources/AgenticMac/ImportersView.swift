@@ -106,7 +106,13 @@ struct ImportersView: View {
                       document: exportDocument,
                       contentType: exportContentType,
                       defaultFilename: exportContentType == .json ? "agentic-export" : "agentic-items") { result in
-            if case .failure(let error) = result {
+            // Clear the in-memory export either way: it is the whole
+            // inventory and must not linger in view state.
+            exportDocument = nil
+            switch result {
+            case .success:
+                Task { await state.refreshBackupStatus(force: true) }
+            case .failure(let error):
                 errorMessage = error.localizedDescription
             }
         }
@@ -132,17 +138,20 @@ struct ImportersView: View {
 
     private func export(format: String) async {
         guard let client = state.client else { return }
+        let session = state.currentSession
         isExporting = true
         defer { isExporting = false }
         var data: Data?
         let ok = await perform($errorMessage) {
             data = try await client.exportData(format: format)
         }
-        if ok, let data {
+        // A disconnect/server-switch during the download must not
+        // present the previous server's export for saving.
+        if ok, let data, session == state.currentSession {
             exportDocument = ExportDocument(data: data)
             exportContentType = format == "json" ? .json : .commaSeparatedText
             showingExporter = true
-            await state.refreshBackupStatus()
+            await state.refreshBackupStatus(force: true)
         }
     }
 }

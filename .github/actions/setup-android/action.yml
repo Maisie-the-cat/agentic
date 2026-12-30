@@ -1,6 +1,6 @@
 name: Set up Android build
 description: >-
-  JDK 17, Gradle caching, and the Android SDK platform/build-tools the
+  JDK 17 and the Android SDK platform/build-tools the
   app compiles against. Shared by ci.yml and codeql.yml so the SDK
   setup exists in exactly one place.
 
@@ -13,12 +13,13 @@ runs:
       with:
         distribution: temurin
         java-version: "17"
-    # The Gradle wrapper (8.9, matching AGP 8.7.3) is committed, so
-    # setup-gradle only needs to provide caching; ./gradlew pins the
-    # Gradle version and verifies the distribution checksum recorded
-    # in android/gradle/wrapper/gradle-wrapper.properties.
-    - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-    # ubuntu-latest ships an Android SDK (ANDROID_HOME) with licences
+        cache: ""
+    # No setup-gradle step: ./gradlew pins the Gradle version and
+    # verifies the distribution checksum in
+    # android/gradle/wrapper/gradle-wrapper.properties, and a shared
+    # Gradle cache written from a caller-supplied checkout ref is a
+    # cache-poisoning vector (CodeQL actions query).
+    # The pinned Ubuntu runner ships an Android SDK (ANDROID_HOME) with licences
     # accepted, but the exact platforms/build-tools vary by image, and
     # sdkmanager is NOT on PATH (calling it bare exits 127). Resolve it
     # from ANDROID_HOME/ANDROID_SDK_ROOT. compileSdk/targetSdk are 35.

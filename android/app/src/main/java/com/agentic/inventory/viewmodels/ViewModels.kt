@@ -860,15 +860,22 @@ class BatchScanState {
     private val _entries = MutableStateFlow<List<BatchEntry>>(emptyList())
     val entries: StateFlow<List<BatchEntry>> = _entries.asStateFlow()
 
+    // Every equivalent form of every batched code, for O(1)
+    // duplicate checks: scanning all entries with Barcode.matches
+    // per scan was O(batch^2) equivalence computations.
+    private val knownCodes = mutableSetOf<String>()
+
     /** True if [code] is new to the batch and should be looked up. */
+    @Synchronized
     fun add(code: String, format: String?): Boolean {
         val normalised = com.agentic.inventory.util.Barcode
             .normaliseForFormat(code, format)
         if (normalised.isEmpty()) return false
-        val duplicate = _entries.value.any {
-            com.agentic.inventory.util.Barcode.matches(it.code, normalised)
-        }
-        if (duplicate) return false
+        if (_entries.value.size >= MAX_BATCH_ENTRIES) return false
+        val equivalents = com.agentic.inventory.util.Barcode
+            .equivalentCodes(normalised, format)
+        if (equivalents.any { it in knownCodes }) return false
+        knownCodes += equivalents
         _entries.update { it + BatchEntry(normalised, format) }
         return true
     }
@@ -888,11 +895,26 @@ class BatchScanState {
         }
     }
 
+    @Synchronized
     fun remove(code: String) {
         _entries.update { list -> list.filterNot { it.code == code } }
+        knownCodes.clear()
+        _entries.value.forEach {
+            knownCodes += com.agentic.inventory.util.Barcode
+                .equivalentCodes(it.code, it.format)
+        }
     }
 
-    fun clear() { _entries.value = emptyList() }
+    @Synchronized
+    fun clear() {
+        _entries.value = emptyList()
+        knownCodes.clear()
+    }
+
+    companion object {
+        /** A shelf-check session, not a census; bounds UI/memory. */
+        const val MAX_BATCH_ENTRIES = 1_000
+    }
 }
 
 class ToolsViewModel(private val repo: InventoryRepository) : ViewModel() {

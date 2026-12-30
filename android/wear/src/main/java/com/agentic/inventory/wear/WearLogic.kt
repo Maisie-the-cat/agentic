@@ -32,11 +32,14 @@ fun dueLabel(loan: LoanDto, today: LocalDate): String {
 
 /** Active loans first by due date (no due date last), then title. */
 fun sortLoansForGlance(loans: List<LoanDto>): List<LoanDto> =
+    // Parse each due date once, not per comparison.
     loans.filter { it.returnedAt == null }
+        .map { it to (parseDueDate(it.dueAt) ?: LocalDate.MAX) }
         .sortedWith(
-            compareBy<LoanDto> { parseDueDate(it.dueAt) ?: LocalDate.MAX }
-                .thenBy { it.itemTitle.lowercase() }
+            compareBy<Pair<LoanDto, LocalDate>> { it.second }
+                .thenBy { it.first.itemTitle.lowercase() }
         )
+        .map { it.first }
 
 /**
  * Loans worth reminding about: overdue, or due within [withinDays]
@@ -120,7 +123,9 @@ fun snapshotFrom(
 
 /** Cents -> locale currency (the API contract carries no currency). */
 fun formatMoney(cents: Long): String =
-    NumberFormat.getCurrencyInstance().format(cents / 100.0)
+    // BigDecimal, not Double: large cent values lose pennies in binary FP.
+    NumberFormat.getCurrencyInstance()
+        .format(java.math.BigDecimal(cents).movePointLeft(2))
 
 /** "★ 4" style rating, or "" when unrated. */
 fun ratingLabel(rating: Int?): String =
