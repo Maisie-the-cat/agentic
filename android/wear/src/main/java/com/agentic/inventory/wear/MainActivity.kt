@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -137,6 +138,7 @@ private fun WearApp() {
         var items by remember { mutableStateOf<List<ItemDto>>(emptyList()) }
         var itemsTotal by remember { mutableLongStateOf(0L) }
         var loading by remember { mutableStateOf(false) }
+        var sessionGeneration by remember { mutableIntStateOf(0) }
         var error by remember { mutableStateOf<String?>(null) }
         var message by remember { mutableStateOf<String?>(null) }
         // Hoisted: ScalingLazyColumn item content is disposed off-screen.
@@ -163,15 +165,18 @@ private fun WearApp() {
 
         fun refreshHome() {
             if (!settings.isConfigured || loading) return
+            val generation = sessionGeneration
+            val captured = settings
             loading = true
             error = null
             scope.launch {
                 try {
                     val (newStats, newLoans) = coroutineScope {
-                        val s = async { api().stats() }
-                        val l = async { api().activeLoans() }
+                        val s = async { WearApi(captured.baseUrl, captured.token).stats() }
+                        val l = async { WearApi(captured.baseUrl, captured.token).activeLoans() }
                         s.await() to l.await()
                     }
+                    if (generation != sessionGeneration) return@launch
                     stats = newStats
                     loans = sortLoansForGlance(newLoans)
                     SnapshotStore.save(
@@ -186,32 +191,38 @@ private fun WearApp() {
                     if (e is kotlinx.coroutines.CancellationException) throw e
                     error = e.message ?: "Something went wrong."
                 } finally {
-                    loading = false
+                    if (generation == sessionGeneration) loading = false
                 }
             }
         }
 
         fun search(query: String) {
             if (!settings.isConfigured || loading) return
+            val generation = sessionGeneration
+            val captured = settings
             loading = true
             error = null
             scope.launch {
                 try {
-                    val result = api().items(query)
+                    val result = WearApi(captured.baseUrl, captured.token).items(query)
+                    if (generation != sessionGeneration) return@launch
                     items = result.items
                     itemsTotal = result.total
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException) throw e
                     error = e.message ?: "Something went wrong."
                 } finally {
-                    loading = false
+                    if (generation == sessionGeneration) loading = false
                 }
             }
         }
 
         // First load once settings arrive (manual or from phone).
         LaunchedEffect(settings.baseUrl, settings.token) {
-            if (settings.isConfigured && stats == null) refreshHome()
+            sessionGeneration++
+            stats = null; loans = emptyList(); items = emptyList()
+            itemsTotal = 0; error = null; loading = false
+            if (settings.isConfigured) refreshHome()
         }
 
         BackHandler(enabled = screen !is Screen.Home) {

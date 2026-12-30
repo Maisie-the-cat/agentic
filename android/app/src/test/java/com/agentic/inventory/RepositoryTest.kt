@@ -667,6 +667,10 @@ class DedupAndScopeTest {
                         seq = 4, entity = "item", id = 2, action = "delete",
                     ),
                     SyncChangeDto(
+                        seq = 6, entity = "category", id = 1, action = "upsert",
+                        data = Json.encodeToJsonElement(CategoryDto(1, "Novels")),
+                    ),
+                    SyncChangeDto(
                         seq = 5, entity = "loan", id = 9, action = "upsert",
                         data = Json.encodeToJsonElement(
                             LoanDto(9, 1, "Alex", dueAt = "2027-01-05")
@@ -680,6 +684,30 @@ class DedupAndScopeTest {
         val remaining = items.state.value.single()
         assertEquals("One (renamed)", remaining.title)
         assertEquals("Alex", remaining.loanBorrower)
+        assertEquals("Novels", remaining.categoryName)
+    }
+
+    @Test
+    fun `delta sync malformed change does not advance cursor`() = runTest {
+        val api = FakeApi(); var cursor: String? = "c1"
+        val repo = InventoryRepository(
+            itemDao = FakeItemDao(), categoryDao = FakeCategoryDao(),
+            locationDao = FakeLocationDao(),
+            apiProvider = ApiProvider { ServerSettings("http://localhost:8471", "t") },
+            apiOverride = api, cacheIdentity = { "server-a" },
+            storedCacheIdentity = { "server-a" },
+            storedSyncCursor = { cursor }, storeSyncCursor = { _, c -> cursor = c },
+        )
+        api.syncPages = listOf(SyncResponseDto(mode = "delta", nextCursor = "c2",
+            changes = listOf(SyncChangeDto(seq = 1, entity = "item", id = 1,
+                action = "upsert", data = Json.encodeToJsonElement(mapOf("bad" to 1))))))
+        assertTrue(repo.sync() is Outcome.Err)
+        assertEquals("c1", cursor)
+        // reset_required without snapshot is an error, not a delta.
+        api.syncPages = listOf(SyncResponseDto(mode = "delta",
+            resetRequired = true, nextCursor = "c2"))
+        assertTrue(repo.sync() is Outcome.Err)
+        assertEquals("c1", cursor)
     }
 
     @Test
