@@ -163,7 +163,7 @@ class MalformedServerTests(unittest.TestCase):
             (200, {"items": [{"id": 1}], "total": "lots"})])
         stats = c.stats()
         self.assertEqual(stats["total_items"], 0)
-        self.assertEqual(stats["by_category"], [{"name": "", "count": 0}])
+        self.assertEqual(stats["by_category"], [{"name": "", "count": 0, "id": None}])
         self.assertEqual(c.categories()[0]["name"], "")
         self.assertEqual(c.items()["total"], 1)
 

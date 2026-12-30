@@ -127,6 +127,16 @@ fun ServerDiscoverySection(
             color = MaterialTheme.colorScheme.error,
         )
 
+        if (state.stale && state.servers.isNotEmpty()) {
+            Spacer(Modifier.height(Spacing.xs))
+            Text(
+                "Found in an earlier search — these addresses may " +
+                    "be out of date. Search again to refresh.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
         state.servers.forEach { server ->
             // Keyed by name+host+port: same-name advertisers at
             // different addresses are distinct entries, shown

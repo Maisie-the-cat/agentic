@@ -172,9 +172,13 @@ struct LoansView: View {
                                               offset: offset)
             guard generation == loadGeneration else { return }
             let known = Set(loans.map(\.id))
-            loans.append(contentsOf: page.filter { !known.contains($0.id) })
+            let fresh = page.filter { !known.contains($0.id) }
+            loans.append(contentsOf: fresh)
             nextOffset = offset + page.count
-            hasMore = page.count == pageSize
+            // Stop on a duplicate-only page, at the server offset
+            // clamp, and at a bounded in-memory row count.
+            hasMore = page.count == pageSize && !fresh.isEmpty
+                && nextOffset < 1_000_000 && loans.count < 5000
         }
     }
 

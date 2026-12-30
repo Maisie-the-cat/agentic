@@ -18,7 +18,7 @@ runs:
     # Gradle version and verifies the distribution checksum recorded
     # in android/gradle/wrapper/gradle-wrapper.properties.
     - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-    # ubuntu-latest ships an Android SDK (ANDROID_HOME) with licences
+    # The pinned Ubuntu runner ships an Android SDK (ANDROID_HOME) with licences
     # accepted, but the exact platforms/build-tools vary by image, and
     # sdkmanager is NOT on PATH (calling it bare exits 127). Resolve it
     # from ANDROID_HOME/ANDROID_SDK_ROOT. compileSdk/targetSdk are 35.

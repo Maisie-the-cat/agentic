@@ -26,7 +26,8 @@ from . import util
 PAGE_SIZE = 100
 MAX_RENDER_ROWS = 1000      # categories/locations/loans rows built at once
 MAX_PHOTO_CACHE = 24        # decoded textures kept (LRU)
-MAX_PHOTOS_SHOWN = 100      # server per-item cap
+MAX_PHOTOS_SHOWN = 48       # photo holders/jobs built at once
+MAX_ITEMS_LOADED = 5000     # rows kept in memory via Load more
 MAX_OVERDUE_SHOWN = 50
 
 
@@ -85,6 +86,10 @@ class MainWindow(Adw.ApplicationWindow):
         self._items_loading = False
         self._loans_truncated = False
         self._inflight = set()
+        self.backup_status = None
+        self.household_users = []
+        self._open_dialogs = set()
+        self._household_create_key = None
 
         self.apply_appearance()
         self.toast = Adw.ToastOverlay()
@@ -199,6 +204,7 @@ class MainWindow(Adw.ApplicationWindow):
                     # False explicitly or this loops forever.
                     if current():
                         on_done(result)
+                    self._runner.forget(key, token_box.get("token"))
                     return False
                 GLib.idle_add(deliver)
 
@@ -207,6 +213,7 @@ class MainWindow(Adw.ApplicationWindow):
             def deliver():
                 if current():
                     handler(exc)
+                self._runner.forget(key, token_box.get("token"))
                 return False
             GLib.idle_add(deliver)
 
@@ -237,6 +244,33 @@ class MainWindow(Adw.ApplicationWindow):
             return None
         return self.client
 
+    def _present_dialog(self, dialog):
+        """Present a dialog/chooser tied to this session.
+
+        _new_session closes everything registered here: an editor,
+        delete confirmation or file chooser opened against the old
+        server must not save/delete/export against the new one (or
+        keep the old inventory/token on screen after disconnect).
+        """
+        self._open_dialogs.add(dialog)
+
+        def forget(*_args):
+            self._open_dialogs.discard(dialog)
+            return False
+
+        for signal in ("close-request", "response", "destroy"):
+            try:
+                dialog.connect(signal, forget)
+            except Exception:
+                pass
+        dialog.present() if hasattr(dialog, "present") else dialog.show()
+        return dialog
+
+    @property
+    def is_admin(self):
+        return bool(self.me) and (self.me.get("is_admin")
+                                  or self.me.get("role") == "admin")
+
     @property
     def can_write(self):
         return bool(self.me) and self.me.get("role") != "readonly"
@@ -262,8 +296,26 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _new_session(self):
         self._session_generation += 1
+        # Close editors/confirms/choosers from the old session first:
+        # their captured ids/client belong to the previous server.
+        for dialog in list(getattr(self, "_open_dialogs", [])):
+            try:
+                dialog.close()
+            except Exception:
+                try:
+                    dialog.destroy()
+                except Exception:
+                    pass
+        if hasattr(self, "_open_dialogs"):
+            self._open_dialogs.clear()
+        if getattr(self, "_search_timer", None):
+            GLib.source_remove(self._search_timer)
+            self._search_timer = None
         self.client = None
         self.me = None
+        self.backup_status = None
+        self.household_users = []
+        self._household_create_key = None
         self.categories = []; self.locations = []; self.items = []
         self.items_total = 0; self.selected_item = None
         self.photo_cache.clear()
@@ -296,6 +348,28 @@ class MainWindow(Adw.ApplicationWindow):
             self._render_loans([], False)
         if hasattr(self, "category_drop"):
             self._fill_filter_dropdowns()
+        # No stale-session leftovers on screen: header, search text
+        # and filters from the previous server must not carry over.
+        if hasattr(self, "header_title"):
+            self.header_title.set_subtitle("not connected")
+        if hasattr(self, "search"):
+            self.search.set_text("")
+            if self._search_timer:
+                GLib.source_remove(self._search_timer)
+                self._search_timer = None
+            self.sort_drop.set_selected(0)
+            self.loaned_drop.set_selected(0)
+        if hasattr(self, "loans_drop"):
+            self.loans_drop.set_selected(0)
+        if hasattr(self, "connect_button"):
+            # A save/verify dropped by the session change must not
+            # leave Settings buttons disabled forever.
+            self.connect_button.set_sensitive(True)
+            self.forget_button.set_sensitive(True)
+        if hasattr(self, "household_list"):
+            self._render_household()
+        if hasattr(self, "export_reminder_label"):
+            self.export_reminder_label.set_label("")
 
     def connect_client(self, show_errors=True):
         self._new_session()
@@ -329,20 +403,37 @@ class MainWindow(Adw.ApplicationWindow):
         if client is None:
             return
 
+        is_admin = self.is_admin
+
         def work():
             # Sequential in one job; loans paged in full (with an
             # explicit truncation flag) instead of silently stopping
             # at the first page.
             loans, truncated = client.loans_all(active=True)
+            # Backup/export reminder + household list are parity
+            # features; a failure there must not blank the dashboard.
+            try:
+                backup = client.backup_status()
+            except Exception:
+                backup = None
+            household = []
+            if is_admin:
+                try:
+                    household = client.household_users()
+                except Exception:
+                    household = []
             return (client.categories(), client.locations(), client.stats(),
-                    loans, truncated)
+                    loans, truncated, backup, household)
         # Keyed: hammering Refresh (or save-then-refresh) coalesces
         # to the newest queued refresh instead of fanning out.
         self.run_async(work, on_done=self._refreshed, key="refresh")
         self.load_items(reset=True)
 
     def _refreshed(self, result):
-        self.categories, self.locations, stats, loans, truncated = result
+        (self.categories, self.locations, stats, loans, truncated,
+         self.backup_status, self.household_users) = result
+        self._render_household()
+        self._update_export_reminder()
         self._loans_truncated = truncated
         self._fill_filter_dropdowns()
         self._render_dashboard(stats, loans, truncated)
@@ -397,6 +488,7 @@ class MainWindow(Adw.ApplicationWindow):
         for heading, key in [("By category", "by_category"),
                              ("By location", "by_location"),
                              ("By format", "by_format"),
+                             ("By tag", "by_tag"),
                              ("Top creators", "top_creators")]:
             buckets = stats.get(key) or []
             if not buckets:
@@ -428,6 +520,20 @@ class MainWindow(Adw.ApplicationWindow):
             self.dashboard_box.append(label(
                 "Loan list truncated: only the first loans were loaded, "
                 "so overdue figures above may be incomplete.", "warning"))
+        backup = self.backup_status or {}
+        if backup.get("export_reminder_due"):
+            self.dashboard_box.append(label(
+                "Export reminder due: no export has been recorded "
+                f"recently (reminder every "
+                f"{backup.get('export_reminder_days', 30)} days). "
+                "Export a copy from Import / Export, in addition to "
+                "backups.", "warning"))
+        if backup.get("last_backup_error"):
+            self.dashboard_box.append(label(
+                f"Backup error: {backup['last_backup_error']}", "warning"))
+        elif backup.get("backup_due"):
+            self.dashboard_box.append(label(
+                "Automatic backup is due.", "warning"))
 
     # -- items --------------------------------------------------------
     def _build_items(self):
@@ -595,6 +701,11 @@ class MainWindow(Adw.ApplicationWindow):
             and total >= len(self.items) else len(self.items)
         status = f"Showing {len(self.items)} of {self.items_total}"
         more = len(self.items) < self.items_total and bool(incoming)
+        if len(self.items) >= MAX_ITEMS_LOADED and more:
+            more = False
+            status += (f" — stopped loading at {MAX_ITEMS_LOADED} "
+                       "items to bound memory; narrow the search "
+                       "or filters to see the rest")
         if len(self.items) < self.items_total and not incoming:
             status += " — the server returned no more items, so this " \
                       "list may be incomplete"
@@ -794,7 +905,7 @@ class MainWindow(Adw.ApplicationWindow):
                     idempotency_key=key)
             self.run_async(work, on_done=lambda _p: self._reload_item(item["id"]))
         chooser.connect("response", responded)
-        chooser.show()
+        self._present_dialog(chooser)
 
     def _delete_photo(self, photo_id):
         if not self.guard_write():
@@ -962,6 +1073,21 @@ class MainWindow(Adw.ApplicationWindow):
                             f"most {cap} characters")
                 if len(notes_text.strip()) > 10000:
                     raise ValueError("Notes can be at most 10000 characters")
+                # A malformed stored price/rating renders as
+                # empty/clamped in the editor; saving an unrelated
+                # edit must not silently clear/clamp it.
+                orig_price = item.get("purchase_price_cents")
+                if orig_price is not None and price is None:
+                    raise ValueError(
+                        "The stored price could not be shown; enter a "
+                        "price explicitly before saving.")
+                orig_rating = item.get("rating")
+                if orig_rating is not None and not (
+                        isinstance(orig_rating, int)
+                        and 0 <= orig_rating <= 5):
+                    raise ValueError(
+                        "The stored rating is out of range; fix it on "
+                        "the server before editing here.")
             except ValueError as exc:
                 self.show_toast(str(exc))
                 return
@@ -1004,7 +1130,7 @@ class MainWindow(Adw.ApplicationWindow):
                                self._render_detail(saved),
                                self.refresh_all()))
         save.connect("clicked", on_save)
-        dialog.present()
+        self._present_dialog(dialog)
 
     @staticmethod
     def _index_of(entries, wanted):
@@ -1045,7 +1171,7 @@ class MainWindow(Adw.ApplicationWindow):
         dialog.set_default_response("cancel")
         dialog.connect("response",
                        lambda _d, response: callback() if response == "confirm" else None)
-        dialog.present()
+        self._present_dialog(dialog)
 
     def _confirm_delete_item(self, item):
         if not self.guard_write():
@@ -1114,7 +1240,7 @@ class MainWindow(Adw.ApplicationWindow):
                                          idempotency_key=lend_key),
                 lambda _r: self._reload_item(item["id"], refresh_list=True))
         lend.connect("clicked", on_lend)
-        dialog.present()
+        self._present_dialog(dialog)
 
     def _return_loan(self, loan_id):
         if not self.guard_write():
@@ -1315,7 +1441,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._dialog_save(dialog, [save, cancel], work,
                               lambda _r: self.refresh_all())
         save.connect("clicked", on_save)
-        dialog.present()
+        self._present_dialog(dialog)
 
     def _delete_location(self, location):
         self._delete_simple(
@@ -1392,7 +1518,7 @@ class MainWindow(Adw.ApplicationWindow):
         save.connect("clicked", lambda *_: on_save(
             {k: w.get_text() for k, w in widgets.items()},
             dialog, [save, cancel]))
-        dialog.present()
+        self._present_dialog(dialog)
 
     # -- loans --------------------------------------------------------
     def _build_loans(self):
@@ -1477,6 +1603,8 @@ class MainWindow(Adw.ApplicationWindow):
         outer.append(label(
             "Download the whole inventory as JSON (full fidelity, "
             "re-importable) or CSV (spreadsheet-friendly).", "dim-label"))
+        self.export_reminder_label = label("", "warning")
+        outer.append(self.export_reminder_label)
         buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for fmt in ("json", "csv"):
             button = Gtk.Button(label=f"Export {fmt.upper()}")
@@ -1521,10 +1649,179 @@ class MainWindow(Adw.ApplicationWindow):
                     except OSError:
                         pass
                 return path
-            self.run_async(work, key="export",
-                           on_done=lambda p: self.show_toast(f"Saved to {p}"))
+            self.run_async(
+                work, key="export",
+                on_done=lambda p: (self.show_toast(f"Saved to {p}"),
+                                   self.refresh_all()))
         chooser.connect("response", responded)
-        chooser.show()
+        self._present_dialog(chooser)
+
+    # -- household / backup status ------------------------------------
+    def _update_export_reminder(self):
+        backup = self.backup_status or {}
+        if hasattr(self, "export_reminder_label"):
+            self.export_reminder_label.set_label(
+                "Export reminder due — export a copy in addition to "
+                "backups." if backup.get("export_reminder_due") else "")
+        if hasattr(self, "backup_label"):
+            parts = []
+            if backup.get("last_backup_at"):
+                parts.append("Last backup "
+                             + util.format_date(backup["last_backup_at"]))
+            if backup.get("last_export_at"):
+                parts.append("Last export "
+                             + util.format_date(backup["last_export_at"]))
+            if backup.get("export_reminder_due"):
+                parts.append("Export reminder due")
+            if backup.get("last_backup_error"):
+                parts.append("Backup error: "
+                             + str(backup["last_backup_error"]))
+            self.backup_label.set_label(" · ".join(parts))
+
+    def _render_household(self):
+        if not hasattr(self, "household_list"):
+            return
+        child = self.household_list.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.household_list.remove(child)
+            child = nxt
+        if not self.is_admin:
+            self.household_status.set_label(
+                "Connect with the admin token to manage household "
+                "users. Each person gets their own token instead of "
+                "sharing the admin token.")
+            return
+        self.household_status.set_label(
+            "Tokens are shown once, at creation or rotation; only "
+            "their hashes are stored on the server.")
+        if not self.household_users:
+            row = Gtk.ListBoxRow(activatable=False, selectable=False)
+            inner = box(margin=10)
+            inner.append(label("No household users yet.", "dim-label"))
+            row.set_child(inner)
+            self.household_list.append(row)
+            return
+        for user in self.household_users[:MAX_RENDER_ROWS]:
+            row = Gtk.ListBoxRow(activatable=False, selectable=False)
+            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                            spacing=8)
+            inner.set_margin_top(8); inner.set_margin_bottom(8)
+            inner.set_margin_start(12); inner.set_margin_end(12)
+            texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                            spacing=2, hexpand=True)
+            texts.append(label(user.get("name", ""), "heading"))
+            texts.append(label(
+                user.get("role", "")
+                + (" · revoked" if user.get("revoked") else ""),
+                "dim-label"))
+            inner.append(texts)
+            for caption, action in [
+                    ("Rotate token", self._rotate_household_user),
+                    ("Revoke" if not user.get("revoked") else "Unrevoke",
+                     self._toggle_revoke_household_user),
+                    ("Make readonly" if user.get("role") == "member"
+                     else "Make member", self._toggle_role_household_user),
+                    ("Delete", self._delete_household_user)]:
+                button = Gtk.Button(label=caption)
+                if caption == "Delete":
+                    button.add_css_class("destructive-action")
+                button.connect("clicked",
+                               lambda *_a, u=user, a=action: a(u))
+                inner.append(button)
+            row.set_child(inner)
+            self.household_list.append(row)
+
+    def _show_household_token(self, name, token):
+        dialog = Adw.Window(title="Household token", transient_for=self,
+                            modal=True, default_width=460)
+        root = box(spacing=10, margin=16)
+        root.append(label(f"Token for {name}", "title-3"))
+        root.append(label(
+            "Copy it now: it is shown once and only its hash is "
+            "stored on the server. Rotating replaces it."))
+        entry = Gtk.Entry(text=token, editable=False)
+        entry.set_visibility(True)
+        root.append(entry)
+        close = Gtk.Button(label="Done")
+        close.connect("clicked", lambda *_: dialog.close())
+        root.append(close)
+        dialog.set_content(root)
+        self._present_dialog(dialog)
+
+    def _add_household_user(self):
+        if not self.is_admin:
+            self.show_toast("Household management needs the admin token.")
+            return
+        client = self.client
+        name = self.household_name.get_text().strip()
+        role = ["member", "readonly"][
+            min(self.household_role.get_selected(), 1)]
+        if not name:
+            self.show_toast("Enter a name for the household user.")
+            return
+        if self._household_create_key is None:
+            self._household_create_key = str(uuid.uuid4())
+        key = self._household_create_key
+
+        def done(user):
+            self._household_create_key = None
+            self.household_name.set_text("")
+            if user.get("token"):
+                self._show_household_token(user.get("name", name),
+                                           user["token"])
+            self.refresh_all()
+        self.run_async(
+            lambda: client.create_household_user(
+                name, role, idempotency_key=key),
+            on_done=done, key="household-create")
+
+    def _rotate_household_user(self, user):
+        client = self.client
+        self._confirm(
+            "Rotate this token?",
+            f"The current token for {user.get('name', '')} stops "
+            "working immediately and its sessions are dropped.",
+            "Rotate",
+            lambda: self.run_async(
+                lambda: client.rotate_household_token(user["id"]),
+                on_done=lambda result: (
+                    self._show_household_token(user.get("name", ""),
+                                               result["token"]),
+                    self.refresh_all()),
+                key=f"household-rotate:{user.get('id')}"))
+
+    def _toggle_revoke_household_user(self, user):
+        client = self.client
+        self.run_async(
+            lambda: client.update_household_user(
+                user["id"], user.get("name", ""), user.get("role", "member"),
+                revoked=not user.get("revoked")),
+            on_done=lambda _r: self.refresh_all(),
+            key=f"household-update:{user.get('id')}")
+
+    def _toggle_role_household_user(self, user):
+        client = self.client
+        role = "readonly" if user.get("role") == "member" else "member"
+        self.run_async(
+            lambda: client.update_household_user(
+                user["id"], user.get("name", ""), role,
+                revoked=bool(user.get("revoked"))),
+            on_done=lambda _r: self.refresh_all(),
+            key=f"household-update:{user.get('id')}")
+
+    def _delete_household_user(self, user):
+        client = self.client
+        self._confirm(
+            "Delete this household user?",
+            f"{user.get('name', '')}'s token stops working. Their "
+            "private items become admin-only private (never silently "
+            "shared); shared items stay shared.",
+            "Delete",
+            lambda: self.run_async(
+                lambda: client.delete_household_user(user["id"]),
+                on_done=lambda _r: self.refresh_all(),
+                key=f"household-delete:{user.get('id')}"))
 
     # -- settings -----------------------------------------------------
     def _build_settings(self):
@@ -1554,6 +1851,26 @@ class MainWindow(Adw.ApplicationWindow):
         forget.connect("clicked", lambda *_: self._forget_token())
         buttons.append(forget)
         outer.append(buttons)
+        outer.append(label("Household (admin only)", "title-3"))
+        self.household_status = label(
+            "Connect with the admin token to manage household users.",
+            "dim-label")
+        outer.append(self.household_status)
+        self.household_list = Gtk.ListBox()
+        self.household_list.add_css_class("boxed-list")
+        outer.append(self.household_list)
+        add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.household_name = Gtk.Entry(
+            placeholder_text="New household user name", hexpand=True)
+        self.household_role = dropdown(["member", "readonly"])
+        add_user = Gtk.Button(label="Add user")
+        add_user.connect("clicked", lambda *_: self._add_household_user())
+        add_row.append(self.household_name)
+        add_row.append(self.household_role)
+        add_row.append(add_user)
+        outer.append(add_row)
+        self.backup_label = label("", "dim-label")
+        outer.append(self.backup_label)
         outer.append(label("Appearance", "title-3"))
         self.appearance_drop = dropdown(["Follow system", "Light", "Dark"])
         self.appearance_drop.set_selected(

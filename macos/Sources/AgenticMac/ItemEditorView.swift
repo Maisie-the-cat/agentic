@@ -57,7 +57,12 @@ struct ItemEditorView: View {
                     TextField("Creator", text: $creator)
                     Picker("Category", selection: $categoryID) {
                         Text("None").tag(Int64?.none)
-                        ForEach(state.categories) { category in
+                        if let categoryID,
+                           !state.categories.contains(where: { $0.id == categoryID }) {
+                            Text("(current category #\(categoryID), not in list — kept)")
+                                .tag(Int64?.some(categoryID))
+                        }
+                        ForEach(Array(state.categories.prefix(1000))) { category in
                             Text(category.name).tag(Int64?.some(category.id))
                         }
                     }
@@ -66,7 +71,12 @@ struct ItemEditorView: View {
                     TextField("Condition", text: $condition, prompt: Text("Good, Mint, …"))
                     Picker("Location", selection: $locationID) {
                         Text("None").tag(Int64?.none)
-                        ForEach(state.locations) { location in
+                        if let locationID,
+                           !state.locations.contains(where: { $0.id == locationID }) {
+                            Text("(current location #\(locationID), not in list — kept)")
+                                .tag(Int64?.some(locationID))
+                        }
+                        ForEach(Array(state.locations.prefix(1000))) { location in
                             Text(state.locationPath(id: location.id)
                                  + (location.isPrivate ? " (private)" : ""))
                                 .tag(Int64?.some(location.id))
@@ -79,6 +89,12 @@ struct ItemEditorView: View {
                         }
                     }
                     Picker("Visibility", selection: $visibility) {
+                        if visibility != "shared" && visibility != "private" {
+                            // Unknown stored value: an explicit
+                            // unchanged option, never a silent
+                            // default to shared (publishing it).
+                            Text("(unchanged: \(visibility))").tag(visibility)
+                        }
                         Text("Shared with household").tag("shared")
                         Text("Private (only me / admin)").tag("private")
                     }
@@ -158,6 +174,20 @@ struct ItemEditorView: View {
             errorMessage = "Purchase date must be a real date as YYYY-MM-DD, or empty."
             return
         }
+        // Server field caps, checked here so the sheet stays open
+        // with input intact instead of failing after dismissal.
+        let caps: [(String, Int)] = [
+            (title, 500), (creator, 500), (purchaseSource, 500),
+            (format, 200), (platform, 200), (condition, 200),
+            (barcode, 100), (isbn, 100), (notes, 10_000)]
+        if caps.contains(where: {
+            $0.0.trimmingCharacters(in: .whitespaces).count > $0.1
+        }) {
+            errorMessage = "A field is longer than the server allows "
+                + "(title/creator/source 500, format/platform/condition "
+                + "200, barcode/ISBN 100, notes 10000 characters)."
+            return
+        }
         let tags = parseTags(tagsText)
         if tags.count > 50 || tags.contains(where: { $0.count > 100 }) {
             errorMessage = "At most 50 tags, each at most 100 characters."
@@ -176,7 +206,13 @@ struct ItemEditorView: View {
             barcode: barcode.trimmingCharacters(in: .whitespaces),
             isbn: isbn.trimmingCharacters(in: .whitespaces),
             purchasePriceCents: price,
-            purchaseDate: trimmedDate,
+            // An unchanged timestamp purchase_date keeps its time:
+            // the editor only shows the plain-date prefix, and
+            // saving that would silently truncate the value.
+            purchaseDate: (existing != nil
+                           && trimmedDate == String(existing!.purchaseDate.prefix(10))
+                           && existing!.purchaseDate.count > 10)
+                ? existing!.purchaseDate : trimmedDate,
             purchaseSource: purchaseSource.trimmingCharacters(in: .whitespaces),
             notes: notes,
             rating: rating == 0 ? nil : rating,

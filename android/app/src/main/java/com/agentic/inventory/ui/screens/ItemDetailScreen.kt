@@ -85,15 +85,27 @@ fun ItemDetailScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    fun uploadFrom(uri: Uri) {
+    fun uploadFrom(uri: Uri, deleteOriginalAfter: Boolean = false) {
         scope.launch {
-            readPhoto(context, uri)
-                .onSuccess { (bytes, name, mime) ->
-                    viewModel.uploadPhoto(itemId, bytes, name, mime)
+            try {
+                readPhoto(context, uri)
+                    .onSuccess { (bytes, name, mime) ->
+                        viewModel.uploadPhoto(itemId, bytes, name, mime)
+                    }
+                    .onFailure {
+                        viewModel.reportError(
+                            it.message ?: "Couldn't read that photo."
+                        )
+                    }
+            } finally {
+                // Camera originals carry EXIF/GPS and live in our
+                // cache: delete once read (the upload is the
+                // stripped copy). Picked photos are the user's and
+                // are never deleted.
+                if (deleteOriginalAfter) {
+                    runCatching { context.contentResolver.delete(uri, null, null) }
                 }
-                .onFailure {
-                    viewModel.reportError(it.message ?: "Couldn't read that photo.")
-                }
+            }
         }
     }
 
@@ -108,12 +120,22 @@ fun ItemDetailScreen(
         ActivityResultContracts.TakePicture()
     ) { success ->
         val uri = cameraUriString?.let { Uri.parse(it) }
-        if (success && uri != null) uploadFrom(uri)
+        if (success && uri != null) {
+            uploadFrom(uri, deleteOriginalAfter = true)
+        } else if (uri != null) {
+            // Cancelled capture: don't leave the (possibly partial,
+            // EXIF-bearing) original in cache.
+            runCatching { context.contentResolver.delete(uri, null, null) }
+        }
         cameraUriString = null
     }
 
     fun launchCamera() {
         val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+        // Sweep any originals left by earlier captures that were
+        // never read (process death mid-flow): EXIF/GPS must not
+        // accumulate in cache.
+        dir.listFiles()?.forEach { runCatching { it.delete() } }
         val file = File(dir, "photo-${System.currentTimeMillis()}.jpg")
         val uri = androidx.core.content.FileProvider.getUriForFile(
             context, context.packageName + ".fileprovider", file,

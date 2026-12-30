@@ -59,3 +59,14 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "deps(ci)"
+
+  # Linux client build backend (setuptools pin in pyproject.toml;
+  # the client itself has no pip dependencies).
+  - package-ecosystem: pip
+    directory: /linux
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(linux)"

@@ -209,6 +209,22 @@ class InventoryApplication : Application() {
         // the banner up until the user manually refreshes.
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         appScope.launch {
+            // Sweep stale camera originals / downloaded covers left
+            // by process death mid-flow (EXIF/GPS must not
+            // accumulate in cache). Age-gated so a pending edit
+            // restored after process death keeps its cover.
+            runCatching {
+                val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+                File(cacheDir, "camera").listFiles()
+                    ?.filter { it.lastModified() < cutoff }
+                    ?.forEach { it.delete() }
+                cacheDir.listFiles()
+                    ?.filter {
+                        it.name.startsWith("isbn-cover-") &&
+                            it.lastModified() < cutoff
+                    }
+                    ?.forEach { it.delete() }
+            }
             // Loan reminders: refresh alarms from the cache on every
             // start (they are also rescheduled after reboot and
             // whenever the library changes; see LoanReminders).
@@ -426,7 +442,7 @@ private fun AppLockGate(
     }
 
     fun prompt() {
-        if (session.promptInFlight) return
+        if (session.promptInFlight(SystemClock.elapsedRealtime())) return
         // Recheck before prompting: if enrolment was removed since
         // the lock engaged, explain and stay locked instead of
         // showing a prompt that can only fail. No bypass either way.
@@ -437,18 +453,18 @@ private fun AppLockGate(
             return
         }
         promptFailedToShow = false
-        session.promptInFlight = true
+        session.setPromptInFlight(true, SystemClock.elapsedRealtime())
         session.setError(null)
         val shown = AppLockAuth.authenticate(
             activity = activity,
             title = "Unlock Agentic Inventory",
             subtitle = "Use your fingerprint, face, or screen lock",
             onSuccess = {
-                session.promptInFlight = false
-                session.markUnlocked()
+                session.setPromptInFlight(false, SystemClock.elapsedRealtime())
+                session.markUnlocked(SystemClock.elapsedRealtime())
             },
             onError = { message ->
-                session.promptInFlight = false
+                session.setPromptInFlight(false, SystemClock.elapsedRealtime())
                 session.setError(message)
                 // Enrolment may have been removed under us; the
                 // lock screen then explains the recovery path and
@@ -457,7 +473,7 @@ private fun AppLockGate(
             },
         )
         if (!shown) {
-            session.promptInFlight = false
+            session.setPromptInFlight(false, SystemClock.elapsedRealtime())
             promptFailedToShow = true
         }
     }

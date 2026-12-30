@@ -87,6 +87,11 @@ private class FakeItemDao : ItemDao {
     }
     override suspend fun clear() { state.value = emptyList() }
     override suspend fun allOnce(): List<ItemEntity> = state.value
+    override suspend fun allCodes() = state.value
+        .filter { it.barcode != null || it.isbn != null }
+        .map { com.agentic.inventory.data.db.ItemCodeRow(it.id, it.barcode, it.isbn) }
+    override suspend fun byId(id: Long): ItemEntity? =
+        state.value.firstOrNull { it.id == id }
     override suspend fun deleteByIds(ids: List<Long>) {
         state.value = state.value.filterNot { it.id in ids }
     }

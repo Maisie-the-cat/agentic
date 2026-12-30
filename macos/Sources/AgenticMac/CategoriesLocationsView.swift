@@ -27,11 +27,15 @@ struct CategoriesView: View {
             if let errorMessage {
                 ErrorBanner(message: errorMessage).padding(12)
             }
+            if state.categories.count > 1000 {
+                Text("Showing the first 1000 of \(state.categories.count) categories.")
+                    .font(.caption).foregroundStyle(.orange).padding(8)
+            }
             if state.categories.isEmpty {
                 EmptyStateView(title: "No categories", systemImage: "tag",
                                message: state.canWrite ? "Add one with the + button." : "Nothing here yet.")
             } else {
-                List(state.categories) { category in
+                List(Array(state.categories.prefix(1000))) { category in
                     HStack(spacing: 12) {
                         Circle()
                             .fill(Color(hex: category.color) ?? Color.secondary.opacity(0.4))
@@ -204,6 +208,11 @@ struct CategoryEditorView: View {
 
     private func save() async {
         guard let client = state.client else { return }
+        if name.trimmingCharacters(in: .whitespaces).count > 200
+            || icon.trimmingCharacters(in: .whitespaces).count > 100 {
+            errorMessage = "Name can be at most 200 characters and icon at most 100."
+            return
+        }
         isSaving = true
         defer { isSaving = false }
         let input = CategoryInput(
@@ -251,13 +260,17 @@ struct LocationsView: View {
             if let errorMessage {
                 ErrorBanner(message: errorMessage).padding(12)
             }
+            if state.locations.count > 1000 {
+                Text("Showing the first 1000 of \(state.locations.count) locations.")
+                    .font(.caption).foregroundStyle(.orange).padding(8)
+            }
             if state.locations.isEmpty {
                 EmptyStateView(title: "No locations", systemImage: "mappin.and.ellipse",
                                message: state.canWrite
                                    ? "Add places like “Living room” and nest shelves inside them."
                                    : "Nothing here yet.")
             } else {
-                List(state.locations) { location in
+                List(Array(state.locations.prefix(1000))) { location in
                     HStack(spacing: 12) {
                         Image(systemName: location.isPrivate ? "lock.fill" : "mappin")
                             .foregroundStyle(.secondary)
@@ -392,12 +405,22 @@ struct LocationEditorView: View {
                 TextField("Name (required)", text: $name, prompt: Text("Shelf A"))
                 Picker("Inside", selection: $parentID) {
                     Text("Top level").tag(Int64?.none)
-                    ForEach(parentCandidates) { location in
+                    if let parentID, !parentCandidates.contains(where: { $0.id == parentID }) {
+                        // Current parent not in the list (private /
+                        // deleted elsewhere): keep it selectable so
+                        // saving cannot silently clear it.
+                        Text("(current parent #\(parentID), not in list — kept)")
+                            .tag(Int64?.some(parentID))
+                    }
+                    ForEach(Array(parentCandidates.prefix(1000))) { location in
                         Text(state.locationPath(id: location.id))
                             .tag(Int64?.some(location.id))
                     }
                 }
                 Picker("Visibility", selection: $visibility) {
+                    if visibility != "shared" && visibility != "private" {
+                        Text("(unchanged: \(visibility))").tag(visibility)
+                    }
                     Text("Shared with household").tag("shared")
                     Text("Private (only me / admin)").tag("private")
                 }
@@ -431,6 +454,11 @@ struct LocationEditorView: View {
 
     private func save() async {
         guard let client = state.client else { return }
+        if name.trimmingCharacters(in: .whitespaces).count > 200
+            || notes.trimmingCharacters(in: .whitespaces).count > 2000 {
+            errorMessage = "Name can be at most 200 characters and notes at most 2000."
+            return
+        }
         isSaving = true
         defer { isSaving = false }
         // Only send visibility when it changed (or on create): only

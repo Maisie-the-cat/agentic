@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Check that relative links in Markdown docs point at real files.
+"""Check Markdown docs and CI pinning invariants.
 
-Only relative, non-anchor links are checked; http(s)/mailto links and
-pure in-page anchors are left alone (no network in CI for this job).
-Exits non-zero and lists every broken link.
+Markdown: relative links (inline, image, reference-style and
+angle-bracket destinations) must resolve to a file inside the repo,
+and #anchors must match a heading in the target file (GitHub slug
+rules, including -1/-2 duplicate suffixes). External links are not
+fetched (no network in the docs CI job), so their liveness is NOT
+checked -- that limit is deliberate and stated here.
+
+CI invariants (the pinning holes a docs-only review kept missing):
+every `uses:` in .github/workflows and .github/actions must be a
+local path or pinned to a full 40-hex commit SHA, and no job may use
+a floating *-latest runner label.
 """
 import re
 import sys
@@ -11,31 +19,98 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
-LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+INLINE = re.compile(
+    r"!?\[[^\]]*\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+\"[^\"]*\")?\s*\)")
+REFERENCE_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)", re.M)
+HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$", re.M)
+USES = re.compile(r"^\s*-?\s*uses:\s*(\S+)", re.M)
+RUNS_ON = re.compile(r"^\s*runs-on:\s*(\S+)", re.M)
 
 
-def main() -> int:
-    broken = []
-    for md in sorted(ROOT.rglob("*.md")):
+def slug(heading):
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)
+    text = re.sub(r"[`*_~]", "", text).strip().lower()
+    text = re.sub(r"[^\w\s-]", "", text, flags=re.UNICODE)
+    return re.sub(r"\s+", "-", text)
+
+
+def anchors_of(path, cache={}):
+    if path not in cache:
+        seen, anchors = {}, set()
+        for heading in HEADING.findall(
+                path.read_text(encoding="utf-8", errors="replace")):
+            base = slug(heading)
+            count = seen.get(base, 0)
+            seen[base] = count + 1
+            anchors.add(base if count == 0 else f"{base}-{count}")
+        cache[path] = anchors
+    return cache[path]
+
+
+def check_markdown(root=ROOT):
+    problems = []
+    for md in sorted(root.rglob("*.md")):
         if ".git" in md.parts:
             continue
         text = md.read_text(encoding="utf-8", errors="replace")
-        for target in LINK.findall(text):
-            if target.startswith(("#", "mailto:")):
+        # Fenced code blocks contain example links/paths, not links.
+        text = re.sub(r"```.*?```", "", text, flags=re.S)
+        targets = [m.group(1) for m in INLINE.finditer(text)]
+        targets += [m.group(1) for m in REFERENCE_DEF.finditer(text)]
+        for raw in targets:
+            target = raw[1:-1] if raw.startswith("<") else raw
+            if target.startswith("mailto:"):
                 continue
             parsed = urlparse(target)
             if parsed.scheme or parsed.netloc:
                 continue
-            path = unquote(parsed.path)
-            if not path:
+            path_part = unquote(parsed.path)
+            dest = md if not path_part else (md.parent / path_part)
+            try:
+                resolved = dest.resolve()
+                resolved.relative_to(root.resolve())
+            except (ValueError, RuntimeError):
+                problems.append(
+                    f"{md.relative_to(root)}: {target} escapes the repo")
                 continue
-            if not (md.parent / path).resolve().exists():
-                broken.append(f"{md.relative_to(ROOT)}: {target}")
-    if broken:
-        print("Broken relative Markdown links:")
-        print("\n".join(broken))
+            if not resolved.exists():
+                problems.append(f"{md.relative_to(root)}: {target}")
+                continue
+            if parsed.fragment and resolved.suffix == ".md":
+                if unquote(parsed.fragment) not in anchors_of(resolved):
+                    problems.append(
+                        f"{md.relative_to(root)}: {target} "
+                        "(no such heading anchor)")
+    return problems
+
+
+def check_ci_pinning(root=ROOT):
+    problems = []
+    files = sorted((root / ".github").rglob("*.yml"))
+    for workflow in files:
+        text = workflow.read_text(encoding="utf-8", errors="replace")
+        for uses in USES.findall(text):
+            if uses.startswith("./"):
+                continue
+            if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", uses):
+                problems.append(
+                    f"{workflow.relative_to(root)}: unpinned uses: {uses}")
+        for runner in RUNS_ON.findall(text):
+            if runner.endswith("-latest"):
+                problems.append(
+                    f"{workflow.relative_to(root)}: floating runner "
+                    f"{runner} (pin an OS version)")
+    return problems
+
+
+def main() -> int:
+    problems = check_markdown() + check_ci_pinning()
+    if problems:
+        print("Docs/CI check failures:")
+        print("\n".join(problems))
         return 1
-    print("All relative Markdown links resolve.")
+    print("All relative Markdown links/anchors resolve; "
+          "CI actions pinned, runners pinned.")
     return 0
 
 

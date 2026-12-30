@@ -190,7 +190,11 @@ private fun WearApp() {
                     requestGlanceUpdate(context.applicationContext)
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException) throw e
-                    error = e.message ?: "Something went wrong."
+                    // A stale session's failure must not overwrite
+                    // the new session's state.
+                    if (generation == sessionGeneration) {
+                        error = e.message ?: "Something went wrong."
+                    }
                 } finally {
                     if (generation == sessionGeneration) loading = false
                 }
@@ -211,7 +215,9 @@ private fun WearApp() {
                     itemsTotal = result.total
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException) throw e
-                    error = e.message ?: "Something went wrong."
+                    if (generation == sessionGeneration) {
+                        error = e.message ?: "Something went wrong."
+                    }
                 } finally {
                     if (generation == sessionGeneration) loading = false
                 }
@@ -266,16 +272,13 @@ private fun WearApp() {
                             item {
                                 NavChip("Get from phone", null) {
                                     scope.launch {
-                                        val received =
-                                            WearDataLayer.fetchFromPhone(context)
-                                        if (received == null) {
+                                        if (!WearDataLayer
+                                                .fetchAndApplyFromPhone(context)
+                                        ) {
                                             message = "Nothing received yet. " +
                                                 "On the phone: Settings -> " +
                                                 "Send to watch."
                                         } else {
-                                            WearDataLayer.applyReceived(
-                                                context, received,
-                                            )
                                             message = "Settings received from phone."
                                         }
                                     }
@@ -284,7 +287,9 @@ private fun WearApp() {
                         } else {
                             val snapshot = stats?.let {
                                 snapshotFrom(it, loans, today, 0)
-                            } ?: SnapshotStore.load(context)
+                            } ?: SnapshotStore.loadFor(
+                                    context, settings.identityHash(),
+                                )
                             item {
                                 Body(
                                     "${snapshot.totalItems} items · " +
@@ -484,16 +489,13 @@ private fun WearApp() {
                                 },
                                 onGetFromPhone = {
                                     scope.launch {
-                                        val received =
-                                            WearDataLayer.fetchFromPhone(context)
-                                        if (received == null) {
+                                        if (!WearDataLayer
+                                                .fetchAndApplyFromPhone(context)
+                                        ) {
                                             message = "Nothing received yet. " +
                                                 "On the phone: Settings -> " +
                                                 "Send to watch."
                                         } else {
-                                            WearDataLayer.applyReceived(
-                                                context, received,
-                                            )
                                             message = "Settings received from phone."
                                             stats = null
                                             screen = Screen.Home

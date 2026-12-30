@@ -16,21 +16,28 @@ a web view.
 ## What it does
 
 - Connect to your server (address + token, verified before saving).
-- Dashboard: totals, value, loans/overdue, completeness, rating, and
-  by-category / by-location / by-format / top-creator breakdowns.
+- Dashboard: totals, value, loans/overdue, completeness, rating,
+  by-category / by-location / by-format / by-tag / top-creator
+  breakdowns, and the backup/export reminder from
+  `GET /api/v1/backup-status` (also on Import / Export and Settings).
 - Items: full-text search, category/location/loan-state filters, sort,
   paging, detail view with photos (view, upload, delete).
 - Add / edit / delete items (all fields, tags, rating, price,
   visibility; optimistic-concurrency `expected_updated_at` on edit).
 - Categories and nested locations: add / edit / delete.
 - Loans: lend, mark returned, active/all list, overdue flags.
-- Settings: server, token, appearance (follow system / light / dark).
+- Settings: server, token, appearance (follow system / light / dark),
+  and household management for the admin token (add, rotate, revoke,
+  change role, delete; tokens shown once).
 - Export JSON/CSV (admin token). Library importers (Steam, Goodreads,
   Discogs, Trakt, CSV) are **Android-only for now** — the Import /
   Export screen says so; imported data appears here immediately since
   every client shares the same server.
 - Read-only household tokens can browse; write actions are refused
   with an explanation.
+
+Reference lists over 20,000 rows are refused with an error rather
+than silently truncated; rendered lists are capped with a note.
 
 No offline cache and no mDNS discovery yet (type the address, e.g.
 `http://192.168.1.10:8471`); the server must be reachable.

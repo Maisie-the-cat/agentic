@@ -198,8 +198,12 @@ def _default_transport(request, timeout, max_bytes=MAX_JSON_BYTES):
 # the wire is coerced to a safe default here, once, instead of
 # sprinkling isinstance checks through every GTK callback.
 
-def _str(value):
-    return value if isinstance(value, str) else ""
+def _str(value, cap=20000):
+    # Cap display strings: a malformed server must not hand GTK a
+    # megabyte label/entry. Editors validate the server's own field
+    # caps before saving, so a capped over-long value is refused
+    # there rather than silently written back truncated.
+    return value[:cap] if isinstance(value, str) else ""
 
 
 def _int(value):
@@ -215,7 +219,9 @@ def _int(value):
 def _num(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if isinstance(value, float) and math.isnan(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if abs(value) > 10**15:
         return None
     return value
 
@@ -229,7 +235,15 @@ def _dict(value, what):
 def _rows(value, what):
     if not isinstance(value, list):
         raise APIError(f"The server sent a malformed {what} response.")
-    return [row for row in value[:MAX_LIST_ROWS] if isinstance(row, dict)]
+    if len(value) > MAX_LIST_ROWS:
+        # Never silently truncate at 20,000: a partial category /
+        # location / tag / household list would look complete and
+        # edits made against it could clear unseen references.
+        raise APIError(
+            f"The server sent more than {MAX_LIST_ROWS} {what} rows, "
+            "so the list would be incomplete. Nothing was loaded "
+            "from it.", code="too_large")
+    return [row for row in value if isinstance(row, dict)]
 
 
 def _clean_loan(loan):
@@ -266,9 +280,9 @@ def _clean_item(item):
         "purchase_source": _str(item.get("purchase_source")),
         "notes": _str(item.get("notes")),
         "rating": _int(item.get("rating")),
-        "tags": [t for t in tags if isinstance(t, str)][:200]
+        "tags": [t[:100] for t in tags if isinstance(t, str)][:50]
         if isinstance(tags, list) else [],
-        "photo_ids": [p for p in (_int(x) for x in photo_ids) if p is not None][:200]
+        "photo_ids": [p for p in (_int(x) for x in photo_ids) if p is not None and p > 0][:100]
         if isinstance(photo_ids, list) else [],
         "active_loan": _clean_loan(item.get("active_loan")),
         "visibility": _str(item.get("visibility")) or "shared",
@@ -300,9 +314,16 @@ def _clean_stats(stats):
         return value if isinstance(value, dict) else {}
 
     def buckets(name):
-        return [{"name": _str(b.get("name")), "count": _num(b.get("count")) or 0}
-                for b in _rows(stats[name], "stats")[:200]] \
-            if isinstance(stats.get(name), list) else []
+        if not isinstance(stats.get(name), list):
+            return []
+        rows = _rows(stats[name], "stats")
+        if len(rows) > 5000:
+            raise APIError(
+                "The server sent more than 5000 stats buckets, so "
+                "the dashboard would be incomplete.", code="too_large")
+        return [{"name": _str(b.get("name"), 500),
+                 "count": max(0, _num(b.get("count")) or 0),
+                 "id": _int(b.get("id"))} for b in rows]
 
     ratings, completeness = nested("ratings"), nested("completeness")
     added, loans = nested("added"), nested("loans")
@@ -318,7 +339,51 @@ def _clean_stats(stats):
         "by_category": buckets("by_category"),
         "by_location": buckets("by_location"),
         "by_format": buckets("by_format"),
+        "by_tag": buckets("by_tag"),
+        "by_platform": buckets("by_platform"),
+        "by_condition": buckets("by_condition"),
         "top_creators": buckets("top_creators"),
+    }
+
+
+def _clean_household_user(row):
+    row = _dict(row, "household user")
+    user = {"id": _int(row.get("id")), "name": _str(row.get("name"), 200),
+            "role": _str(row.get("role"), 50),
+            "created_at": _str(row.get("created_at"), 100),
+            "revoked": row.get("revoked") is True}
+    if isinstance(row.get("token"), str) and row["token"]:
+        user["token"] = row["token"][:512]
+    return user
+
+
+def _clean_backup_status(data):
+    data = _dict(data, "backup status")
+
+    def text(name):
+        value = data.get(name)
+        return _str(value, 500) or None
+
+    def flag(name):
+        return data.get(name) is True
+
+    def number(name, default, cap):
+        value = _num(data.get(name))
+        return min(max(value, 0), cap) if value is not None else default
+
+    return {
+        "last_backup_at": text("last_backup_at"),
+        "last_restore_test_at": text("last_restore_test_at"),
+        "last_export_at": text("last_export_at"),
+        "backup_due": flag("backup_due"),
+        "restore_test_due": flag("restore_test_due"),
+        "export_reminder_due": flag("export_reminder_due"),
+        "backup_interval_hours": number("backup_interval_hours", 24, 24 * 366),
+        "export_reminder_days": int(number("export_reminder_days", 30, 36500)),
+        "last_backup_error": text("last_backup_error"),
+        "last_restore_test_error": text("last_restore_test_error"),
+        # Admin-only server path: shown only in Settings, never logged.
+        "last_backup_path": text("last_backup_path"),
     }
 
 
@@ -415,15 +480,56 @@ class APIClient:
 
     def me(self):
         me = _dict(self._get("me"), "account")
-        return {"name": _str(me.get("name")), "role": _str(me.get("role")),
-                "id": _int(me.get("id"))}
+        return {"name": _str(me.get("name"), 200),
+                "role": _str(me.get("role"), 50),
+                "id": _int(me.get("id")),
+                "is_admin": me.get("is_admin") is True}
 
     def backup_status(self):
-        return _dict(self._get("backup-status"), "backup status")
+        return _clean_backup_status(self._get("backup-status"))
 
     def household_users(self):
         data = _dict(self._get("household/users"), "household")
-        return _rows(data.get("users"), "household")
+        return [_clean_household_user(r)
+                for r in _rows(data.get("users"), "household")]
+
+    @staticmethod
+    def _household_payload(name, role):
+        name = name.strip() if isinstance(name, str) else ""
+        if not name or len(name) > 200:
+            raise APIError("Enter a household user name (at most "
+                           "200 characters).")
+        if role not in ("member", "readonly"):
+            raise APIError("Household role must be member or readonly.")
+        return {"name": name, "role": role}
+
+    def create_household_user(self, name, role="member",
+                              idempotency_key=None):
+        return _clean_household_user(self._send(
+            "household/users", "POST",
+            self._household_payload(name, role),
+            idempotent=idempotency_key or True))
+
+    def update_household_user(self, user_id, name, role, revoked=False):
+        payload = self._household_payload(name, role)
+        payload["revoked"] = revoked is True
+        return _clean_household_user(self._send(
+            f"household/users/{_valid_id(user_id, 'household user')}",
+            "PUT", payload))
+
+    def rotate_household_token(self, user_id):
+        result = _dict(self._send(
+            f"household/users/{_valid_id(user_id, 'household user')}/token",
+            "POST"), "household token")
+        token = result.get("token")
+        if not isinstance(token, str) or not token:
+            raise APIError("The server did not return a new token.")
+        return {"id": _int(result.get("id")), "token": token[:512]}
+
+    def delete_household_user(self, user_id):
+        self._send(
+            f"household/users/{_valid_id(user_id, 'household user')}",
+            "DELETE")
 
     # -- items --------------------------------------------------------
     def items(self, search="", category_id=None, location_id=None, tag=None,
@@ -436,8 +542,17 @@ class APIClient:
         if loaned is not None:
             query["loaned"] = "true" if loaned else "false"
         page = _dict(self._get("items", query), "items")
-        items = [_clean_item(row) for row in _rows(page.get("items"), "items")]
+        rows = _rows(page.get("items"), "items")
+        if len(rows) > query["limit"]:
+            raise APIError(
+                "The server sent more items than the page size "
+                "requested, so paging would be unreliable.",
+                code="too_large")
+        items = [_clean_item(row) for row in rows]
         total = _int(page.get("total"))
+        if total is not None and total > 10_000_000:
+            raise APIError("The server sent an implausible item "
+                           "total.", code="too_large")
         return {"items": items,
                 "total": total if total is not None and total >= len(items)
                 else len(items)}
@@ -534,9 +649,13 @@ class APIClient:
                  "offset": max(0, _int(offset) or 0)}
         if active is not None:
             query["active"] = "true" if active else "false"
-        return [loan for loan in
-                (_clean_loan(r) for r in _rows(self._get("loans", query),
-                                               "loans"))
+        rows = _rows(self._get("loans", query), "loans")
+        if len(rows) > query["limit"]:
+            raise APIError(
+                "The server sent more loans than the page size "
+                "requested, so paging would be unreliable.",
+                code="too_large")
+        return [loan for loan in (_clean_loan(r) for r in rows)
                 if loan is not None]
 
     def loans_all(self, active=None, page_size=200, max_items=2000):
@@ -544,15 +663,24 @@ class APIClient:
         (rows, truncated): truncated is True only when max_items
         was hit with more apparently available, so the UI can say
         so instead of silently showing a partial list."""
-        rows, offset = [], 0
-        page_size = max(1, min(1000, page_size))
+        rows, offset, seen = [], 0, set()
+        page_size = max(1, min(1000, _int(page_size) or 200))
+        max_items = max(1, min(20000, _int(max_items) or 2000))
         while len(rows) < max_items:
             want = min(page_size, max_items - len(rows))
             page = self.loans(active=active, limit=want, offset=offset)
-            rows.extend(page)
             offset += len(page)
+            fresh = [loan for loan in page
+                     if loan.get("id") not in seen]
+            seen.update(loan.get("id") for loan in fresh)
+            rows.extend(fresh)
             if len(page) < want:
                 return rows, False
+            if not fresh:
+                # A server repeating the same page forever must not
+                # loop (or fill the cap with duplicates): stop and
+                # report truncation honestly.
+                return rows, True
         # Exactly at the cap: one probe row decides truncation.
         probe = self.loans(active=active, limit=1, offset=offset)
         return rows, bool(probe)

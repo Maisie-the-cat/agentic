@@ -1353,10 +1353,19 @@ class InventoryRepository(
             // codes may be hyphenated or in the other ISBN form, which
             // an exact SQL match misses).
             itemDao.findByCode(normalised)?.let { return Outcome.Ok(it.toDto()) }
-            itemDao.allOnce().firstOrNull {
-                Barcode.matches(it.barcode, normalised) ||
-                    Barcode.matches(it.isbn, normalised)
-            }?.let { return Outcome.Ok(it.toDto()) }
+            // Equivalence scan over the id+codes projection only:
+            // loading every full row (notes, tags, photos) per
+            // batch-scan lookup was O(library) heavy rows each time.
+            val equivalents = Barcode.equivalentCodes(normalised, format)
+            val matchId = itemDao.allCodes().firstOrNull { row ->
+                listOfNotNull(row.barcode, row.isbn).any { stored ->
+                    Barcode.equivalentCodes(stored).any { it in equivalents } ||
+                        stored.trim().equals(normalised, ignoreCase = true)
+                }
+            }?.id
+            if (matchId != null) {
+                itemDao.byId(matchId)?.let { return Outcome.Ok(it.toDto()) }
+            }
         }
         return scopedCall { api -> findOnServer(api, normalised) }
     }
@@ -1489,8 +1498,29 @@ class InventoryRepository(
         if (item.title.isBlank()) {
             return Outcome.Err("Give the wishlist item a title.")
         }
+        if ((item.targetPriceCents ?: 0) < 0 ||
+            (item.currentPriceCents ?: 0) < 0
+        ) {
+            return Outcome.Err("Wishlist prices cannot be negative.")
+        }
         return try {
-            Outcome.Ok(dao.upsert(item.copy(title = item.title.trim())))
+            Outcome.Ok(
+                dao.upsert(
+                    item.copy(
+                        title = item.title.trim().take(500),
+                        creator = item.creator?.trim()
+                            ?.takeIf { it.isNotEmpty() }?.take(500),
+                        barcode = item.barcode?.trim()
+                            ?.takeIf { it.isNotEmpty() }?.take(64),
+                        shop = item.shop?.trim()
+                            ?.takeIf { it.isNotEmpty() }?.take(500),
+                        notes = item.notes?.trim()
+                            ?.takeIf { it.isNotEmpty() }?.take(10_000),
+                        createdAt = item.createdAt
+                            ?: java.time.LocalDate.now().toString(),
+                    )
+                )
+            )
         } catch (t: CancellationException) {
             throw t
         } catch (t: Throwable) {
@@ -1524,6 +1554,19 @@ class InventoryRepository(
             "image/jpeg", "image/png", "image/gif", "image/webp",
         )
 
+        private fun duplicateCodeCounts(items: List<ItemDto>): List<Int> =
+            items.mapNotNull { item ->
+                listOfNotNull(item.barcode, item.isbn)
+                    .firstOrNull { it.isNotBlank() }
+                    ?.let { code ->
+                        Barcode.equivalentCodes(code)
+                            .maxWithOrNull(
+                                compareBy<String> { it.length }
+                                    .thenBy { it }
+                            ) ?: code
+                    }
+            }.groupingBy { it }.eachCount().values.toList()
+
         /** Local stats from cached items, for offline display (labelled in UI). */
         fun statsFromCache(items: List<ItemDto>): StatsDto {
             fun byName(pick: (ItemDto) -> String?): List<CountByNameDto> =
@@ -1535,15 +1578,21 @@ class InventoryRepository(
                             .thenBy { it.name.lowercase() }
                     )
             val priced = items.mapNotNull { it.purchasePriceCents }
+                .filter { it >= 0 }
             val rated = items.mapNotNull { it.rating }
+                .filter { it in 1..5 }
             val now = java.time.LocalDate.now()
             fun addedWithin(days: Long): Long = items.count { item ->
                 val created = item.createdAt?.take(10)?.let {
                     runCatching { java.time.LocalDate.parse(it) }.getOrNull()
                 }
-                created != null && !created.isBefore(now.minusDays(days))
+                // Future-dated rows (clock skew/import) are not
+                // "added in the last N days" yet.
+                created != null && !created.isBefore(now.minusDays(days)) &&
+                    !created.isAfter(now)
             }.toLong()
             val activeLoans = items.mapNotNull { it.activeLoan }
+            val duplicateCounts = duplicateCodeCounts(items)
             return StatsDto(
                 totalItems = items.size.toLong(),
                 byCategory = items
@@ -1556,7 +1605,11 @@ class InventoryRepository(
                     .eachCount().entries
                     .map { CountByNameDto(it.key.first, it.key.second, it.value.toLong()) }
                     .sortedByDescending { it.count },
-                totalValueCents = items.sumOf { it.purchasePriceCents ?: 0 },
+                totalValueCents = priced.fold(0L) { acc, cents ->
+                    // Saturate rather than wrap on absurd server data.
+                    if (Long.MAX_VALUE - acc < cents) Long.MAX_VALUE
+                    else acc + cents
+                },
                 activeLoans = activeLoans.size.toLong(),
                 byTag = items.flatMap { it.tags }
                     .groupingBy { it }.eachCount().entries
@@ -1566,7 +1619,11 @@ class InventoryRepository(
                 byPlatform = byName { it.platform },
                 byCondition = byName { it.condition },
                 byPurchaseYear = items
-                    .mapNotNull { it.purchaseDate?.take(4)?.takeIf { y -> y.length == 4 } }
+                    .mapNotNull {
+                        it.purchaseDate?.take(4)?.takeIf { y ->
+                            y.length == 4 && y.all { c -> c.isDigit() }
+                        }
+                    }
                     .groupingBy { it }.eachCount().entries
                     .map { CountByNameDto(null, it.key, it.value.toLong()) }
                     .sortedBy { it.name },
@@ -1598,13 +1655,12 @@ class InventoryRepository(
                         it.barcode.isNullOrBlank() && it.isbn.isNullOrBlank()
                     }.toLong(),
                     photos = items.sumOf { it.photoIds.size }.toLong(),
-                    duplicateBarcodeGroups = items
-                        .mapNotNull { it.barcode?.takeIf { b -> b.isNotBlank() } }
-                        .groupingBy { it }.eachCount().values
+                    // Canonical equivalent form, so ISBN-10/13 and
+                    // UPC-A/EAN-13 pairs count as duplicates here
+                    // too (computed once, used for both figures).
+                    duplicateBarcodeGroups = duplicateCounts
                         .count { it > 1 }.toLong(),
-                    duplicateBarcodeItems = items
-                        .mapNotNull { it.barcode?.takeIf { b -> b.isNotBlank() } }
-                        .groupingBy { it }.eachCount().values
+                    duplicateBarcodeItems = duplicateCounts
                         .filter { it > 1 }.sum().toLong(),
                 ),
                 added = AddedStatsDto(

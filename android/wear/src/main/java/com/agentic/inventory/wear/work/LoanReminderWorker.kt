@@ -11,6 +11,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -56,8 +57,13 @@ class LoanReminderWorker(
         val api = WearApi(settings.baseUrl, settings.token)
         val today = LocalDate.now()
         return try {
-            val stats = api.stats()
-            val loans = api.activeLoans()
+            // In parallel: sequential fetches let one slow endpoint
+            // starve the other inside WorkManager's run window.
+            val (stats, loans) = kotlinx.coroutines.coroutineScope {
+                val s = kotlinx.coroutines.async { api.stats() }
+                val l = kotlinx.coroutines.async { api.activeLoans() }
+                s.await() to l.await()
+            }
             // Settings may have changed mid-fetch: never write one
             // server's numbers under another's identity, and never
             // notify from the old server's loans.
@@ -75,13 +81,25 @@ class LoanReminderWorker(
             val dueSoon = loansDueSoon(loans, today)
             if (dueSoon.isNotEmpty()) {
                 val signature = reminderSignature(dueSoon, today)
-                if (signature != SnapshotStore.lastReminderSignature(applicationContext)) {
-                    if (notifyDueSoon(dueSoon.size, dueSoon.first().let {
+                // Claim atomically before posting: two overlapping
+                // runs (periodic + retry) must not both notify.
+                if (SnapshotStore.claimReminderSignature(
+                        applicationContext, signature,
+                        settings.identityHash(),
+                    )
+                ) {
+                    val posted = notifyDueSoon(
+                        dueSoon.size,
+                        dueSoon.first().let {
                             val label = dueLabel(it, today)
                             if (label.isBlank()) it.itemTitle
                             else "${it.itemTitle} — $label"
-                        })) {
-                        SnapshotStore.saveReminderSignature(
+                        },
+                    )
+                    if (!posted) {
+                        // Permission denied etc.: release so a later
+                        // run (after permission is granted) can post.
+                        SnapshotStore.releaseReminderSignature(
                             applicationContext, signature,
                         )
                     }
@@ -91,7 +109,8 @@ class LoanReminderWorker(
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             val apiError = e as? WearApiException
-            if (apiError != null && isRetryableWearError(
+            if (apiError != null && runAttemptCount < MAX_RETRIES &&
+                isRetryableWearError(
                     apiError.httpCode, apiError.isNetworkFailure,
                 )
             ) {
@@ -160,6 +179,8 @@ class LoanReminderWorker(
         private const val CHANNEL_ID = "loan_reminders"
         private const val NOTIFICATION_ID = 1001
         private const val UNIQUE_NAME = "agentic_loan_reminders"
+        /** Bounded retries; the 12-hourly schedule re-checks anyway. */
+        private const val MAX_RETRIES = 5
 
         /** Idempotent: safe to call on every app start / settings save. */
         fun schedule(context: Context) {
@@ -171,11 +192,19 @@ class LoanReminderWorker(
                         .setRequiredNetworkType(NetworkType.CONNECTED)
                         .build()
                 )
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES,
+                )
                 .build()
             WorkManager.getInstance(context.applicationContext)
                 .enqueueUniquePeriodicWork(
                     UNIQUE_NAME,
-                    ExistingPeriodicWorkPolicy.UPDATE,
+                    // KEEP, not UPDATE: schedule() runs on every app
+                    // start/settings save, and UPDATE resets the
+                    // 12-hour period each time — a watch opened more
+                    // often than that would never run the worker
+                    // (reminder starvation).
+                    ExistingPeriodicWorkPolicy.KEEP,
                     request,
                 )
         }

@@ -295,11 +295,20 @@ fun okhttp3.Request.Builder.tagOrigin(url: HttpUrl): okhttp3.Request.Builder =
  * reads whole. Streaming export is exempt (it is written to a file
  * in chunks and can legitimately be large).
  */
-fun boundedResponseInterceptor(maxBytes: Long): Interceptor =
+fun boundedResponseInterceptor(
+    maxBytes: Long,
+    exemptExport: Boolean = false,
+): Interceptor =
     Interceptor { chain ->
         val response = chain.proceed(chain.request())
         val body = response.body ?: return@Interceptor response
-        if (response.request.url.encodedPath.endsWith("/export")) {
+        // Only the API client may exempt the export endpoint, and
+        // only the exact path: Coil shares this interceptor, and a
+        // photo URL (or redirect) ending in "/export" must not
+        // become an unbounded image body that fills disk/OOMs.
+        if (exemptExport &&
+            response.request.url.encodedPath == "/api/v1/export"
+        ) {
             return@Interceptor response
         }
         val capped = object : ResponseBody() {
@@ -374,7 +383,16 @@ class ApiProvider(
 ) {
     /** Base URL + token as one atomic snapshot: readers (Coil) must never
      *  observe a new host paired with the previous server's token. */
-    data class Credentials(val baseUrl: String, val token: String)
+    data class Credentials(val baseUrl: String, val token: String) {
+        override fun toString(): String =
+            "Credentials(baseUrl=$baseUrl, token=<redacted>)"
+    }
+
+    /** Cache key for a credential pair: a hash, never the token. */
+    private fun credentialKey(base: String, token: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest("$base\u0000$token".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
 
     @Volatile private var live: Credentials? = null
     @Volatile private var cachedKey: String? = null
@@ -451,7 +469,7 @@ class ApiProvider(
     fun isolatedApiFor(s: ServerSettings): InventoryApi {
         val base = normaliseBaseUrl(s.baseUrl)
             ?: throw ApiException("No server configured. Add one in Settings.")
-        val key = base + "|" + s.token
+        val key = credentialKey(base, s.token)
         isolatedApi?.let { if (isolatedKey == key) return it }
         val api = build(s, updateLive = false)
         isolatedKey = key
@@ -462,7 +480,7 @@ class ApiProvider(
     private fun build(s: ServerSettings, updateLive: Boolean): InventoryApi {
         val base = normaliseBaseUrl(s.baseUrl)
             ?: throw ApiException("No server configured. Add one in Settings.")
-        val key = base + "|" + s.token
+        val key = credentialKey(base, s.token)
         if (updateLive) {
             cachedApi?.let { if (cachedKey == key) return it }
             live = Credentials(base, s.token)
@@ -484,7 +502,11 @@ class ApiProvider(
             .addNetworkInterceptor(guardedNetworkInterceptor { allowedHttp })
             // 32 MiB: a 500-item page with long notes fits easily;
             // anything bigger is a broken/spoofed endpoint.
-            .addNetworkInterceptor(boundedResponseInterceptor(32L * 1024 * 1024))
+            .addNetworkInterceptor(
+                boundedResponseInterceptor(
+                    32L * 1024 * 1024, exemptExport = true,
+                )
+            )
             .build()
         val api = Retrofit.Builder()
             .baseUrl(base)
@@ -512,6 +534,11 @@ data class ServerSettings(
      *  setup for re-pairing instead of failing every sync with 401. */
     val isConfigured: Boolean
         get() = normaliseBaseUrl(baseUrl) != null && token.isNotBlank()
+
+    // Never let the token reach a log/crash report via toString().
+    override fun toString(): String =
+        "ServerSettings(baseUrl=$baseUrl, token=<redacted>, " +
+            "darkTheme=$darkTheme, isbnLookupEnabled=$isbnLookupEnabled)"
 }
 
 class ApiException(message: String, val code: String? = null) : Exception(message)

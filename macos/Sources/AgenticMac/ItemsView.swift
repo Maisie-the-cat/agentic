@@ -151,7 +151,11 @@ struct ItemsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if paginationStalled {
+                if items.count >= 5000 && Int64(items.count) < total {
+                    Text("Stopped at 5000 loaded items — narrow the search")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if paginationStalled {
                     Text("Server returned no more items")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -196,7 +200,10 @@ struct ItemsView: View {
     }
 
     private var hasMore: Bool {
+        // Bounded memory + the server's offset clamp: past either,
+        // Load More could only re-request the same page forever.
         !paginationStalled && nextOffset < total
+            && nextOffset < 1_000_000 && items.count < 5000
     }
 
     private func reload() async {
@@ -233,11 +240,17 @@ struct ItemsView: View {
             let page = try await client.items(query: query)
             guard generation == loadGeneration else { return }
             let known = Set(items.map(\.id))
-            items.append(contentsOf: page.items.filter { !known.contains($0.id) })
+            let fresh = page.items.filter { !known.contains($0.id) }
+            items.append(contentsOf: fresh)
             total = max(page.total, Int64(items.count))
             // Advance by rows received, not rows kept, so a page of
             // duplicates cannot be re-requested forever.
             nextOffset = offset + page.items.count
+            if !page.items.isEmpty && fresh.isEmpty {
+                // Whole page was duplicates: the server is repeating
+                // itself; stop instead of paging to the offset clamp.
+                paginationStalled = true
+            }
             if page.items.isEmpty {
                 // Server claims more exist but sent none: say so
                 // instead of silently stopping (or looping).
