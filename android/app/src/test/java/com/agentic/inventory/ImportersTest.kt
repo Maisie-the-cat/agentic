@@ -124,6 +124,28 @@ class ImportersTest {
     }
 
     @Test
+    fun csvQuoteEdges() {
+        // Stray quote inside an unquoted field is literal.
+        val rows = ImportParsers.parseCsv("title,note\n12\" record,ok\n")
+        assertEquals(listOf("title", "note"), rows[0])
+        assertEquals(listOf("12\" record", "ok"), rows[1])
+        // Unterminated quoted field is an error, not a merged row.
+        assertThrows(IllegalArgumentException::class.java) {
+            ImportParsers.parseCsv("title\n\"never closed\nnext\n")
+        }
+        // Duplicate headers: first column wins.
+        val dup = ImportParsers.parseGenericCsv(
+            "title,title\nFirst,Second\n"
+        )
+        assertEquals("First", dup[0].title)
+        // Checksum-invalid ISBN is dropped, not imported.
+        val badIsbn = ImportParsers.parseGenericCsv(
+            "title,isbn\nBook,9780441172710\n"
+        )
+        assertEquals(null, badIsbn[0].isbn)
+    }
+
+    @Test
     fun malformedInputIsEmptyNotCrash() {
         assertTrue(ImportParsers.parseSteamOwnedGames("not json").isEmpty())
         assertTrue(ImportParsers.parseDiscogsCollection("{}").isEmpty())
