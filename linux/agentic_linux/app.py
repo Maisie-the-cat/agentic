@@ -61,6 +61,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.items_total = 0
         self.selected_item = None
         self.photo_cache = {}
+        self._session_generation = 0
         self._search_timer = None
 
         self.apply_appearance()
@@ -150,14 +151,15 @@ class MainWindow(Adw.ApplicationWindow):
         self.show_toast(message)
 
     def run_async(self, work, on_done=None, on_error=None):
+        generation = self._session_generation
         def target():
             try:
                 result = work()
             except Exception as exc:  # surfaced to the user, not swallowed
-                GLib.idle_add(lambda: (on_error or self.show_error)(exc))
+                GLib.idle_add(lambda: generation == self._session_generation and (on_error or self.show_error)(exc))
             else:
                 if on_done:
-                    GLib.idle_add(lambda: on_done(result))
+                    GLib.idle_add(lambda: generation == self._session_generation and on_done(result))
         threading.Thread(target=target, daemon=True).start()
 
     def require_client(self):
@@ -190,7 +192,15 @@ class MainWindow(Adw.ApplicationWindow):
         if row is not None:
             self.stack.set_visible_child_name(row.page_name)
 
+    def _new_session(self):
+        self._session_generation += 1
+        self.me = None
+        self.categories = []; self.locations = []; self.items = []
+        self.items_total = 0; self.selected_item = None
+        self.photo_cache.clear()
+
     def connect_client(self, show_errors=True):
+        self._new_session()
         try:
             self.client = APIClient(self.config.server_url, self.config.token)
         except APIError as exc:
@@ -504,7 +514,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.detail_box.append(actions)
 
     def _load_photo(self, photo_id, picture):
-        cached = self.photo_cache.get(photo_id)
+        cached = self.photo_cache.get((self._session_generation, photo_id))
         if cached is not None:
             picture.set_paintable(cached)
             return
@@ -517,7 +527,7 @@ class MainWindow(Adw.ApplicationWindow):
                 texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
             except GLib.Error:
                 return
-            self.photo_cache[photo_id] = texture
+            self.photo_cache[(self._session_generation, photo_id)] = texture
             picture.set_paintable(texture)
         self.run_async(lambda: client.photo_data(photo_id), on_done=done,
                        on_error=lambda _exc: None)
@@ -550,7 +560,7 @@ class MainWindow(Adw.ApplicationWindow):
         if not self.guard_write():
             return
         client, item = self.client, self.selected_item
-        self.photo_cache.pop(photo_id, None)
+        self.photo_cache.pop((self._session_generation, photo_id), None)
         self.run_async(lambda: client.delete_photo(photo_id),
                        on_done=lambda _r: self._reload_item(item["id"]))
 
@@ -1123,6 +1133,8 @@ class MainWindow(Adw.ApplicationWindow):
         if not token:
             self.show_toast("Enter the token from `agentic token`.")
             return
+        self._new_session()
+        self.client = None
         self.config.server_url = url
         self.config.token = token
         # Verify before persisting, like the Mac/Android clients.
@@ -1145,6 +1157,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.run_async(work, on_done=done)
 
     def _forget_token(self):
+        self._new_session()
         self.token_entry.set_text("")
         self.client = None
         self.me = None

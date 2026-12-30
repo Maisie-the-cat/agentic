@@ -466,6 +466,18 @@ class InventoryRepository(
                     )
                 }
                 val page: SyncResponseDto = api.sync(since = cursor, limit = 500)
+                if (page.resetRequired && page.mode != "snapshot") {
+                    throw IllegalStateException(
+                        "The server asked for a sync reset but sent no " +
+                            "snapshot; keeping the previous copy."
+                    )
+                }
+                if (page.mode !in setOf("snapshot", "delta")) {
+                    throw IllegalStateException(
+                        "The server sent an unknown sync mode; " +
+                            "keeping the previous copy."
+                    )
+                }
                 if (page.mode == "snapshot" || page.snapshot != null) {
                     val snap = page.snapshot ?: throw IllegalStateException(
                         "The server sent a snapshot sync with no snapshot; " +
@@ -554,6 +566,23 @@ class InventoryRepository(
         )
     }
 
+    private inline fun <reified T> decodeChange(
+        change: com.agentic.inventory.data.dto.SyncChangeDto,
+    ): T {
+        val data = change.data ?: throw IllegalStateException(
+            "The server sent a ${change.entity} change with no data; " +
+                "keeping the previous copy."
+        )
+        return try {
+            ApiJson.decodeFromJsonElement<T>(data)
+        } catch (e: Exception) {
+            throw IllegalStateException(
+                "The server sent a malformed ${change.entity} change; " +
+                    "keeping the previous copy.", e,
+            )
+        }
+    }
+
     /** Apply a fetched sync inside the caller's transaction. */
     private suspend fun applySync(fetched: FetchedSync) {
         val snapshot = fetched.snapshotItems
@@ -584,12 +613,12 @@ class InventoryRepository(
                     itemsById.remove(change.id)
                     itemDao.delete(change.id)
                 } else {
-                    val dto = change.data?.let {
-                        runCatching {
-                            ApiJson.decodeFromJsonElement<ItemDto>(it)
-                        }.getOrNull()
-                    }
-                    if (dto != null) putItem(ItemEntity.fromDto(dto))
+                    val dto = decodeChange<ItemDto>(change)
+                    if (dto.id != change.id) throw IllegalStateException(
+                        "The server sent a mismatched item change; " +
+                            "keeping the previous copy."
+                    )
+                    putItem(ItemEntity.fromDto(dto))
                 }
                 "category" -> if (change.action == "delete") {
                     categoryDao.delete(change.id)
@@ -600,11 +629,16 @@ class InventoryRepository(
                         } else e
                     }
                 } else {
-                    change.data?.let {
-                        runCatching {
-                            ApiJson.decodeFromJsonElement<CategoryDto>(it)
-                        }.getOrNull()
-                    }?.let { categoryDao.upsert(CategoryEntity.fromDto(it)) }
+                    val dto = decodeChange<CategoryDto>(change)
+                    if (dto.id != change.id) throw IllegalStateException(
+                        "The server sent a mismatched category change; " +
+                            "keeping the previous copy."
+                    )
+                    categoryDao.upsert(CategoryEntity.fromDto(dto))
+                    itemDao.renameCategory(dto.id, dto.name)
+                    itemsById.replaceAll { _, e ->
+                        if (e.categoryId == dto.id) e.copy(categoryName = dto.name) else e
+                    }
                 }
                 "location" -> if (change.action == "delete") {
                     locationDao.delete(change.id)
@@ -616,18 +650,24 @@ class InventoryRepository(
                         } else e
                     }
                 } else {
-                    change.data?.let {
-                        runCatching {
-                            ApiJson.decodeFromJsonElement<LocationDto>(it)
-                        }.getOrNull()
-                    }?.let { locationDao.upsert(LocationEntity.fromDto(it)) }
+                    val dto = decodeChange<LocationDto>(change)
+                    if (dto.id != change.id) throw IllegalStateException(
+                        "The server sent a mismatched location change; " +
+                            "keeping the previous copy."
+                    )
+                    locationDao.upsert(LocationEntity.fromDto(dto))
+                    itemDao.renameLocation(dto.id, dto.name)
+                    itemsById.replaceAll { _, e ->
+                        if (e.locationId == dto.id) e.copy(locationName = dto.name) else e
+                    }
                 }
                 "loan" -> {
                     val loan = if (change.action == "delete") null else {
-                        change.data?.let {
-                            runCatching {
-                                ApiJson.decodeFromJsonElement<LoanDto>(it)
-                            }.getOrNull()
+                        decodeChange<LoanDto>(change).also {
+                            if (it.id != change.id) throw IllegalStateException(
+                                "The server sent a mismatched loan change; " +
+                                    "keeping the previous copy."
+                            )
                         }
                     }
                     val itemId = loan?.itemId
@@ -653,10 +693,11 @@ class InventoryRepository(
                 }
                 "photo" -> {
                     val photo = if (change.action == "delete") null else {
-                        change.data?.let {
-                            runCatching {
-                                ApiJson.decodeFromJsonElement<PhotoDto>(it)
-                            }.getOrNull()
+                        decodeChange<PhotoDto>(change).also {
+                            if (it.id != change.id) throw IllegalStateException(
+                                "The server sent a mismatched photo change; " +
+                                    "keeping the previous copy."
+                            )
                         }
                     }
                     val itemId = photo?.itemId
@@ -677,9 +718,14 @@ class InventoryRepository(
                 }
                 // "tag" changes need no cache work: tags live on the
                 // item rows, and item_tags writes arrive as item
-                // upserts. Unknown entities are ignored so a newer
-                // server cannot break this client's sync.
-                else -> Unit
+                // upserts. Unknown entities abort the sync rather
+                // than advancing the cursor past data this client
+                // cannot apply (which would diverge permanently).
+                "tag" -> Unit
+                else -> throw IllegalStateException(
+                    "The server sent an unknown sync entity " +
+                        "'${change.entity}'; keeping the previous copy."
+                )
             }
         }
     }

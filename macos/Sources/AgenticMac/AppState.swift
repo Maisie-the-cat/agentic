@@ -73,7 +73,8 @@ final class AppState: ObservableObject {
 
     private(set) var client: APIClient?
     private let keychain = KeychainStore()
-    private let photoCache = NSCache<NSNumber, NSImage>()
+    private let photoCache = NSCache<NSString, NSImage>()
+    private var sessionGeneration = 0
 
     init() {
         serverURLText = UserDefaults.standard.string(forKey: "serverURL") ?? "http://127.0.0.1:8471"
@@ -108,6 +109,10 @@ final class AppState: ObservableObject {
     }
 
     private func connect(url: URL, token: String, saveToken: Bool) async {
+        sessionGeneration += 1
+        let generation = sessionGeneration
+        client = nil; me = nil; categories = []; locations = []; tags = []
+        backupStatus = nil; photoCache.removeAllObjects(); dataVersion += 1
         isConnecting = true
         connectionError = nil
         defer { isConnecting = false }
@@ -115,6 +120,7 @@ final class AppState: ObservableObject {
         do {
             _ = try await candidate.health()
             let me = try await candidate.me()
+            guard generation == sessionGeneration else { return }
             client = candidate
             self.me = me
             serverURLText = url.absoluteString
@@ -127,13 +133,15 @@ final class AppState: ObservableObject {
             await refreshReferenceData()
             await refreshBackupStatus()
         } catch let error as APIError {
-            connectionError = error.userMessage
+            if generation == sessionGeneration { connectionError = error.userMessage }
         } catch {
-            connectionError = error.localizedDescription
+            if generation == sessionGeneration { connectionError = error.localizedDescription }
         }
     }
 
     func disconnect(forgetToken: Bool) {
+        sessionGeneration += 1
+        dataVersion += 1
         client = nil
         me = nil
         categories = []
@@ -146,10 +154,12 @@ final class AppState: ObservableObject {
 
     func refreshReferenceData() async {
         guard let client else { return }
+        let generation = sessionGeneration
         do {
             let fetchedCategories = try await client.categories()
             let fetchedLocations = try await client.locations()
             let fetchedTags = try await client.tags()
+            guard generation == sessionGeneration, self.client === client else { return }
             categories = fetchedCategories.sorted {
                 $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
             }
@@ -166,7 +176,11 @@ final class AppState: ObservableObject {
 
     func refreshBackupStatus() async {
         guard let client else { return }
-        backupStatus = try? await client.backupStatus()
+        let generation = sessionGeneration
+        let status = try? await client.backupStatus()
+        if generation == sessionGeneration, self.client === client {
+            backupStatus = status
+        }
     }
 
     func markDataChanged() {
@@ -190,17 +204,20 @@ final class AppState: ObservableObject {
     /// Authenticated photo fetch with an in-memory cache (photo bytes
     /// are immutable per ID, per the server's cache headers).
     func photoImage(id: Int64) async -> NSImage? {
-        if let cached = photoCache.object(forKey: NSNumber(value: id)) {
+        let generation = sessionGeneration
+        let key = "\(generation):\(id)" as NSString
+        if let cached = photoCache.object(forKey: key) {
             return cached
         }
         guard let client, let data = try? await client.photoData(id: id),
+              generation == sessionGeneration, self.client === client,
               let image = NSImage(data: data) else { return nil }
-        photoCache.setObject(image, forKey: NSNumber(value: id))
+        photoCache.setObject(image, forKey: key)
         return image
     }
 
     func evictPhoto(id: Int64) {
-        photoCache.removeObject(forKey: NSNumber(value: id))
+        photoCache.removeObject(forKey: "\(sessionGeneration):\(id)" as NSString)
     }
 }
 
