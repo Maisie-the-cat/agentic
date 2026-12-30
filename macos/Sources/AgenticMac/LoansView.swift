@@ -8,6 +8,13 @@ struct LoansView: View {
     @State private var filter: LoanFilter = .active
     @State private var isLoading = false
     @State private var errorMessage: String?
+    @State private var loadGeneration = 0
+    /// Next server offset; the loans endpoint has no total, so a
+    /// full page means there may be more (shown explicitly, never
+    /// silently truncated at the first page).
+    @State private var nextOffset = 0
+    @State private var hasMore = false
+    private let pageSize = 500
 
     private enum LoanFilter: String, CaseIterable, Identifiable {
         case active, returned, all
@@ -41,8 +48,27 @@ struct LoansView: View {
                         ? "Lend an item from its detail page and it will show up here."
                         : "Loan history will appear here.")
             } else {
-                List(loans) { loan in
-                    loanRow(loan)
+                List {
+                    ForEach(loans) { loan in
+                        loanRow(loan)
+                            .onAppear {
+                                if loan.id == loans.last?.id, hasMore {
+                                    Task { await loadMore() }
+                                }
+                            }
+                    }
+                    if hasMore {
+                        HStack {
+                            Text("Showing \(loans.count) loans — there may be more.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Load More") {
+                                Task { await loadMore() }
+                            }
+                            .disabled(isLoading)
+                        }
+                    }
                 }
             }
         }
@@ -120,10 +146,35 @@ struct LoansView: View {
 
     private func load() async {
         guard let client = state.client else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        let active = filter.activeValue
         isLoading = true
-        defer { isLoading = false }
+        defer { if generation == loadGeneration { isLoading = false } }
         _ = await perform($errorMessage) {
-            loans = try await client.loans(active: filter.activeValue, limit: 500)
+            let page = try await client.loans(active: active, limit: pageSize)
+            guard generation == loadGeneration else { return }
+            loans = page
+            nextOffset = page.count
+            hasMore = page.count == pageSize
+        }
+    }
+
+    private func loadMore() async {
+        guard let client = state.client, !isLoading, hasMore else { return }
+        let generation = loadGeneration
+        let active = filter.activeValue
+        let offset = nextOffset
+        isLoading = true
+        defer { if generation == loadGeneration { isLoading = false } }
+        _ = await perform($errorMessage) {
+            let page = try await client.loans(active: active, limit: pageSize,
+                                              offset: offset)
+            guard generation == loadGeneration else { return }
+            let known = Set(loans.map(\.id))
+            loans.append(contentsOf: page.filter { !known.contains($0.id) })
+            nextOffset = offset + page.count
+            hasMore = page.count == pageSize
         }
     }
 

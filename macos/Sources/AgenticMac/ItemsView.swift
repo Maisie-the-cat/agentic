@@ -16,6 +16,13 @@ struct ItemsView: View {
     @State private var errorMessage: String?
     @State private var showingEditor = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var loadGeneration = 0
+    /// Next server offset to request. Tracked separately from
+    /// `items.count`: de-duplication can make the visible count
+    /// smaller than the number of rows the server has sent, and
+    /// re-requesting the same offset would loop/stall.
+    @State private var nextOffset = 0
+    @State private var paginationStalled = false
 
     private let pageSize = 100
 
@@ -53,6 +60,7 @@ struct ItemsView: View {
         .onChange(of: locationFilter) { _, _ in Task { await reload() } }
         .onChange(of: loanedFilter) { _, _ in Task { await reload() } }
         .onChange(of: sort) { _, _ in Task { await reload() } }
+        .onDisappear { searchTask?.cancel() }
     }
 
     @ToolbarContentBuilder
@@ -68,7 +76,7 @@ struct ItemsView: View {
                 Picker("Location", selection: $locationFilter) {
                     Text("All locations").tag(Int64?.none)
                     ForEach(state.locations) { location in
-                        Text(locationPath(for: location, in: state.locations))
+                        Text(state.locationPath(id: location.id))
                             .tag(Int64?.some(location.id))
                     }
                 }
@@ -125,7 +133,7 @@ struct ItemsView: View {
                     ItemRow(item: item)
                         .tag(item.id)
                         .onAppear {
-                            if item.id == items.last?.id, items.count < total {
+                            if item.id == items.last?.id, hasMore {
                                 Task { await loadMore() }
                             }
                         }
@@ -143,6 +151,17 @@ struct ItemsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if paginationStalled {
+                    Text("Server returned no more items")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if hasMore {
+                    Button("Load More") {
+                        Task { await loadMore() }
+                    }
+                    .controlSize(.small)
+                    .disabled(isLoading)
+                }
                 if isLoading { ProgressView().controlSize(.small) }
             }
             .padding(.horizontal, 12)
@@ -176,14 +195,27 @@ struct ItemsView: View {
         return query
     }
 
+    private var hasMore: Bool {
+        !paginationStalled && nextOffset < total
+    }
+
     private func reload() async {
         guard let client = state.client else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        // Snapshot the query: filter/search state may change while
+        // the request is in flight, and this response belongs to
+        // the snapshot, not to whatever the UI shows by then.
+        let query = makeQuery(offset: 0)
         isLoading = true
-        defer { isLoading = false }
+        defer { if generation == loadGeneration { isLoading = false } }
         _ = await perform($errorMessage) {
-            let page = try await client.items(query: makeQuery(offset: 0))
+            let page = try await client.items(query: query)
+            guard generation == loadGeneration else { return }
             items = page.items
-            total = page.total
+            total = max(page.total, Int64(page.items.count))
+            nextOffset = page.items.count
+            paginationStalled = page.items.isEmpty && total > 0
             // Selection is kept even if filtered out of this page:
             // the detail pane reloads by ID and shows its own
             // unavailable state if the item is gone.
@@ -191,14 +223,26 @@ struct ItemsView: View {
     }
 
     private func loadMore() async {
-        guard let client = state.client, !isLoading, items.count < total else { return }
+        guard let client = state.client, !isLoading, hasMore else { return }
+        let generation = loadGeneration
+        let offset = nextOffset
+        let query = makeQuery(offset: offset)
         isLoading = true
-        defer { isLoading = false }
+        defer { if generation == loadGeneration { isLoading = false } }
         _ = await perform($errorMessage) {
-            let page = try await client.items(query: makeQuery(offset: items.count))
+            let page = try await client.items(query: query)
+            guard generation == loadGeneration else { return }
             let known = Set(items.map(\.id))
             items.append(contentsOf: page.items.filter { !known.contains($0.id) })
-            total = page.total
+            total = max(page.total, Int64(items.count))
+            // Advance by rows received, not rows kept, so a page of
+            // duplicates cannot be re-requested forever.
+            nextOffset = offset + page.items.count
+            if page.items.isEmpty {
+                // Server claims more exist but sent none: say so
+                // instead of silently stopping (or looping).
+                paginationStalled = Int64(nextOffset) < total
+            }
         }
     }
 }

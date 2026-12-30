@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var householdUsers: [HouseholdUser] = []
     @State private var errorMessage: String?
     @State private var showingForgetConfirm = false
+    @State private var loadGeneration = 0
 
     var body: some View {
         Form {
@@ -143,10 +144,16 @@ struct SettingsView: View {
     }
 
     private func loadHousehold() async {
+        loadGeneration += 1
+        let generation = loadGeneration
         guard state.isAdmin, let client = state.client else {
             householdUsers = []
             return
         }
-        householdUsers = (try? await client.householdUsers()) ?? []
+        // A failure must not look like "no household users".
+        _ = await perform($errorMessage) {
+            let users = try await client.householdUsers()
+            if generation == loadGeneration { householdUsers = users }
+        }
     }
 }

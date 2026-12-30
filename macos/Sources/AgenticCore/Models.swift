@@ -4,6 +4,28 @@ import Foundation
 // Decoding is deliberately tolerant (missing fields fall back to
 // empty defaults) so an older or newer server does not break the
 // whole client over one additive field.
+//
+// Decoding is also defensive against a malformed/hostile server:
+// counts are clamped non-negative, ratings outside 0...5 become
+// unrated, non-finite averages become nil, and tag/photo lists are
+// de-duplicated and capped at the server's own maxima so duplicate
+// identities cannot reach SwiftUI lists. Nothing here traps on
+// values like Int64.min.
+
+/// Non-negative clamp that is safe for Int64.min.
+func clampedCount(_ value: Int64) -> Int64 { value < 0 ? 0 : value }
+
+/// Finite Double or nil (JSON numbers like 1e999 decode as inf).
+func finiteOrNil(_ value: Double?) -> Double? {
+    guard let value, value.isFinite else { return nil }
+    return value
+}
+
+/// Order-preserving de-duplication (first occurrence wins).
+func deduplicated<T: Hashable>(_ values: [T]) -> [T] {
+    var seen = Set<T>()
+    return values.filter { seen.insert($0).inserted }
+}
 
 public struct Me: Codable, Equatable, Identifiable {
     public var id: Int64
@@ -21,6 +43,14 @@ public struct Me: Codable, Equatable, Identifiable {
         self.name = name
         self.role = role
         self.isAdmin = isAdmin
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(Int64.self, forKey: .id) ?? 0
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? ""
+        isAdmin = try c.decodeIfPresent(Bool.self, forKey: .isAdmin) ?? false
     }
 
     public var isReadOnly: Bool { role == "readonly" }
@@ -148,7 +178,7 @@ public struct Tag: Codable, Equatable, Identifiable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int64.self, forKey: .id)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        count = try c.decodeIfPresent(Int64.self, forKey: .count) ?? 0
+        count = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .count) ?? 0)
     }
     enum CodingKeys: String, CodingKey { case id, name, count }
 }
@@ -199,8 +229,8 @@ public struct Loan: Codable, Equatable, Identifiable, Hashable {
     public var isActive: Bool { returnedAt == nil }
 
     public var isOverdue: Bool {
-        guard isActive, let dueAt, let due = AgenticDate.parse(dueAt) else { return false }
-        return due < Date()
+        guard isActive, let dueAt else { return false }
+        return AgenticDate.isPastDue(dueAt)
     }
 }
 
@@ -283,13 +313,24 @@ public struct Item: Codable, Equatable, Identifiable, Hashable {
         locationName = try c.decodeIfPresent(String.self, forKey: .locationName) ?? ""
         barcode = try c.decodeIfPresent(String.self, forKey: .barcode) ?? ""
         isbn = try c.decodeIfPresent(String.self, forKey: .isbn) ?? ""
+        // Negative prices are malformed (server range is
+        // 0...100_000_000_000); keep the value out of money
+        // formatting/editing rather than showing a negative price.
+        // Int64.min in particular must never reach abs().
         purchasePriceCents = try c.decodeIfPresent(Int64.self, forKey: .purchasePriceCents)
+            .flatMap { (0...100_000_000_000).contains($0) ? $0 : nil }
         purchaseDate = try c.decodeIfPresent(String.self, forKey: .purchaseDate) ?? ""
         purchaseSource = try c.decodeIfPresent(String.self, forKey: .purchaseSource) ?? ""
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         rating = try c.decodeIfPresent(Int.self, forKey: .rating)
-        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
-        photoIDs = try c.decodeIfPresent([Int64].self, forKey: .photoIDs) ?? []
+            .flatMap { (1...5).contains($0) ? $0 : nil }
+        // Server maxima: 50 tags, 100 photos per item. De-duplicate
+        // so SwiftUI identity (ForEach id: \.self) stays unique.
+        tags = Array(deduplicated(
+            try c.decodeIfPresent([String].self, forKey: .tags) ?? []).prefix(50))
+        photoIDs = Array(deduplicated(
+            (try c.decodeIfPresent([Int64].self, forKey: .photoIDs) ?? [])
+                .filter { $0 > 0 }).prefix(100))
         activeLoan = try c.decodeIfPresent(Loan.self, forKey: .activeLoan)
         visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? "shared"
         ownerID = try c.decodeIfPresent(Int64.self, forKey: .ownerID)
@@ -413,7 +454,13 @@ public struct ItemPage: Codable, Equatable {
     public var total: Int64
     public init(items: [Item], total: Int64) {
         self.items = items
-        self.total = total
+        self.total = clampedCount(total)
+    }
+    enum CodingKeys: String, CodingKey { case items, total }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try c.decodeIfPresent([Item].self, forKey: .items) ?? []
+        total = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .total) ?? 0)
     }
 }
 
@@ -428,6 +475,20 @@ public struct Photo: Codable, Equatable, Identifiable {
         case id, filename, mime, size
         case itemID = "item_id"
         case createdAt = "created_at"
+    }
+    public init(id: Int64, itemID: Int64 = 0, filename: String = "",
+                mime: String = "", size: Int64 = 0, createdAt: String = "") {
+        self.id = id; self.itemID = itemID; self.filename = filename
+        self.mime = mime; self.size = clampedCount(size); self.createdAt = createdAt
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int64.self, forKey: .id)
+        itemID = try c.decodeIfPresent(Int64.self, forKey: .itemID) ?? 0
+        filename = try c.decodeIfPresent(String.self, forKey: .filename) ?? ""
+        mime = try c.decodeIfPresent(String.self, forKey: .mime) ?? ""
+        size = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .size) ?? 0)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
     }
 }
 
@@ -451,6 +512,12 @@ public struct HouseholdUser: Codable, Equatable, Identifiable, Hashable {
 
 public struct HouseholdUsersResponse: Codable, Equatable {
     public var users: [HouseholdUser]
+    enum CodingKeys: String, CodingKey { case users }
+    public init(users: [HouseholdUser]) { self.users = users }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        users = try c.decodeIfPresent([HouseholdUser].self, forKey: .users) ?? []
+    }
 }
 
 public struct BackupStatus: Codable, Equatable {
@@ -488,8 +555,11 @@ public struct BackupStatus: Codable, Equatable {
         backupDue = try c.decodeIfPresent(Bool.self, forKey: .backupDue) ?? false
         restoreTestDue = try c.decodeIfPresent(Bool.self, forKey: .restoreTestDue) ?? false
         exportReminderDue = try c.decodeIfPresent(Bool.self, forKey: .exportReminderDue) ?? false
-        backupIntervalHours = try c.decodeIfPresent(Double.self, forKey: .backupIntervalHours) ?? 24
-        exportReminderDays = try c.decodeIfPresent(Int.self, forKey: .exportReminderDays) ?? 30
+        backupIntervalHours = finiteOrNil(
+            try c.decodeIfPresent(Double.self, forKey: .backupIntervalHours))
+            .map { min(max($0, 0), 24 * 366) } ?? 24
+        exportReminderDays = min(max(
+            try c.decodeIfPresent(Int.self, forKey: .exportReminderDays) ?? 30, 0), 36500)
         lastBackupError = try c.decodeIfPresent(String.self, forKey: .lastBackupError)
         lastRestoreTestError = try c.decodeIfPresent(String.self, forKey: .lastRestoreTestError)
         lastBackupPath = try c.decodeIfPresent(String.self, forKey: .lastBackupPath)
@@ -511,8 +581,8 @@ public struct StatsBucket: Codable, Equatable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(Int64.self, forKey: .id)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        count = try c.decodeIfPresent(Int64.self, forKey: .count) ?? 0
-        valueCents = try c.decodeIfPresent(Int64.self, forKey: .valueCents) ?? 0
+        count = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .count) ?? 0)
+        valueCents = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .valueCents) ?? 0)
     }
     // Identifiable for charts/lists: name is unique within a bucket list.
     public var chartID: String { name }
@@ -547,14 +617,25 @@ public struct Stats: Codable, Equatable {
             public var rating: Int
             public var count: Int64
             public var id: Int { rating }
+            public init(rating: Int, count: Int64) {
+                self.rating = rating
+                self.count = count
+            }
         }
         enum CodingKeys: String, CodingKey { case rated, unrated, average, distribution }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            rated = try c.decodeIfPresent(Int64.self, forKey: .rated) ?? 0
-            unrated = try c.decodeIfPresent(Int64.self, forKey: .unrated) ?? 0
-            average = try c.decodeIfPresent(Double.self, forKey: .average)
-            distribution = try c.decodeIfPresent([RatingCount].self, forKey: .distribution) ?? []
+            rated = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .rated) ?? 0)
+            unrated = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .unrated) ?? 0)
+            average = finiteOrNil(try c.decodeIfPresent(Double.self, forKey: .average))
+                .map { min(max($0, 0), 5) }
+            // Only ratings 0...5, first entry per rating wins:
+            // duplicates would break chart identity, out-of-range
+            // values would break the chart scale.
+            var seenRatings = Set<Int>()
+            distribution = (try c.decodeIfPresent([RatingCount].self, forKey: .distribution) ?? [])
+                .filter { (0...5).contains($0.rating) && seenRatings.insert($0.rating).inserted }
+                .map { RatingCount(rating: $0.rating, count: clampedCount($0.count)) }
         }
         public init() { rated = 0; unrated = 0; average = nil; distribution = [] }
     }
@@ -574,11 +655,14 @@ public struct Stats: Codable, Equatable {
         }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            pricedItems = try c.decodeIfPresent(Int64.self, forKey: .pricedItems) ?? 0
-            unpricedItems = try c.decodeIfPresent(Int64.self, forKey: .unpricedItems) ?? 0
+            pricedItems = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .pricedItems) ?? 0)
+            unpricedItems = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .unpricedItems) ?? 0)
             minCents = try c.decodeIfPresent(Int64.self, forKey: .minCents)
+                .map(clampedCount)
             maxCents = try c.decodeIfPresent(Int64.self, forKey: .maxCents)
-            averageCents = try c.decodeIfPresent(Double.self, forKey: .averageCents)
+                .map(clampedCount)
+            averageCents = finiteOrNil(try c.decodeIfPresent(Double.self, forKey: .averageCents))
+                .map { max($0, 0) }
         }
         public init() { pricedItems = 0; unpricedItems = 0; minCents = nil; maxCents = nil; averageCents = nil }
     }
@@ -602,13 +686,13 @@ public struct Stats: Codable, Equatable {
         }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            withoutPhoto = try c.decodeIfPresent(Int64.self, forKey: .withoutPhoto) ?? 0
-            withoutLocation = try c.decodeIfPresent(Int64.self, forKey: .withoutLocation) ?? 0
-            withoutCategory = try c.decodeIfPresent(Int64.self, forKey: .withoutCategory) ?? 0
-            withoutBarcodeOrISBN = try c.decodeIfPresent(Int64.self, forKey: .withoutBarcodeOrISBN) ?? 0
-            photos = try c.decodeIfPresent(Int64.self, forKey: .photos) ?? 0
-            duplicateBarcodeGroups = try c.decodeIfPresent(Int64.self, forKey: .duplicateBarcodeGroups) ?? 0
-            duplicateBarcodeItems = try c.decodeIfPresent(Int64.self, forKey: .duplicateBarcodeItems) ?? 0
+            withoutPhoto = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .withoutPhoto) ?? 0)
+            withoutLocation = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .withoutLocation) ?? 0)
+            withoutCategory = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .withoutCategory) ?? 0)
+            withoutBarcodeOrISBN = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .withoutBarcodeOrISBN) ?? 0)
+            photos = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .photos) ?? 0)
+            duplicateBarcodeGroups = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .duplicateBarcodeGroups) ?? 0)
+            duplicateBarcodeItems = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .duplicateBarcodeItems) ?? 0)
         }
         public init() {
             withoutPhoto = 0; withoutLocation = 0; withoutCategory = 0
@@ -622,8 +706,8 @@ public struct Stats: Codable, Equatable {
         public var privateCount: Int64
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            shared = try c.decodeIfPresent(Int64.self, forKey: .shared) ?? 0
-            privateCount = try c.decodeIfPresent(Int64.self, forKey: .privateCount) ?? 0
+            shared = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .shared) ?? 0)
+            privateCount = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .privateCount) ?? 0)
         }
         public init() { shared = 0; privateCount = 0 }
         enum CodingKeys: String, CodingKey {
@@ -643,9 +727,9 @@ public struct Stats: Codable, Equatable {
         }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            last30Days = try c.decodeIfPresent(Int64.self, forKey: .last30Days) ?? 0
-            last90Days = try c.decodeIfPresent(Int64.self, forKey: .last90Days) ?? 0
-            last365Days = try c.decodeIfPresent(Int64.self, forKey: .last365Days) ?? 0
+            last30Days = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .last30Days) ?? 0)
+            last90Days = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .last90Days) ?? 0)
+            last365Days = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .last365Days) ?? 0)
         }
         public init() { last30Days = 0; last90Days = 0; last365Days = 0 }
     }
@@ -663,11 +747,11 @@ public struct Stats: Codable, Equatable {
         }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            active = try c.decodeIfPresent(Int64.self, forKey: .active) ?? 0
-            overdue = try c.decodeIfPresent(Int64.self, forKey: .overdue) ?? 0
-            dueNext7Days = try c.decodeIfPresent(Int64.self, forKey: .dueNext7Days) ?? 0
-            returned = try c.decodeIfPresent(Int64.self, forKey: .returned) ?? 0
-            averageLoanDays = try c.decodeIfPresent(Double.self, forKey: .averageLoanDays)
+            active = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .active) ?? 0)
+            overdue = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .overdue) ?? 0)
+            dueNext7Days = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .dueNext7Days) ?? 0)
+            returned = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .returned) ?? 0)
+            averageLoanDays = finiteOrNil(try c.decodeIfPresent(Double.self, forKey: .averageLoanDays)).map { max($0, 0) }
         }
         public init() { active = 0; overdue = 0; dueNext7Days = 0; returned = 0; averageLoanDays = nil }
     }
@@ -690,11 +774,11 @@ public struct Stats: Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        totalItems = try c.decodeIfPresent(Int64.self, forKey: .totalItems) ?? 0
+        totalItems = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .totalItems) ?? 0)
         byCategory = try c.decodeIfPresent([StatsBucket].self, forKey: .byCategory) ?? []
         byLocation = try c.decodeIfPresent([StatsBucket].self, forKey: .byLocation) ?? []
-        totalValueCents = try c.decodeIfPresent(Int64.self, forKey: .totalValueCents) ?? 0
-        activeLoans = try c.decodeIfPresent(Int64.self, forKey: .activeLoans) ?? 0
+        totalValueCents = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .totalValueCents) ?? 0)
+        activeLoans = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .activeLoans) ?? 0)
         byTag = try c.decodeIfPresent([StatsBucket].self, forKey: .byTag) ?? []
         byFormat = try c.decodeIfPresent([StatsBucket].self, forKey: .byFormat) ?? []
         byPlatform = try c.decodeIfPresent([StatsBucket].self, forKey: .byPlatform) ?? []
