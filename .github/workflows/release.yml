@@ -1,7 +1,8 @@
 name: Release
 
 # Tag-driven release pipeline: pushing a version tag (vMAJOR.MINOR.PATCH,
-# optionally with a -prerelease suffix) builds the signed Android APK
+# optionally with a -prerelease suffix) builds the signed Android APKs
+# (phone + Wear OS companion, same signing key for Data Layer delivery)
 # and cross-compiled server tarballs, generates SHA256SUMS, and
 # publishes (or updates) the GitHub Release for that tag.
 #
@@ -130,7 +131,7 @@ jobs:
           retention-days: 7
 
   android:
-    name: Signed Android APK
+    name: Signed Android APKs (phone + wear)
     needs: meta
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -145,7 +146,7 @@ jobs:
       - uses: ./.github/actions/setup-android
       - name: Unit tests
         run: ./gradlew --no-daemon testDebugUnitTest
-      - name: Assemble signed release APK
+      - name: Assemble signed release APKs (phone + wear)
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -165,11 +166,15 @@ jobs:
           export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
           ./gradlew --no-daemon assembleRelease
           APK="$(find app/build/outputs/apk/release -name '*.apk' | head -1)"
+          WEAR_APK="$(find wear/build/outputs/apk/release -name '*.apk' | head -1)"
           test -n "$APK"
+          test -n "$WEAR_APK"
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)"
           "$APKSIGNER" verify --verbose --print-certs "$APK"
+          "$APKSIGNER" verify --verbose --print-certs "$WEAR_APK"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp "$APK" "$GITHUB_WORKSPACE/dist/agentic-${TAG}.apk"
+          cp "$WEAR_APK" "$GITHUB_WORKSPACE/dist/agentic-${TAG}-wear.apk"
           ls -l "$GITHUB_WORKSPACE/dist"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -214,6 +219,7 @@ jobs:
             echo "## agentic ${TAG}"
             echo
             echo "- **Android**: \`agentic-${TAG}.apk\` (signed release build; sideload it, or update in place over a previous signed build)."
+            echo "- **Wear OS**: \`agentic-${TAG}-wear.apk\` (signed with the same key; sideload to a Wear OS 3+ watch, then enter your server on the watch or use Settings -> Send to watch on the phone). Not yet verified on watch hardware."
             echo "- **Server**: \`agentic-${TAG}-<os>-<arch>.tar.gz\` for macOS (darwin), Linux and Windows. Unpack and run \`agentic serve\`; see the README in the tarball."
             echo "- **Checksums**: verify downloads with \`sha256sum -c SHA256SUMS\`."
             echo

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Agentic</string>
+    <string name="tile_label">Agentic loans</string>
+    <string name="complication_label">Agentic loans</string>
+</resources>
