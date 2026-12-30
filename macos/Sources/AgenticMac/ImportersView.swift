@@ -137,7 +137,7 @@ struct ImportersView: View {
     }
 
     private func export(format: String) async {
-        guard let client = state.client else { return }
+        guard !isExporting, let client = state.client else { return }
         let session = state.currentSession
         isExporting = true
         defer { isExporting = false }

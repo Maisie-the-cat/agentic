@@ -207,7 +207,7 @@ struct CategoryEditorView: View {
     }
 
     private func save() async {
-        guard let client = state.client else { return }
+        guard !isSaving, let client = state.client else { return }
         if name.trimmingCharacters(in: .whitespaces).count > 200
             || icon.trimmingCharacters(in: .whitespaces).count > 100 {
             errorMessage = "Name can be at most 200 characters and icon at most 100."
@@ -396,6 +396,18 @@ struct LocationEditorView: View {
         locationParentCandidates(state.locations, excluding: existing?.id)
     }
 
+    /// First 1000 candidates plus the current parent if beyond
+    /// them (see ItemEditorView.categoryOptions).
+    private var parentOptions: [Location] {
+        var options = Array(parentCandidates.prefix(1000))
+        if let parentID,
+           !options.contains(where: { $0.id == parentID }),
+           let selected = parentCandidates.first(where: { $0.id == parentID }) {
+            options.append(selected)
+        }
+        return options
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(existing == nil ? "Add Location" : "Edit Location")
@@ -412,7 +424,7 @@ struct LocationEditorView: View {
                         Text("(current parent #\(parentID), not in list — kept)")
                             .tag(Int64?.some(parentID))
                     }
-                    ForEach(Array(parentCandidates.prefix(1000))) { location in
+                    ForEach(parentOptions) { location in
                         Text(state.locationPath(id: location.id))
                             .tag(Int64?.some(location.id))
                     }
@@ -453,7 +465,7 @@ struct LocationEditorView: View {
     }
 
     private func save() async {
-        guard let client = state.client else { return }
+        guard !isSaving, let client = state.client else { return }
         if name.trimmingCharacters(in: .whitespaces).count > 200
             || notes.trimmingCharacters(in: .whitespaces).count > 2000 {
             errorMessage = "Name can be at most 200 characters and notes at most 2000."

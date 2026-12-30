@@ -380,12 +380,26 @@ struct ItemDetailView: View {
                     let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?
                         .fileSize ?? 0
                     guard size > 0, size <= APILimits.photoBytes else {
+                        failure = size == 0
+                            ? "\(url.lastPathComponent) is empty or unreadable."
+                            : "\(url.lastPathComponent) is larger than the "
+                                + "10 MiB photo limit."
+                        if accessed { url.stopAccessingSecurityScopedResource() }
+                        break
+                    }
+                    // Bounded read, not Data(contentsOf:): the size
+                    // check above is metadata, and a file that grew
+                    // (or lies about its size) must not be loaded
+                    // whole into memory before the cap is re-checked.
+                    let handle = try FileHandle(forReadingFrom: url)
+                    let data = try handle.read(upToCount: APILimits.photoBytes + 1) ?? Data()
+                    try? handle.close()
+                    guard !data.isEmpty, data.count <= APILimits.photoBytes else {
                         failure = "\(url.lastPathComponent) is larger than the "
                             + "10 MiB photo limit."
                         if accessed { url.stopAccessingSecurityScopedResource() }
                         break
                     }
-                    let data = try Data(contentsOf: url)
                     let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
                         ?? "application/octet-stream"
                     let key = photoUploadKeys[url.path]
@@ -486,7 +500,7 @@ struct LoanSheet: View {
     }
 
     private func save() async {
-        guard let client = state.client else { return }
+        guard !isSaving, let client = state.client else { return }
         isSaving = true
         defer { isSaving = false }
         let input = LoanInput(

@@ -136,8 +136,19 @@ class Config:
             self.token_storage = "file"
 
     def _token_bound_ok(self):
-        return not self.token_server_url \
-            or self.token_server_url == self.server_url
+        if not self.token_server_url:
+            return True
+        if self.token_server_url == self.server_url:
+            return True
+        # Equivalent spellings of one server (host case, root dot,
+        # explicit default port, pasted /api/v1) are the same
+        # binding; anything else is a different server.
+        try:
+            from .api import normalise_server_url
+            return (normalise_server_url(self.token_server_url)
+                    == normalise_server_url(self.server_url))
+        except Exception:
+            return False
 
     def save(self):
         """Persist settings; returns where the token ended up."""
@@ -166,21 +177,32 @@ class Config:
             if not stored:
                 data["token"] = self.token
                 stored = "file"
-        else:
-            self.token_server_url = ""
-            if self._clear_secret_on_save and self._secret is not None:
+        elif self._clear_secret_on_save:
+            if self._secret is not None:
                 # Forget must not fail silently: if the keyring still
                 # holds the token it would resurrect on next launch.
                 # Propagate so the UI can say so; the config file is
                 # not rewritten claiming a forget that did not happen.
                 self._secret.clear()
-                self._clear_secret_on_save = False
+            self._clear_secret_on_save = False
+            self.token_server_url = ""
+        elif self.token_server_url:
+            # Routine save with no token loaded (appearance change,
+            # or a token bound to a different server than the one
+            # now in server_url): the keyring may still hold that
+            # token, so its binding must survive this save. Erasing
+            # it would make the stored token "legacy/unbound" and
+            # the next launch would load it for whatever server_url
+            # then says -- sending one server's token to another.
+            data["token_server_url"] = self.token_server_url
         # Write via a fresh fd with 0600 so a pre-existing looser file
         # is tightened, and rename so a crash cannot truncate settings.
         tmp = f"{self.path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, (json.dumps(data, indent=2) + "\n").encode())
+            payload = (json.dumps(data, indent=2) + "\n").encode()
+            while payload:  # os.write may write only part
+                payload = payload[os.write(fd, payload):]
         finally:
             os.close(fd)
         try:

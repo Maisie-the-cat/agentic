@@ -221,8 +221,8 @@ struct ItemsView: View {
             guard generation == loadGeneration else { return }
             items = page.items
             total = max(page.total, Int64(page.items.count))
-            nextOffset = page.items.count
-            paginationStalled = page.items.isEmpty && total > 0
+            nextOffset = page.receivedCount
+            paginationStalled = page.receivedCount == 0 && total > 0
             // Selection is kept even if filtered out of this page:
             // the detail pane reloads by ID and shows its own
             // unavailable state if the item is gone.
@@ -245,13 +245,13 @@ struct ItemsView: View {
             total = max(page.total, Int64(items.count))
             // Advance by rows received, not rows kept, so a page of
             // duplicates cannot be re-requested forever.
-            nextOffset = offset + page.items.count
-            if !page.items.isEmpty && fresh.isEmpty {
+            nextOffset = offset + page.receivedCount
+            if page.receivedCount > 0 && fresh.isEmpty {
                 // Whole page was duplicates: the server is repeating
                 // itself; stop instead of paging to the offset clamp.
                 paginationStalled = true
             }
-            if page.items.isEmpty {
+            if page.receivedCount == 0 {
                 // Server claims more exist but sent none: say so
                 // instead of silently stopping (or looping).
                 paginationStalled = Int64(nextOffset) < total

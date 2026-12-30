@@ -412,27 +412,78 @@ public enum ServerURL {
             || (v4[0] == 100 && (64...127).contains(v4[1]))
     }
 
+    /// Strict IPv6 literal fields (1-4 hex digits per group, at
+    /// most one "::", optional embedded dotted quad last), or nil.
+    /// Checking only the first group would call "fd00:zzzz" local:
+    /// it is not an address at all, and cleartext policy must not
+    /// be decided by a prefix.
+    static func ipv6Groups(_ host: String) -> [Int]? {
+        var text = host
+        var embeddedV4: [Int]?
+        if text.contains(".") {
+            guard let colon = text.lastIndex(of: ":"),
+                  let v4 = ipv4Fields(String(text[text.index(after: colon)...]))
+            else { return nil }
+            embeddedV4 = v4
+            text = String(text[...colon]) + "0:0"
+        }
+        let halves = text.components(separatedBy: "::")
+        guard halves.count <= 2 else { return nil }
+        func groups(_ part: String) -> [Int]? {
+            if part.isEmpty { return [] }
+            var values: [Int] = []
+            for group in part.split(separator: ":", omittingEmptySubsequences: false) {
+                guard (1...4).contains(group.count),
+                      group.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                      let value = Int(group, radix: 16) else { return nil }
+                values.append(value)
+            }
+            return values
+        }
+        guard let head = groups(halves[0]) else { return nil }
+        var result: [Int]
+        if halves.count == 2 {
+            guard let tail = groups(halves[1]),
+                  head.count + tail.count < 8 else { return nil }
+            result = head + Array(repeating: 0,
+                                  count: 8 - head.count - tail.count) + tail
+        } else {
+            guard head.count == 8 else { return nil }
+            result = head
+        }
+        if let embeddedV4 {
+            result[6] = embeddedV4[0] << 8 | embeddedV4[1]
+            result[7] = embeddedV4[2] << 8 | embeddedV4[3]
+        }
+        return result
+    }
+
     public static func isLocalHost(_ rawHost: String) -> Bool {
         var host = rawHost.lowercased().trimmingCharacters(in: .whitespaces)
         if host.hasSuffix(".") { host.removeLast() } // FQDN root dot
-        if host == "localhost" || host.hasSuffix(".local")
-            || host.hasSuffix(".lan") || host.hasSuffix(".home.arpa")
-            || host.hasSuffix(".ts.net") { return true }
+        if host == "localhost" { return true }
+        for suffix in [".local", ".lan", ".home.arpa", ".ts.net"]
+        where host.hasSuffix(suffix) {
+            // A bare suffix (".local") or an empty label
+            // ("pi..local") is not a hostname at all.
+            let labels = host.dropLast(suffix.count)
+                .split(separator: ".", omittingEmptySubsequences: false)
+            return !labels.isEmpty && labels.allSatisfy { !$0.isEmpty }
+        }
         if let v4 = ipv4Fields(host) { return isLocalIPv4(v4) }
         if host.contains(":") {
             // Strip any zone identifier (fe80::1%en0).
             let bare = String(host.split(separator: "%").first ?? "")
-            if bare == "::1" { return true }
-            // IPv4-mapped ::ffff:a.b.c.d
-            if bare.hasPrefix("::ffff:"), let v4 = ipv4Fields(String(bare.dropFirst(7))) {
-                return isLocalIPv4(v4)
+            guard let groups = ipv6Groups(bare) else { return false }
+            if groups == [0, 0, 0, 0, 0, 0, 0, 1] { return true } // ::1
+            // IPv4-mapped ::ffff:a.b.c.d (either spelling).
+            if groups[0..<5].allSatisfy({ $0 == 0 }), groups[5] == 0xffff {
+                return isLocalIPv4([groups[6] >> 8, groups[6] & 0xff,
+                                    groups[7] >> 8, groups[7] & 0xff])
             }
-            if let firstText = bare.split(separator: ":").first, !firstText.isEmpty,
-               let first = Int(firstText, radix: 16) {
-                // fc00::/7 unique-local, fe80::/10 link-local.
-                return (0xfc00...0xfdff).contains(first)
-                    || (0xfe80...0xfebf).contains(first)
-            }
+            // fc00::/7 unique-local, fe80::/10 link-local.
+            return (0xfc00...0xfdff).contains(groups[0])
+                || (0xfe80...0xfebf).contains(groups[0])
         }
         return false
     }
@@ -478,7 +529,10 @@ public enum ServerURL {
     public static func isLoopback(_ url: URL) -> Bool {
         guard var host = url.host?.lowercased() else { return false }
         if host.hasSuffix(".") { host.removeLast() }
-        if host == "localhost" || host == "::1" { return true }
+        if host == "localhost" { return true }
+        if host.contains(":"),
+           ipv6Groups(String(host.split(separator: "%").first ?? ""))
+               == [0, 0, 0, 0, 0, 0, 0, 1] { return true }
         // 127.0.0.0/8, as a strict dotted quad — "127.evil.com" is a
         // public DNS name, not loopback.
         if let v4 = ipv4Fields(host) { return v4[0] == 127 }

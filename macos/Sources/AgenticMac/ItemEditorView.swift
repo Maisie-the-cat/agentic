@@ -62,7 +62,7 @@ struct ItemEditorView: View {
                             Text("(current category #\(categoryID), not in list — kept)")
                                 .tag(Int64?.some(categoryID))
                         }
-                        ForEach(Array(state.categories.prefix(1000))) { category in
+                        ForEach(categoryOptions) { category in
                             Text(category.name).tag(Int64?.some(category.id))
                         }
                     }
@@ -76,7 +76,7 @@ struct ItemEditorView: View {
                             Text("(current location #\(locationID), not in list — kept)")
                                 .tag(Int64?.some(locationID))
                         }
-                        ForEach(Array(state.locations.prefix(1000))) { location in
+                        ForEach(locationOptions) { location in
                             Text(state.locationPath(id: location.id)
                                  + (location.isPrivate ? " (private)" : ""))
                                 .tag(Int64?.some(location.id))
@@ -131,6 +131,29 @@ struct ItemEditorView: View {
         .onAppear { loadOnce() }
     }
 
+    /// First 1000 options, plus the current selection if it sits
+    /// beyond them: a picker whose selection has no matching tag
+    /// can silently reset to None, clearing the field on save.
+    private var categoryOptions: [ItemCategory] {
+        var options = Array(state.categories.prefix(1000))
+        if let categoryID,
+           !options.contains(where: { $0.id == categoryID }),
+           let selected = state.categories.first(where: { $0.id == categoryID }) {
+            options.append(selected)
+        }
+        return options
+    }
+
+    private var locationOptions: [Location] {
+        var options = Array(state.locations.prefix(1000))
+        if let locationID,
+           !options.contains(where: { $0.id == locationID }),
+           let selected = state.locations.first(where: { $0.id == locationID }) {
+            options.append(selected)
+        }
+        return options
+    }
+
     private func loadOnce() {
         guard !didLoad else { return }
         didLoad = true
@@ -157,6 +180,7 @@ struct ItemEditorView: View {
     }
 
     private func save() async {
+        guard !isSaving else { return }
         guard let client = state.client else {
             errorMessage = APIError.notConnected.userMessage
             return

@@ -168,9 +168,18 @@ public final class APIClient {
     // MARK: - Request plumbing
 
     private func url(path: String, query: [URLQueryItem] = []) throws -> URL {
+        // Enforce the cleartext policy here, not only in
+        // ServerURL.normalize: this client holds the bearer token,
+        // so no construction path may send it over plain HTTP to a
+        // public host (or to a URL carrying credentials), whatever
+        // the caller passed in. Local/LAN/Tailscale HTTP and public
+        // HTTPS are the only shapes allowed.
         guard let scheme = baseURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              let host = baseURL.host, !host.isEmpty else {
+              let host = baseURL.host, !host.isEmpty,
+              baseURL.user == nil, baseURL.password == nil,
+              scheme == "https" || ServerURL.isLocalHost(host),
+              baseURL.port.map({ (1...65535).contains($0) }) ?? true else {
             throw APIError.invalidServerURL
         }
         guard var components = URLComponents(
@@ -240,7 +249,8 @@ public final class APIClient {
         // the server's envelope.
         if !result.truncated,
            let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: result.data) {
-            throw APIError.http(status: http.statusCode, code: envelope.error.code,
+            throw APIError.http(status: http.statusCode,
+                                code: String(envelope.error.code.prefix(100)),
                                 message: String(envelope.error.message.prefix(500)))
         }
         throw APIError.http(status: http.statusCode, code: "http_\(http.statusCode)",
@@ -409,7 +419,7 @@ public final class APIClient {
             throw APIError.tooManyResults(limit: 10_000_000)
         }
         return ItemPage(items: try validatedList(page.items, limit: query.clampedLimit),
-                        total: page.total)
+                        total: page.total, receivedCount: page.items.count)
     }
 
     public func item(id: Int64) async throws -> Item {
@@ -533,7 +543,7 @@ public final class APIClient {
     // MARK: - Loans
 
     public func loans(active: Bool? = nil, limit: Int = 200,
-                      offset: Int = 0) async throws -> [Loan] {
+                      offset: Int = 0) async throws -> LoanPage {
         let clampedLimit = min(max(limit, 1), 1000)
         let clampedOffset = min(max(offset, 0), 1_000_000)
         var query: [URLQueryItem] = [
@@ -547,7 +557,8 @@ public final class APIClient {
         guard page.count <= clampedLimit else {
             throw APIError.tooManyResults(limit: clampedLimit)
         }
-        return try validatedList(page, limit: clampedLimit)
+        return LoanPage(loans: try validatedList(page, limit: clampedLimit),
+                        receivedCount: page.count)
     }
 
     public func loanItem(itemID: Int64, _ input: LoanInput,
