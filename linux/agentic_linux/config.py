@@ -1,0 +1,152 @@
+"""Settings + token storage.
+
+The token goes to the Secret Service (GNOME Keyring / KWallet via
+libsecret, `gir1.2-secret-1`) when that is available and a keyring
+answers. Otherwise it falls back to the JSON config file, which is
+created mode 0600 inside a 0700 directory under
+$XDG_CONFIG_HOME/agentic-linux/ (default ~/.config/agentic-linux/).
+The fallback is documented in linux/README.md and surfaced in the
+Settings screen — it protects against other local users, not against
+anything already running as you. The server URL and appearance are
+not secret and always live in the config file; the token is only
+written there when the keyring path fails.
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+
+SECRET_SCHEMA_NAME = "org.maisie-the-cat.Agentic"
+SECRET_ATTRIBUTES = {"application": "agentic-linux", "kind": "server-token"}
+
+
+def config_dir(env=None):
+    env = os.environ if env is None else env
+    base = env.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "agentic-linux")
+
+
+class _LibsecretStore:
+    """Thin wrapper; construction raises if libsecret is unusable."""
+
+    def __init__(self):
+        import gi
+
+        gi.require_version("Secret", "1")
+        from gi.repository import Secret
+
+        self._secret = Secret
+        self._schema = Secret.Schema.new(
+            SECRET_SCHEMA_NAME, Secret.SchemaFlags.NONE,
+            {k: Secret.SchemaAttributeType.STRING for k in SECRET_ATTRIBUTES})
+
+    def get(self):
+        return self._secret.password_lookup_sync(
+            self._schema, SECRET_ATTRIBUTES, None)
+
+    def set(self, token):
+        ok = self._secret.password_store_sync(
+            self._schema, SECRET_ATTRIBUTES, self._secret.COLLECTION_DEFAULT,
+            "agentic server token", token, None)
+        if not ok:
+            raise OSError("libsecret refused to store the token")
+
+    def clear(self):
+        self._secret.password_clear_sync(self._schema, SECRET_ATTRIBUTES, None)
+
+
+def _default_secret_store():
+    # No session bus (headless/SSH/CI): libsecret would try to
+    # autolaunch D-Bus and can stall; go straight to the file fallback.
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return None
+    try:
+        return _LibsecretStore()
+    except Exception:
+        return None
+
+
+class Config:
+    def __init__(self, directory=None, secret_store="auto"):
+        self.directory = directory or config_dir()
+        self.path = os.path.join(self.directory, "config.json")
+        self.server_url = ""
+        self.appearance = "system"  # system | light | dark
+        self.token = ""
+        # "libsecret" | "file" | "" (no token stored)
+        self.token_storage = ""
+        self._secret = _default_secret_store() if secret_store == "auto" else secret_store
+        self.load()
+
+    def load(self):
+        data = {}
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            data = {}
+        self.server_url = str(data.get("server_url", ""))
+        appearance = str(data.get("appearance", "system"))
+        self.appearance = appearance if appearance in ("system", "light", "dark") else "system"
+        self.token = ""
+        self.token_storage = ""
+        if self._secret is not None:
+            try:
+                found = self._secret.get()
+            except Exception:
+                found = None
+            if found:
+                self.token = found
+                self.token_storage = "libsecret"
+                return
+        if data.get("token"):
+            self.token = str(data["token"])
+            self.token_storage = "file"
+
+    def save(self):
+        """Persist settings; returns where the token ended up."""
+        os.makedirs(self.directory, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.directory, 0o700)
+        except OSError:
+            pass
+        data = {"server_url": self.server_url, "appearance": self.appearance}
+        stored = ""
+        if self.token:
+            if self._secret is not None:
+                try:
+                    self._secret.set(self.token)
+                    stored = "libsecret"
+                except Exception:
+                    stored = ""
+            if not stored:
+                data["token"] = self.token
+                stored = "file"
+        elif self._secret is not None:
+            try:
+                self._secret.clear()
+            except Exception:
+                pass
+        # Write via a fresh fd with 0600 so a pre-existing looser file
+        # is tightened, and rename so a crash cannot truncate settings.
+        tmp = self.path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (json.dumps(data, indent=2) + "\n").encode())
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+        self.token_storage = stored
+        return stored
+
+    def clear_token(self):
+        self.token = ""
+        self.save()
+
+    def file_mode(self):
+        try:
+            return stat.S_IMODE(os.stat(self.path).st_mode)
+        except OSError:
+            return None

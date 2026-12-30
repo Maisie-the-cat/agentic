@@ -27,6 +27,13 @@ your data stays on hardware you own, and can be exported at any time.
   dashboard with charts, browse/search, item detail/photos, add/edit/delete,
   categories/locations, loans, settings with dark mode, token in the
   Keychain. See [`macos/README.md`](macos/README.md).
+- **`linux/`** — native GTK4/libadwaita client for Linux arm64
+  (Raspberry Pi 5 first, any Debian/Ubuntu desktop): dashboard,
+  browse/search, item detail/photos, add/edit/delete,
+  categories/locations, loans, settings with dark mode, token in the
+  system keyring (libsecret) with a documented 0600-file fallback.
+  Packaged as an arm64 `.deb` + tarball. See
+  [`linux/README.md`](linux/README.md).
 - **`Formula/agentic.rb`** — Homebrew formula (build from source,
   `brew services` support).
 - **`docs/API.md`** — complete REST API reference.
@@ -157,6 +164,30 @@ On first launch the app searches your local network for the server
 (mDNS/DNS-SD, see below) — tap a found server to fill in its address,
 or type it manually (e.g. `http://192.168.1.10:8471`). Then enter the
 token from `agentic token` and tap **Test connection**.
+
+## Linux client (Raspberry Pi 5 / arm64)
+
+Native GTK4/libadwaita app in `linux/` (Python + PyGObject, no
+compiled code). Install the arm64 `.deb` from CI artifacts, or run
+from source:
+
+```sh
+sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-secret-1
+cd linux
+python3 -m unittest discover -s tests   # core unit tests
+python3 -m agentic_linux                # run the app
+./packaging/package.sh                  # build .deb + tarball into dist/
+```
+
+On first launch enter the server address (e.g.
+`http://192.168.1.10:8471`) and the token from `agentic token`; the
+token is verified, then stored in the system keyring when available
+(otherwise a mode-0600 config file — the Settings screen says which).
+Dashboard, items, categories, locations, loans, export and settings
+(including dark mode) mirror the server API; library importers remain
+Android-only for now. **Not yet run on real Raspberry Pi hardware** —
+full detail and the unverified list are in
+[`linux/README.md`](linux/README.md).
 
 ## Mac client
 

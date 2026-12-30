@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=agentic
+Comment=Home inventory client for your agentic server
+Exec=agentic-linux
+Icon=io.github.Maisie-the-cat.Agentic
+Terminal=false
+Categories=Utility;Database;
+Keywords=inventory;books;dvds;games;loans;
+StartupWMClass=io.github.Maisie-the-cat.Agentic
