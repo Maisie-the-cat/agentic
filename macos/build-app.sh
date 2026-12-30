@@ -24,6 +24,13 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/AgenticMac" "$APP/Contents/MacOS/AgenticMac"
 cp Support/Info.plist "$APP/Contents/Info.plist"
+# Release builds stamp the tag version (AGENTIC_VERSION=v1.2.3 or
+# 1.2.3); local builds keep the plist placeholder.
+if [ -n "${AGENTIC_VERSION:-}" ]; then
+  V="${AGENTIC_VERSION#v}"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $V" "$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $V" "$APP/Contents/Info.plist"
+fi
 cp Support/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 # Verify we really produced the architecture we claim.

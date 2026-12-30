@@ -100,6 +100,9 @@ jobs:
               .github/workflows/codeql.yml) server=true; android=true ;;
               .github/go-tools/*) server=true ;;
               .github/dependabot.yml) docs=true ;;
+              # Unknown paths fail closed: run everything rather
+              # than silently skipping all verification.
+              *) server=true; macos=true; android=true; macapp=true; linux=true; docs=true ;;
             esac
           done < <(printf '%s\n' "$files")
           echo "server=$server" >> "$GITHUB_OUTPUT"

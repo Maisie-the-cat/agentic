@@ -65,13 +65,26 @@ jobs:
           # v0.1.0 release (old code 100; v0.2.0 final is 2009).
           # minor/patch < 100 for sane versions; fail loudly rather
           # than collide.
+          case "$major$minor$patch" in *[!0-9]*) echo "::error::non-numeric version core"; exit 1;; esac
+          for n in "$major" "$minor" "$patch"; do
+            case "$n" in 0?*) echo "::error::leading zeros in version core break versionCode arithmetic"; exit 1;; esac
+          done
           if [ "$minor" -ge 100 ] || [ "$patch" -ge 100 ]; then
             echo "::error::minor/patch >= 100 breaks the versionCode scheme"
             exit 1
           fi
           prerelease=false
           suffix=9
-          case "$version" in *-*) prerelease=true; suffix=0 ;; esac
+          case "$version" in
+            *-*)
+              prerelease=true
+              # Encode trailing prerelease number (rc.1..rc.8) so
+              # successive prereleases do not collide; cap loudly.
+              pre="${version#*-}"; suffix=0
+              case "$pre" in *.[0-9]) suffix="${pre##*.}";; esac
+              if [ "$suffix" -gt 8 ]; then echo "::error::prerelease number >8 breaks versionCode scheme"; exit 1; fi
+              ;;
+          esac
           version_code=$(((major * 100 + minor) * 100 + patch))
           version_code=$((version_code * 10 + suffix))
           {
@@ -215,7 +228,7 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
             echo "::error::Android signing secrets are not set; refusing to build an unsigned release APK"
             exit 1
           fi
@@ -307,6 +320,7 @@ jobs:
       - name: Build and zip Agentic.app
         env:
           TAG: ${{ needs.meta.outputs.tag }}
+          AGENTIC_VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
           chmod +x build-app.sh

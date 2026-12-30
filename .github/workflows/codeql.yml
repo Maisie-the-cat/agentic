@@ -52,6 +52,11 @@ jobs:
           # build below runs manually between init and analyze.
           - language: java-kotlin
             build-mode: manual
+          # Python (Linux client) and Actions (workflows) need no build.
+          - language: python
+            build-mode: none
+          - language: actions
+            build-mode: none
     steps:
       # Actions pinned to full commit SHAs, as in ci.yml.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

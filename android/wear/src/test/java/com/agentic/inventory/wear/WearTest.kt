@@ -69,6 +69,11 @@ class WearUrlTest {
             "http://myserver.local:8471/api/v1/",
             normaliseWearBaseUrl("myserver.local"),
         )
+        // Tailscale CGNAT + MagicDNS names are local; leading-zero
+        // quads are not (other parsers read them as octal).
+        assertEquals("http://100.64.1.2:8471/api/v1/", normaliseWearBaseUrl("100.64.1.2"))
+        assertEquals("http://host.ts.net:8471/api/v1/", normaliseWearBaseUrl("host.ts.net"))
+        assertNull(normaliseWearBaseUrl("http://010.0.0.1:8471"))
     }
 
     @Test

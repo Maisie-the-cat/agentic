@@ -101,13 +101,15 @@ class WearApiException(
 /** True for localhost, mDNS .local names and private/loopback/link-local IPs. */
 fun isWearLocalHost(host: String): Boolean {
     val h = host.lowercase().trimEnd('.').removeSurrounding("[", "]")
-    if (h == "localhost" || h.endsWith(".local")) return true
+    if (h == "localhost" || h.endsWith(".local") || h.endsWith(".lan") ||
+        h.endsWith(".home.arpa") || h.endsWith(".ts.net")) return true
     // IPv4 literal in a private/loopback/link-local range.
     val parts = h.split('.')
-    if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
+    if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 && (it == "0" || !it.startsWith("0")) }) {
         val a = parts[0].toInt(); val b = parts[1].toInt()
         return a == 10 || a == 127 || (a == 172 && b in 16..31) ||
-            (a == 192 && b == 168) || (a == 169 && b == 254)
+            (a == 192 && b == 168) || (a == 169 && b == 254) ||
+            (a == 100 && b in 64..127) // Tailscale CGNAT
     }
     // IPv6 loopback / unique-local / link-local.
     val v6 = h.substringBefore('%')

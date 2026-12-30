@@ -254,6 +254,19 @@ func webLoginAllowed(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
+	// TLS-terminating proxy on the same host: trust
+	// X-Forwarded-Proto only when the direct peer is loopback,
+	// so a LAN client cannot spoof it to get a Secure cookie
+	// issued over plain HTTP.
+	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		peer := r.RemoteAddr
+		if h, _, err := net.SplitHostPort(peer); err == nil {
+			peer = h
+		}
+		if ip := net.ParseIP(strings.Trim(peer, "[]")); ip != nil && ip.IsLoopback() {
+			return true
+		}
+	}
 	host := r.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
