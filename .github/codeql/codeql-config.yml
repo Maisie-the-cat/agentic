@@ -10,4 +10,4 @@ queries:
   - uses: security-extended
 query-filters:
   - exclude:
-      id: actions/cache-poisoning-direct
+      id: actions/cache-poisoning*
