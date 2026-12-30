@@ -116,7 +116,8 @@ def check_markdown(root=ROOT):
 
 def check_ci_pinning(root=ROOT):
     problems = []
-    files = sorted((root / ".github").rglob("*.yml"))
+    files = sorted((root / ".github" / "workflows").rglob("*.yml"))
+    files += sorted((root / ".github" / "actions").rglob("*.yml"))
     for workflow in files:
         text = workflow.read_text(encoding="utf-8", errors="replace")
         for uses in USES.findall(text):
