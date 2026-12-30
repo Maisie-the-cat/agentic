@@ -57,10 +57,11 @@ class SbomTests(unittest.TestCase):
         self.assertIn("unlocked", by_name)
         self.assertIn("com.android.application.gradle.plugin", by_name)
         # Go direct/indirect distinguished.
-        scopes = {c["name"]: [p["value"] for p in c["properties"]
-                              if p["name"] == "agentic:go-scope"][0]
-                  for c in sbom["components"]
-                  if c["name"].startswith("example.com/")}
+        scopes = {}
+        for component in sbom["components"]:
+            for prop in component["properties"]:
+                if prop["name"] == "agentic:go-scope":
+                    scopes[component["name"]] = prop["value"]
         self.assertEqual(scopes, {"example.com/direct": "direct",
                                   "example.com/indirect": "indirect"})
         # Unique bom-refs, root dependency list matches components.
