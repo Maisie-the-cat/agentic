@@ -209,6 +209,22 @@ class InventoryApplication : Application() {
         // the banner up until the user manually refreshes.
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         appScope.launch {
+            // Sweep stale camera originals / downloaded covers left
+            // by process death mid-flow (EXIF/GPS must not
+            // accumulate in cache). Age-gated so a pending edit
+            // restored after process death keeps its cover.
+            runCatching {
+                val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+                File(cacheDir, "camera").listFiles()
+                    ?.filter { it.lastModified() < cutoff }
+                    ?.forEach { it.delete() }
+                cacheDir.listFiles()
+                    ?.filter {
+                        it.name.startsWith("isbn-cover-") &&
+                            it.lastModified() < cutoff
+                    }
+                    ?.forEach { it.delete() }
+            }
             // Loan reminders: refresh alarms from the cache on every
             // start (they are also rescheduled after reboot and
             // whenever the library changes; see LoanReminders).

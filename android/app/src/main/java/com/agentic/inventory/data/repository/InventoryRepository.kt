@@ -1353,10 +1353,19 @@ class InventoryRepository(
             // codes may be hyphenated or in the other ISBN form, which
             // an exact SQL match misses).
             itemDao.findByCode(normalised)?.let { return Outcome.Ok(it.toDto()) }
-            itemDao.allOnce().firstOrNull {
-                Barcode.matches(it.barcode, normalised) ||
-                    Barcode.matches(it.isbn, normalised)
-            }?.let { return Outcome.Ok(it.toDto()) }
+            // Equivalence scan over the id+codes projection only:
+            // loading every full row (notes, tags, photos) per
+            // batch-scan lookup was O(library) heavy rows each time.
+            val equivalents = Barcode.equivalentCodes(normalised, format)
+            val matchId = itemDao.allCodes().firstOrNull { row ->
+                listOfNotNull(row.barcode, row.isbn).any { stored ->
+                    Barcode.equivalentCodes(stored).any { it in equivalents } ||
+                        stored.trim().equals(normalised, ignoreCase = true)
+                }
+            }?.id
+            if (matchId != null) {
+                itemDao.byId(matchId)?.let { return Outcome.Ok(it.toDto()) }
+            }
         }
         return scopedCall { api -> findOnServer(api, normalised) }
     }

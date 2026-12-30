@@ -134,6 +134,8 @@ class Converters {
         runCatching { Json.decodeFromString<List<Long>>(v) }.getOrDefault(emptyList())
 }
 
+data class ItemCodeRow(val id: Long, val barcode: String?, val isbn: String?)
+
 @Dao
 interface ItemDao {
     @Query("SELECT * FROM items ORDER BY title COLLATE NOCASE ASC")
@@ -147,6 +149,16 @@ interface ItemDao {
 
     @Query("SELECT * FROM items")
     suspend fun allOnce(): List<ItemEntity>
+
+    /** Id + codes only, for equivalence scans (no notes/tags load). */
+    @Query(
+        "SELECT id, barcode, isbn FROM items " +
+            "WHERE barcode IS NOT NULL OR isbn IS NOT NULL"
+    )
+    suspend fun allCodes(): List<ItemCodeRow>
+
+    @Query("SELECT * FROM items WHERE id = :id")
+    suspend fun byId(id: Long): ItemEntity?
 
     @Query("DELETE FROM items WHERE id IN (:ids)")
     suspend fun deleteByIds(ids: List<Long>)

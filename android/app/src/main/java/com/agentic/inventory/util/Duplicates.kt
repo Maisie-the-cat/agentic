@@ -42,6 +42,9 @@ object Duplicates {
                 .map { "code:$it" }
         }
         val alreadyGrouped = groups.flatMap { g -> g.items.map { it.id } }.toSet()
+        // Precompute once: rebuilding every code group's id set for
+        // each title group was O(groups^2) on large libraries.
+        val codeGroupIdSets = groups.map { g -> g.items.map { it.id }.toSet() }
         groups += groupBy(items, DuplicateReason.SAME_TITLE_CREATOR) { item ->
             val title = normaliseText(item.title)
             val creator = normaliseText(item.creator ?: "")
@@ -50,8 +53,7 @@ object Duplicates {
         }.filter { group ->
             // Do not re-report a title group that is exactly a code
             // group already shown; a wider title group still shows.
-            group.items.map { it.id }.toSet() !in
-                groups.map { g -> g.items.map { it.id }.toSet() } ||
+            group.items.map { it.id }.toSet() !in codeGroupIdSets ||
                 group.items.any { it.id !in alreadyGrouped }
         }
         return groups.sortedWith(
@@ -86,14 +88,15 @@ object Duplicates {
         return items.indices.groupBy { root(it) }.values
             .filter { it.size > 1 }
             .map { indices ->
+                // Completeness once per item, not per comparison.
+                val scored = indices.map { items[it] to completeness(items[it]) }
                 DuplicateGroup(
                     reason,
-                    indices.map { items[it] }
-                        .sortedWith(
-                            compareByDescending<ItemDto> { completeness(it) }
-                                .thenBy { it.createdAt ?: "" }
-                                .thenBy { it.id }
-                        ),
+                    scored.sortedWith(
+                        compareByDescending<Pair<ItemDto, Int>> { it.second }
+                            .thenBy { it.first.createdAt ?: "" }
+                            .thenBy { it.first.id }
+                    ).map { it.first },
                 )
             }
     }
@@ -109,11 +112,15 @@ object Duplicates {
             item.rating,
         ).size + item.tags.size + item.photoIds.size * 2
 
+    // Compiled once: normaliseText runs twice per item per scan.
+    private val combiningMarks = Regex("\\p{Mn}+")
+    private val nonAlphanumeric = Regex("[^\\p{L}\\p{N}]+")
+
     fun normaliseText(raw: String): String =
         Normalizer.normalize(raw, Normalizer.Form.NFKD)
-            .replace(Regex("\\p{Mn}+"), "")
+            .replace(combiningMarks, "")
             .lowercase(Locale.ROOT)
-            .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+            .replace(nonAlphanumeric, " ")
             .trim()
             .removePrefix("the ")
 
