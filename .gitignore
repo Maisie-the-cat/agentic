@@ -41,3 +41,7 @@ macos/.build/
 macos/Agentic.app/
 *.xcuserdata
 DerivedData/
+
+# Linux / Python
+__pycache__/
+linux/dist/

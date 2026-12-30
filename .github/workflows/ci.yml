@@ -37,6 +37,7 @@ jobs:
       macos: ${{ steps.filter.outputs.macos }}
       android: ${{ steps.filter.outputs.android }}
       macapp: ${{ steps.filter.outputs.macapp }}
+      linux: ${{ steps.filter.outputs.linux }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,18 +54,20 @@ jobs:
             echo "macos=true" >> "$GITHUB_OUTPUT"
             echo "android=true" >> "$GITHUB_OUTPUT"
             echo "macapp=true" >> "$GITHUB_OUTPUT"
+            echo "linux=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
           echo "Changed files:"; echo "$files"
-          server=false; macos=false; android=false; macapp=false
+          server=false; macos=false; android=false; macapp=false; linux=false
           while IFS= read -r f; do
             case "$f" in
               server/*) server=true; macos=true ;;
               android/*) android=true ;;
               macos/*) macapp=true ;;
+              linux/*) linux=true ;;
               Formula/*) macos=true ;;
-              .github/workflows/ci.yml|.github/workflows/release.yml|.github/actions/*) server=true; macos=true; android=true; macapp=true ;;
+              .github/workflows/ci.yml|.github/workflows/release.yml|.github/actions/*) server=true; macos=true; android=true; macapp=true; linux=true ;;
               .github/go-tools/*) server=true ;;
             esac
           done < <(printf '%s\n' "$files")
@@ -72,6 +75,7 @@ jobs:
           echo "macos=$macos" >> "$GITHUB_OUTPUT"
           echo "android=$android" >> "$GITHUB_OUTPUT"
           echo "macapp=$macapp" >> "$GITHUB_OUTPUT"
+          echo "linux=$linux" >> "$GITHUB_OUTPUT"
 
   server:
     name: Server (Go)
@@ -255,6 +259,56 @@ jobs:
         with:
           name: agentic-macos-app-${{ github.sha }}
           path: macos/Agentic.app
+          if-no-files-found: error
+          retention-days: 30
+
+  # Native Linux GTK4/libadwaita app (linux/, Raspberry Pi 5 first).
+  # Runs on a real arm64 runner so the .deb it packages is arm64, the
+  # architecture a Pi 5 needs. A green run proves the core tests pass,
+  # the window constructs under Xvfb and an arm64 package builds — not
+  # that it has run on Raspberry Pi OS or real Pi hardware.
+  linux-app:
+    name: Linux app (GTK4, arm64)
+    needs: changes
+    if: needs.changes.outputs.linux == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: linux
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain + GTK stack
+        run: |
+          uname -m
+          python3 --version
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-secret-1 xvfb
+          python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1'); from gi.repository import Gtk, Adw; print('GTK', Gtk.get_major_version(), Gtk.get_minor_version(), 'libadwaita', Adw.get_major_version(), Adw.get_minor_version())"
+      - name: Unit tests (core, no display)
+        run: python3 -m unittest discover -s tests -v
+      - name: Byte-compile everything
+        run: python3 -m compileall -q agentic_linux tests
+      - name: Headless window smoke test
+        run: xvfb-run -a python3 -m agentic_linux --smoke-test
+      - name: Package .deb + tarball (arm64)
+        run: |
+          ./packaging/package.sh
+          ls -l dist/
+          deb="$(ls dist/*.deb)"
+          dpkg-deb --info "$deb"
+          test "$(dpkg-deb -f "$deb" Architecture)" = "arm64"
+          dpkg-deb --contents "$deb"
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentic-linux-arm64-${{ github.sha }}
+          path: |
+            linux/dist/*.deb
+            linux/dist/*.tar.gz
           if-no-files-found: error
           retention-days: 30
 
