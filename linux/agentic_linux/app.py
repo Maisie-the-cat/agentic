@@ -1510,7 +1510,9 @@ class MainWindow(Adw.ApplicationWindow):
                 # export never truncates an existing file.
                 tmp = f"{path}.{uuid.uuid4().hex}.tmp"
                 try:
-                    with open(tmp, "wb") as handle:
+                    # Exports are plaintext inventory: owner-only.
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as handle:
                         handle.write(data)
                     os.replace(tmp, path)
                 finally:
