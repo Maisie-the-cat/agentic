@@ -9,7 +9,9 @@ on:
     # that run -- not on stale check-runs left on the same SHA by
     # an earlier PR/main run.
   pull_request:
-  workflow_dispatch:
+  # No workflow_dispatch: inputs.ref is only for the release
+  # gate's workflow_call, and a manual dispatch trigger makes
+  # CodeQL flag every checkout of it as cache poisoning.
   workflow_call:
     inputs:
       ref:
