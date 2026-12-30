@@ -415,7 +415,9 @@ public enum ServerURL {
     public static func isLocalHost(_ rawHost: String) -> Bool {
         var host = rawHost.lowercased().trimmingCharacters(in: .whitespaces)
         if host.hasSuffix(".") { host.removeLast() } // FQDN root dot
-        if host == "localhost" || host.hasSuffix(".local") { return true }
+        if host == "localhost" || host.hasSuffix(".local")
+            || host.hasSuffix(".lan") || host.hasSuffix(".home.arpa")
+            || host.hasSuffix(".ts.net") { return true }
         if let v4 = ipv4Fields(host) { return isLocalIPv4(v4) }
         if host.contains(":") {
             // Strip any zone identifier (fe80::1%en0).

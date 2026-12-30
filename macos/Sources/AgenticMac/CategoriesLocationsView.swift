@@ -132,10 +132,11 @@ struct CategoriesView: View {
 
     private func delete(_ category: ItemCategory, force: Bool) async {
         guard let client = state.client else { return }
+        let session = state.currentSession
         let ok = await perform($errorMessage) {
             try await client.deleteCategory(id: category.id, force: force)
         }
-        if ok { state.markDataChanged() }
+        if ok { state.markDataChanged(from: session) }
     }
 }
 
@@ -150,6 +151,7 @@ struct CategoryEditorView: View {
     @State private var errorMessage: String?
     @State private var isSaving = false
     @State private var didLoad = false
+    @State private var idempotencyKey = UUID().uuidString
 
     private var colorIsValid: Bool {
         let text = colorHex.trimmingCharacters(in: .whitespaces)
@@ -208,15 +210,16 @@ struct CategoryEditorView: View {
             name: name.trimmingCharacters(in: .whitespaces),
             icon: icon.trimmingCharacters(in: .whitespaces),
             color: colorHex.trimmingCharacters(in: .whitespaces))
+        let session = state.currentSession
         let ok = await perform($errorMessage) {
             if let existing {
                 _ = try await client.updateCategory(id: existing.id, input)
             } else {
-                _ = try await client.createCategory(input)
+                _ = try await client.createCategory(input, idempotencyKey: idempotencyKey)
             }
         }
         if ok {
-            state.markDataChanged()
+            state.markDataChanged(from: session)
             dismiss()
         }
     }
@@ -351,10 +354,11 @@ struct LocationsView: View {
 
     private func delete(_ location: Location, force: Bool) async {
         guard let client = state.client else { return }
+        let session = state.currentSession
         let ok = await perform($errorMessage) {
             try await client.deleteLocation(id: location.id, force: force)
         }
-        if ok { state.markDataChanged() }
+        if ok { state.markDataChanged(from: session) }
     }
 }
 
@@ -370,6 +374,7 @@ struct LocationEditorView: View {
     @State private var errorMessage: String?
     @State private var isSaving = false
     @State private var didLoad = false
+    @State private var idempotencyKey = UUID().uuidString
 
     /// A location cannot be its own ancestor; the server rejects
     /// cycles too, this just keeps the picker honest. O(n) in
@@ -436,15 +441,16 @@ struct LocationEditorView: View {
             parentID: parentID,
             notes: notes.trimmingCharacters(in: .whitespaces),
             visibility: visibilityChanged ? visibility : nil)
+        let session = state.currentSession
         let ok = await perform($errorMessage) {
             if let existing {
                 _ = try await client.updateLocation(id: existing.id, input)
             } else {
-                _ = try await client.createLocation(input)
+                _ = try await client.createLocation(input, idempotencyKey: idempotencyKey)
             }
         }
         if ok {
-            state.markDataChanged()
+            state.markDataChanged(from: session)
             dismiss()
         }
     }

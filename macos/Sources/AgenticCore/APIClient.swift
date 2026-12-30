@@ -157,6 +157,14 @@ public final class APIClient {
         self.session = session ?? APIClient.makeDefaultSession()
     }
 
+    /// Cancel every in-flight request. Called when the session is
+    /// disconnected/replaced so a mutation queued against the old
+    /// server does not land after the user has left it. The client
+    /// is discarded afterwards (the session is invalidated).
+    public func cancelAllRequests() {
+        session.invalidateAndCancel()
+    }
+
     // MARK: - Request plumbing
 
     private func url(path: String, query: [URLQueryItem] = []) throws -> URL {
@@ -183,7 +191,7 @@ public final class APIClient {
     private func request(path: String, method: String = "GET",
                          query: [URLQueryItem] = [], body: Data? = nil,
                          contentType: String? = nil,
-                         idempotent: Bool = false) throws -> URLRequest {
+                         idempotencyKey: String? = nil) throws -> URLRequest {
         var request = URLRequest(url: try url(path: path, query: query))
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -192,8 +200,8 @@ public final class APIClient {
             request.httpBody = body
             request.setValue(contentType ?? "application/json", forHTTPHeaderField: "Content-Type")
         }
-        if idempotent {
-            request.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
+        if let idempotencyKey {
+            request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
         }
         request.timeoutInterval = 30
         return request
@@ -247,10 +255,11 @@ public final class APIClient {
 
     private func send<T: Decodable, B: Encodable>(_ path: String, method: String,
                                                    body: B,
-                                                   idempotent: Bool = false) async throws -> T {
+                                                   idempotencyKey: String? = nil) async throws -> T {
         let data = try encode(body)
         let (responseData, _) = try await perform(
-            try request(path: path, method: method, body: data, idempotent: idempotent))
+            try request(path: path, method: method, body: data,
+                        idempotencyKey: idempotencyKey))
         return try decode(responseData)
     }
 
@@ -364,8 +373,10 @@ public final class APIClient {
         try await get("items/\(id)")
     }
 
-    public func createItem(_ input: ItemInput) async throws -> Item {
-        try await send("items", method: "POST", body: input, idempotent: true)
+    public func createItem(_ input: ItemInput,
+                           idempotencyKey: String = UUID().uuidString) async throws -> Item {
+        try await send("items", method: "POST", body: input,
+                       idempotencyKey: idempotencyKey)
     }
 
     public func updateItem(id: Int64, _ input: ItemInput) async throws -> Item {
@@ -388,7 +399,8 @@ public final class APIClient {
     }
 
     public func uploadPhoto(itemID: Int64, data: Data, filename: String,
-                            mimeType: String) async throws -> Photo {
+                            mimeType: String,
+                            idempotencyKey: String = UUID().uuidString) async throws -> Photo {
         guard !data.isEmpty, data.count <= APILimits.photoBytes else {
             throw APIError.responseTooLarge(limitBytes: APILimits.photoBytes)
         }
@@ -413,7 +425,7 @@ public final class APIClient {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         let request = try request(path: "items/\(itemID)/photos", method: "POST", body: body,
                                   contentType: "multipart/form-data; boundary=\(boundary)",
-                                  idempotent: true)
+                                  idempotencyKey: idempotencyKey)
         let (responseData, _) = try await perform(request)
         return try decode(responseData)
     }
@@ -429,8 +441,10 @@ public final class APIClient {
         return try validatedList(list, limit: APILimits.referenceListCount)
     }
 
-    public func createCategory(_ input: CategoryInput) async throws -> ItemCategory {
-        try await send("categories", method: "POST", body: input, idempotent: true)
+    public func createCategory(_ input: CategoryInput,
+                               idempotencyKey: String = UUID().uuidString) async throws -> ItemCategory {
+        try await send("categories", method: "POST", body: input,
+                       idempotencyKey: idempotencyKey)
     }
 
     public func updateCategory(id: Int64, _ input: CategoryInput) async throws -> ItemCategory {
@@ -448,8 +462,10 @@ public final class APIClient {
         return try validatedList(list, limit: APILimits.referenceListCount)
     }
 
-    public func createLocation(_ input: LocationInput) async throws -> Location {
-        try await send("locations", method: "POST", body: input, idempotent: true)
+    public func createLocation(_ input: LocationInput,
+                               idempotencyKey: String = UUID().uuidString) async throws -> Location {
+        try await send("locations", method: "POST", body: input,
+                       idempotencyKey: idempotencyKey)
     }
 
     public func updateLocation(id: Int64, _ input: LocationInput) async throws -> Location {
@@ -491,8 +507,10 @@ public final class APIClient {
         return try validatedList(page, limit: clampedLimit)
     }
 
-    public func loanItem(itemID: Int64, _ input: LoanInput) async throws -> Loan {
-        try await send("items/\(itemID)/loan", method: "POST", body: input, idempotent: true)
+    public func loanItem(itemID: Int64, _ input: LoanInput,
+                         idempotencyKey: String = UUID().uuidString) async throws -> Loan {
+        try await send("items/\(itemID)/loan", method: "POST", body: input,
+                       idempotencyKey: idempotencyKey)
     }
 
     public func returnLoan(id: Int64) async throws -> Loan {

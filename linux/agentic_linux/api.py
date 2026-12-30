@@ -67,16 +67,41 @@ class RequestCancelled(Exception):
     be shown to the user as one."""
 
 
+_LOCAL_V4 = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    "169.254.0.0/16", "100.64.0.0/10")]  # last: Tailscale CGNAT
+_LOCAL_V6 = [ipaddress.ip_network(n) for n in (
+    "::1/128", "fc00::/7", "fe80::/10")]
+
+
 def _is_local_host(host):
-    """True for localhost, mDNS .local names and private/loopback IPs."""
+    """True only for genuinely local/LAN/Tailscale hosts.
+
+    Explicit ranges, not ipaddress.is_private: that also covers
+    documentation/reserved/benchmarking ranges (192.0.2.0/24,
+    198.18.0.0/15, 240.0.0.0/4 ...) which are not a LAN, and it
+    misses Tailscale's 100.64.0.0/10. .lan/.home.arpa are local
+    resolver suffixes and .ts.net is Tailscale MagicDNS (encrypted
+    tailnet), matching the Mac client.
+    """
     host = (host or "").lower().rstrip(".")
-    if host in ("localhost",) or host.endswith(".local"):
+    if host == "localhost" or host.endswith(
+            (".local", ".lan", ".home.arpa", ".ts.net")):
         return True
+    # Leading-zero dotted quads can be read as octal by some
+    # resolvers; the address seen may not be the one contacted.
+    parts = host.split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts) and any(
+            len(p) > 1 and p.startswith("0") for p in parts):
+        return False
     try:
-        addr = ipaddress.ip_address(host)
+        addr = ipaddress.ip_address(host.split("%")[0])
     except ValueError:
         return False
-    return addr.is_private or addr.is_loopback or addr.is_link_local
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    nets = _LOCAL_V4 if isinstance(addr, ipaddress.IPv4Address) else _LOCAL_V6
+    return any(addr in net for net in nets)
 
 
 def normalise_server_url(raw):
@@ -120,7 +145,13 @@ def normalise_server_url(raw):
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Never forward Authorization cross-origin or https->http."""
+    """Refuse cross-origin and https->http redirects outright.
+
+    Stripping Authorization and following anyway (the old behaviour)
+    still let another origin feed this client responses it would
+    trust as its server's. Same-origin redirects (e.g. a reverse
+    proxy adding a trailing slash) still work, as on the Mac.
+    """
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
@@ -130,7 +161,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if old.scheme == "https" and dest.scheme != "https":
             raise APIError("Refused insecure redirect from HTTPS server.")
         if (old.scheme, old.netloc) != (dest.scheme, dest.netloc):
-            new.remove_header("Authorization")
+            raise APIError("Refused redirect to a different server origin.")
         return new
 
 

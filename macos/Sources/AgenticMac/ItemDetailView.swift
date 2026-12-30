@@ -17,6 +17,9 @@ struct ItemDetailView: View {
     @State private var selectedPhotoID: Int64?
     @State private var photoToDelete: Int64?
     @State private var loadGeneration = 0
+    /// Stable per-file upload keys so retrying a failed batch does
+    /// not duplicate photos the server already accepted.
+    @State private var photoUploadKeys: [String: String] = [:]
 
     var body: some View {
         Group {
@@ -311,32 +314,35 @@ struct ItemDetailView: View {
 
     private func deleteItem() async {
         guard let client = state.client else { return }
+        let session = state.currentSession
         let ok = await perform($errorMessage) {
             try await client.deleteItem(id: itemID)
         }
         if ok {
-            state.markDataChanged()
+            state.markDataChanged(from: session)
             onDeleted()
         }
     }
 
     private func returnLoan(_ loan: Loan) async {
         guard let client = state.client else { return }
+        let session = state.currentSession
         let ok = await perform($errorMessage) {
             _ = try await client.returnLoan(id: loan.id)
         }
-        if ok { state.markDataChanged() }
+        if ok { state.markDataChanged(from: session) }
     }
 
     private func deletePhoto(id: Int64) async {
         guard let client = state.client else { return }
+        let session = state.currentSession
         let ok = await perform($errorMessage) {
             try await client.deletePhoto(id: id)
         }
         if ok {
             state.evictPhoto(id: id)
             if selectedPhotoID == id { selectedPhotoID = nil }
-            state.markDataChanged()
+            state.markDataChanged(from: session)
         }
     }
 
@@ -359,6 +365,7 @@ struct ItemDetailView: View {
                     + "Nothing was uploaded."
                 return
             }
+            let session = state.currentSession
             var uploaded = 0
             var failure: String?
             for url in urls {
@@ -381,9 +388,13 @@ struct ItemDetailView: View {
                     let data = try Data(contentsOf: url)
                     let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
                         ?? "application/octet-stream"
-                    _ = try await client.uploadPhoto(itemID: itemID, data: data,
-                                                     filename: url.lastPathComponent,
-                                                     mimeType: mime)
+                    let key = photoUploadKeys[url.path]
+                        ?? UUID().uuidString
+                    photoUploadKeys[url.path] = key
+                    _ = try await client.uploadPhoto(
+                        itemID: itemID, data: data,
+                        filename: url.lastPathComponent, mimeType: mime,
+                        idempotencyKey: key)
                     uploaded += 1
                 } catch {
                     if !APIError.isCancellation(error) {
@@ -402,8 +413,9 @@ struct ItemDetailView: View {
             } else if uploaded > 0 {
                 errorMessage = nil
             }
+            if failure == nil { photoUploadKeys.removeAll() }
             if uploaded > 0 {
-                state.markDataChanged()
+                state.markDataChanged(from: session)
             }
         }
     }
@@ -442,6 +454,7 @@ struct LoanSheet: View {
     @State private var notes = ""
     @State private var errorMessage: String?
     @State private var isSaving = false
+    @State private var idempotencyKey = UUID().uuidString
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -480,11 +493,13 @@ struct LoanSheet: View {
             borrower: borrower.trimmingCharacters(in: .whitespaces),
             dueAt: hasDueDate ? AgenticDate.dayString(dueDate) : nil,
             notes: notes.trimmingCharacters(in: .whitespaces))
+        let session = state.currentSession
         let ok = await perform($errorMessage) {
-            _ = try await client.loanItem(itemID: item.id, input)
+            _ = try await client.loanItem(itemID: item.id, input,
+                                              idempotencyKey: idempotencyKey)
         }
         if ok {
-            state.markDataChanged()
+            state.markDataChanged(from: session)
             dismiss()
         }
     }

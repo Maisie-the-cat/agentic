@@ -45,12 +45,12 @@ class URLTests(unittest.TestCase):
 
 
 class RedirectTests(unittest.TestCase):
-    def test_cross_origin_redirect_strips_authorization(self):
+    def test_cross_origin_redirect_refused(self):
         req = urllib.request.Request("https://pi.local/api/v1/me",
-                                     headers={"Authorization": "Bearer sekret"})
-        new = api._SafeRedirectHandler().redirect_request(
-            req, None, 302, "Found", {}, "https://evil.example/me")
-        self.assertIsNone(new.get_header("Authorization"))
+                                     headers={"Authorization": "Bearer x"})
+        with self.assertRaises(api.APIError):
+            api._SafeRedirectHandler().redirect_request(
+                req, None, 302, "Found", {}, "https://evil.example/me")
 
     def test_https_downgrade_refused(self):
         req = urllib.request.Request("https://pi.local/api/v1/me",
@@ -134,13 +134,13 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             secret = FakeSecret()
             cfg = Config(directory=tmp, secret_store=secret)
-            cfg.server_url, cfg.token, cfg.appearance = "http://pi:8471", "tok", "dark"
+            cfg.server_url, cfg.token, cfg.appearance = "http://pi:8471", "sekret-value", "dark"
             self.assertEqual(cfg.save(), "libsecret")
             with open(cfg.path) as handle:
-                self.assertNotIn("tok", handle.read())
+                self.assertNotIn("sekret-value", handle.read())
             again = Config(directory=tmp, secret_store=secret)
             self.assertEqual((again.token, again.token_storage, again.appearance),
-                             ("tok", "libsecret", "dark"))
+                             ("sekret-value", "libsecret", "dark"))
 
     def test_fallback_file_is_0600(self):
         with tempfile.TemporaryDirectory() as tmp:

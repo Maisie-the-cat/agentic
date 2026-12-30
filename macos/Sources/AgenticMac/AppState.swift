@@ -68,6 +68,9 @@ final class AppState: ObservableObject {
     @Published var tags: [Tag] = []
     @Published var backupStatus: BackupStatus?
     @Published var isConnecting = false
+    /// Cached existence only. Reading the token itself on every
+    /// Settings render could prompt for user presence repeatedly.
+    @Published private(set) var hasStoredToken = false
     @Published var connectionError: String?
     @Published var appearance: Appearance {
         didSet { UserDefaults.standard.set(appearance.rawValue, forKey: "appearance") }
@@ -107,12 +110,19 @@ final class AppState: ObservableObject {
         // Bounded photo cache: count and (approximate decoded) cost.
         photoCache.countLimit = 200
         photoCache.totalCostLimit = 64 << 20
+        if let url = ServerURL.normalize(serverURLText) {
+            hasStoredToken = keychain.hasToken(forServer: url)
+        }
     }
+
+    /// Capture before a mutation; pass to markDataChanged(from:) so
+    /// a completion landing after disconnect/server-switch cannot
+    /// refresh (or appear to belong to) the new session.
+    var currentSession: Int { sessionGeneration }
 
     var isConnected: Bool { client != nil && me != nil }
     var canWrite: Bool { me?.canWrite ?? false }
     var isAdmin: Bool { me?.isAdmin ?? false }
-    var hasStoredToken: Bool { keychain.loadToken() != nil }
 
     /// Connect with an explicitly entered token (saved to Keychain on
     /// success only, so a typo never overwrites a working token).
@@ -131,12 +141,24 @@ final class AppState: ObservableObject {
 
     /// Reconnect on launch from the saved URL + Keychain token.
     func reconnectIfPossible() async {
-        guard client == nil, !isConnecting, let token = keychain.loadToken(),
+        guard client == nil, !isConnecting,
               let url = ServerURL.normalize(serverURLText) else { return }
-        await connect(url: url, token: token, saveToken: false)
+        if let token = keychain.loadToken(forServer: url) {
+            hasStoredToken = true
+            await connect(url: url, token: token, saveToken: false)
+        } else if let legacy = keychain.loadLegacyToken() {
+            // Stored alongside this saved URL by an older build:
+            // verify against it, then migrate to the bound item.
+            hasStoredToken = true
+            await connect(url: url, token: legacy, saveToken: true,
+                          migrateLegacy: true)
+        } else {
+            hasStoredToken = false
+        }
     }
 
-    private func connect(url: URL, token: String, saveToken: Bool) async {
+    private func connect(url: URL, token: String, saveToken: Bool,
+                         migrateLegacy: Bool = false) async {
         sessionGeneration += 1
         let generation = sessionGeneration
         resetSessionState()
@@ -154,9 +176,24 @@ final class AppState: ObservableObject {
             client = candidate
             self.me = me
             serverURLText = url.absoluteString
-            UserDefaults.standard.set(url.absoluteString, forKey: "serverURL")
-            if saveToken, !keychain.saveToken(token) {
-                connectionError = "Connected, but the token could not be saved to the Keychain; you will need to enter it again next launch."
+            if saveToken {
+                if keychain.saveToken(token, forServer: url) {
+                    hasStoredToken = true
+                    if migrateLegacy { _ = keychain.deleteLegacyToken() }
+                    // Persist the URL only once its token is stored
+                    // bound to it: persisting first could pair the
+                    // previous server's token with this URL on the
+                    // next launch.
+                    UserDefaults.standard.set(url.absoluteString,
+                                              forKey: "serverURL")
+                } else {
+                    hasStoredToken = keychain.hasToken(forServer: url)
+                    connectionError = "Connected, but the token could not be saved to the Keychain; you will need to enter it again next launch."
+                }
+            } else {
+                hasStoredToken = true
+                UserDefaults.standard.set(url.absoluteString,
+                                          forKey: "serverURL")
             }
             async let reference: Void = refreshReferenceData()
             async let backup: Void = refreshBackupStatus(force: true)
@@ -173,11 +210,23 @@ final class AppState: ObservableObject {
         sessionGeneration += 1
         resetSessionState()
         isConnecting = false
-        if forgetToken { keychain.deleteToken() }
+        if forgetToken {
+            let url = ServerURL.normalize(serverURLText)
+            let removed = url.map { keychain.deleteToken(forServer: $0) }
+                ?? keychain.deleteLegacyToken()
+            if removed {
+                hasStoredToken = false
+            } else {
+                // Never claim forgotten while a copy may resurrect.
+                connectionError = "Could not remove the token from the Keychain; it may still be stored."
+                hasStoredToken = url.map { keychain.hasToken(forServer: $0) } ?? true
+            }
+        }
     }
 
     private func resetSessionState() {
         dataVersion += 1
+        client?.cancelAllRequests()
         client = nil
         me = nil
         categories = []
@@ -316,7 +365,8 @@ final class AppState: ObservableObject {
         }
     }
 
-    func markDataChanged() {
+    func markDataChanged(from session: Int) {
+        guard session == sessionGeneration else { return }
         dataVersion += 1
         Task {
             await refreshReferenceData()

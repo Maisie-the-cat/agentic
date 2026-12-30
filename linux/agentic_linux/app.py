@@ -172,7 +172,8 @@ class MainWindow(Adw.ApplicationWindow):
         message = exc.user_message if isinstance(exc, APIError) else str(exc)
         self.show_toast(message)
 
-    def run_async(self, work, on_done=None, on_error=None, key=None):
+    def run_async(self, work, on_done=None, on_error=None, key=None,
+                  session_bound=True):
         """Queue work on the bounded runner.
 
         With a key, a newer submission supersedes a queued older one
@@ -184,7 +185,7 @@ class MainWindow(Adw.ApplicationWindow):
         token_box = {}
 
         def current():
-            if generation != self._session_generation:
+            if session_bound and generation != self._session_generation:
                 return False
             return key is None or self._runner.is_current(
                 key, token_box.get("token"))
@@ -209,7 +210,22 @@ class MainWindow(Adw.ApplicationWindow):
                 return False
             GLib.idle_add(deliver)
 
-        token = self._runner.submit(work, on_done=done, on_error=failed,
+        def guarded_work():
+            # A job queued before disconnect/server-switch must not run
+
+            # at all: its mutation would land on the previous server
+
+            # after the user left it. Local config saves opt out via
+
+            # session_bound=False. Already-running work cannot be
+
+            # cancelled (urllib); its result is dropped by current().
+            if session_bound and generation != self._session_generation:
+
+                raise RequestCancelled()
+            return work()
+
+        token = self._runner.submit(guarded_work, on_done=done, on_error=failed,
                                     key=key)
         token_box["token"] = token
         return token is not None
@@ -246,15 +262,40 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _new_session(self):
         self._session_generation += 1
+        self.client = None
         self.me = None
         self.categories = []; self.locations = []; self.items = []
         self.items_total = 0; self.selected_item = None
         self.photo_cache.clear()
         self._items_loading = False
+        self._loans_truncated = False
         if hasattr(self, "_inflight"):
             self._inflight.clear()
         if hasattr(self, "load_more"):
             self.load_more.set_sensitive(True)
+            self.load_more.set_visible(False)
+        # Clearing the lists is not enough: the previous server's
+        # inventory must leave the screen on disconnect/switch, not
+        # sit rendered until the next successful refresh.
+        if hasattr(self, "dashboard_box"):
+            self._render_dashboard(None, [], False)
+        if hasattr(self, "item_list"):
+            child = self.item_list.get_first_child()
+            while child:
+                nxt = child.get_next_sibling()
+                self.item_list.remove(child)
+                child = nxt
+            self.items_status.set_label("")
+        if hasattr(self, "detail_box"):
+            self._render_detail(None)
+        if hasattr(self, "category_list"):
+            self._render_categories()
+        if hasattr(self, "location_list"):
+            self._render_locations()
+        if hasattr(self, "loan_list"):
+            self._render_loans([], False)
+        if hasattr(self, "category_drop"):
+            self._fill_filter_dropdowns()
 
     def connect_client(self, show_errors=True):
         self._new_session()
@@ -1543,7 +1584,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.apply_appearance()
         # Keyed: rapid changes coalesce to one save of the latest.
         self.run_async(self.config.save, on_done=lambda _r: None,
-                       on_error=self.show_error, key="appearance")
+                       on_error=self.show_error, key="appearance",
+                       session_bound=False)
 
     def _save_settings(self):
         try:
@@ -1554,6 +1596,14 @@ class MainWindow(Adw.ApplicationWindow):
         token = self.token_entry.get_text().strip()
         if not token:
             self.show_toast("Enter the token from `agentic token`.")
+            return
+        if self.config.token and token == self.config.token \
+                and url != self.config.server_url:
+            # The prefilled token belongs to the previous server;
+            # never send it to a different one by inertia.
+            self.token_entry.set_text("")
+            self.show_toast(
+                "Server changed — enter that server's token.")
             return
         self._new_session()
         self.client = None
@@ -1611,9 +1661,16 @@ class MainWindow(Adw.ApplicationWindow):
         # re-persist the token before the worker runs.
         self.config.token = ""
         self.header_title.set_subtitle("not connected")
-        self.run_async(self.config.save,
-                       on_done=lambda _r: (self._update_storage_label(),
-                                           self.show_toast("Token forgotten.")))
+        # clear_token (not save): only an explicit forget clears the
+        # keyring, and a keyring failure must surface instead of
+        # toasting "forgotten" while the token resurrects next launch.
+        self.run_async(
+            self.config.clear_token,
+            on_done=lambda _r: (self._update_storage_label(),
+                                self.show_toast("Token forgotten.")),
+            on_error=lambda exc: self.show_toast(
+                f"Could not forget the token: {exc}"),
+            session_bound=False)
 
 
 class AgenticApp(Adw.Application):

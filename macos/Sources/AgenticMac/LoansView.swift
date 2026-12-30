@@ -180,9 +180,10 @@ struct LoansView: View {
 
     private func returnLoan(_ loan: Loan) async {
         guard let client = state.client else { return }
+        let session = state.currentSession
         let ok = await perform($errorMessage) {
             _ = try await client.returnLoan(id: loan.id)
         }
-        if ok { state.markDataChanged() }
+        if ok { state.markDataChanged(from: session) }
     }
 }
