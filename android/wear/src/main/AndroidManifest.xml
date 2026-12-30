@@ -14,6 +14,13 @@
     <!-- Lets WorkManager's network constraint see connectivity. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- usesCleartextTraffic=false is the default posture. On
+         API 24+ the networkSecurityConfig below governs instead:
+         it must permit cleartext in general because the LAN server
+         address is user-typed and cannot be pinned in XML, while
+         WearApi restricts plain HTTP to local/LAN hosts only
+         (public addresses require HTTPS), never follows redirects,
+         and only ever talks to the configured origin. -->
     <application
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -21,6 +28,7 @@
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:networkSecurityConfig="@xml/network_security_config"
+        android:usesCleartextTraffic="false"
         android:supportsRtl="true"
         android:theme="@style/Theme.AgenticWear">
         <!--

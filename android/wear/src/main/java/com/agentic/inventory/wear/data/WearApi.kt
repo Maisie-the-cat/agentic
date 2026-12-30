@@ -92,6 +92,24 @@ data class ErrorBodyDto(
 
 class WearApiException(message: String) : Exception(message)
 
+/** True for localhost, mDNS .local names and private/loopback/link-local IPs. */
+fun isWearLocalHost(host: String): Boolean {
+    val h = host.lowercase().trimEnd('.').removeSurrounding("[", "]")
+    if (h == "localhost" || h.endsWith(".local")) return true
+    // IPv4 literal in a private/loopback/link-local range.
+    val parts = h.split('.')
+    if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
+        val a = parts[0].toInt(); val b = parts[1].toInt()
+        return a == 10 || a == 127 || (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) || (a == 169 && b == 254)
+    }
+    // IPv6 loopback / unique-local / link-local.
+    val v6 = h.substringBefore('%')
+    return v6 == "::1" || v6.startsWith("fc") || v6.startsWith("fd") ||
+        v6.startsWith("fe8") || v6.startsWith("fe9") ||
+        v6.startsWith("fea") || v6.startsWith("feb")
+}
+
 /**
  * Normalise a user-typed server address to an API base URL, or null
  * if unusable. Same contract as the phone's normaliseBaseUrl:
@@ -104,13 +122,21 @@ class WearApiException(message: String) : Exception(message)
 fun normaliseWearBaseUrl(raw: String): String? {
     var s = raw.trim()
     if (s.isEmpty() || s.any { it.isWhitespace() }) return null
-    if (!s.contains("://")) s = "http://$s"
+    if (!s.contains("://")) {
+        // Bare host: plain HTTP only for local/LAN servers; anything
+        // public defaults to HTTPS so the token is never cleartext
+        // over the internet (a watch roams onto other networks).
+        val authority = s.substringBefore('/')
+        val hostPart = if (authority.startsWith('[')) authority.substringBefore(']') + ']' else authority.substringBeforeLast(':', authority)
+        s = (if (isWearLocalHost(hostPart)) "http://" else "https://") + s
+    }
     val uri = runCatching { URI(s) }.getOrNull() ?: return null
     val scheme = uri.scheme?.lowercase() ?: return null
     if (scheme != "http" && scheme != "https") return null
     if (uri.userInfo != null) return null
     if (uri.rawQuery != null || uri.rawFragment != null) return null
     val host = uri.host ?: return null
+    if (scheme == "http" && !isWearLocalHost(host)) return null
     val path = (uri.path ?: "").trimEnd('/')
     if (path.isNotEmpty() && path != "/api/v1") return null
     val port = when {

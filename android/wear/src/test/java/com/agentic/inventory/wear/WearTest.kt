@@ -54,6 +54,19 @@ class WearUrlTest {
     }
 
     @Test
+    fun `plain http is local only and bare public host defaults to https`() {
+        assertNull(normaliseWearBaseUrl("http://inventory.example.com:8471"))
+        assertEquals(
+            "https://inventory.example.com/api/v1/",
+            normaliseWearBaseUrl("inventory.example.com"),
+        )
+        assertEquals(
+            "http://myserver.local:8471/api/v1/",
+            normaliseWearBaseUrl("myserver.local"),
+        )
+    }
+
+    @Test
     fun `rejects credentials query fragment paths and garbage`() {
         assertNull(normaliseWearBaseUrl(""))
         assertNull(normaliseWearBaseUrl("  "))
