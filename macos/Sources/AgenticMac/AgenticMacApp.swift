@@ -34,7 +34,7 @@ struct AgenticMacApp: App {
                     .keyboardShortcut("5", modifiers: .command)
                 Divider()
                 Button("Refresh") {
-                    state.markDataChanged()
+                    state.markDataChanged(from: state.currentSession)
                 }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(!state.isConnected)

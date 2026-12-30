@@ -20,7 +20,45 @@ public struct KeychainStore {
         self.account = account
     }
 
-    public func loadToken() -> String? {
+    /// Keychain account binding a token to one server. A token
+    /// verified against server A must never be sent to server B
+    /// because the saved URL changed; each server gets its own item.
+    public static func account(forServer url: URL) -> String {
+        "api-token@\(url.absoluteString)"
+    }
+
+    public func loadToken(forServer url: URL) -> String? {
+        loadToken(account: Self.account(forServer: url))
+    }
+
+    /// Pre-binding item (account "api-token"). Only migrated to a
+    /// server-bound item after it verifies against the saved URL it
+    /// was stored alongside; never used for a different server.
+    public func loadLegacyToken() -> String? { loadToken(account: account) }
+
+    public func hasToken(forServer url: URL) -> Bool {
+        hasToken(account: Self.account(forServer: url)) || hasToken(account: account)
+    }
+
+    private func hasToken(account: String) -> Bool {
+        #if canImport(Security)
+        // Attributes only, no secret data: Settings rendering must
+        // not load (and potentially prompt for) the token itself.
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
+        #else
+        return false
+        #endif
+    }
+
+    private func loadToken(account: String) -> String? {
         #if canImport(Security)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -39,11 +77,16 @@ public struct KeychainStore {
         #endif
     }
 
+    @discardableResult
+    public func saveToken(_ token: String, forServer url: URL) -> Bool {
+        saveToken(token, account: Self.account(forServer: url))
+    }
+
     /// Returns true on success. An empty token deletes the item.
     @discardableResult
-    public func saveToken(_ token: String) -> Bool {
+    private func saveToken(_ token: String, account: String) -> Bool {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return deleteToken() }
+        if trimmed.isEmpty { return deleteToken(account: account) }
         #if canImport(Security)
         let data = Data(trimmed.utf8)
         let query: [String: Any] = [
@@ -75,7 +118,19 @@ public struct KeychainStore {
     }
 
     @discardableResult
-    public func deleteToken() -> Bool {
+    public func deleteToken(forServer url: URL) -> Bool {
+        // Bound item and any legacy item: forgetting must not leave
+        // a copy that reconnect would resurrect.
+        let bound = deleteToken(account: Self.account(forServer: url))
+        let legacy = deleteToken(account: account)
+        return bound && legacy
+    }
+
+    @discardableResult
+    public func deleteLegacyToken() -> Bool { deleteToken(account: account) }
+
+    @discardableResult
+    private func deleteToken(account: String) -> Bool {
         #if canImport(Security)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

@@ -365,3 +365,24 @@ final class ServerURLEdgeCaseTests: XCTestCase {
         XCTAssertFalse(ServerURL.isLoopback(URL(string: "http://" + ["192","168","1","1"].joined(separator: "."))!))
     }
 }
+
+final class ChunkJTokenSessionTests: XCTestCase {
+    func testKeychainAccountBoundToServer() {
+        let a = KeychainStore.account(
+            forServer: URL(string: "http://pi.local:8471")!)
+        let b = KeychainStore.account(
+            forServer: URL(string: "http://other.local:8471")!)
+        XCTAssertNotEqual(a, b)
+        XCTAssertTrue(a.contains("pi.local"))
+    }
+
+    func testLocalSuffixesAllowedForHTTP() {
+        for host in ["pi.lan", "pi.home.arpa", "pi.tail1234.ts.net",
+                     "100.64.1.2"] {
+            XCTAssertNotNil(ServerURL.normalize("http://\(host):8471"), host)
+        }
+        for host in ["192.0.2.1", "198.18.0.1", "240.0.0.1"] {
+            XCTAssertNil(ServerURL.normalize("http://\(host):8471"), host)
+        }
+    }
+}

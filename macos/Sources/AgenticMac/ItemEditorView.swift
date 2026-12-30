@@ -32,6 +32,9 @@ struct ItemEditorView: View {
     @State private var errorMessage: String?
     @State private var isSaving = false
     @State private var didLoad = false
+    /// One key per editor session: retrying Save after a lost
+    /// response must not create a duplicate item.
+    @State private var idempotencyKey = UUID().uuidString
 
     var body: some View {
         VStack(spacing: 0) {
@@ -186,15 +189,16 @@ struct ItemEditorView: View {
         isSaving = true
         defer { isSaving = false }
         var saved: Item?
+        let session = state.currentSession
         let ok = await perform($errorMessage) {
             if let existing {
                 saved = try await client.updateItem(id: existing.id, input)
             } else {
-                saved = try await client.createItem(input)
+                saved = try await client.createItem(input, idempotencyKey: idempotencyKey)
             }
         }
         if ok, let saved {
-            state.markDataChanged()
+            state.markDataChanged(from: session)
             onSaved(saved)
             dismiss()
         }

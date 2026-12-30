@@ -55,7 +55,12 @@ class _LibsecretStore:
             raise OSError("libsecret refused to store the token")
 
     def clear(self):
+        # password_clear_sync returns whether anything was removed;
+        # False with an item still present is indistinguishable from
+        # "nothing to clear", so verify by lookup afterwards.
         self._secret.password_clear_sync(self._schema, SECRET_ATTRIBUTES, None)
+        if self.get():
+            raise OSError("libsecret still holds the token after clear")
 
 
 def _default_secret_store():
@@ -76,6 +81,11 @@ class Config:
         self.server_url = ""
         self.appearance = "system"  # system | light | dark
         self.token = ""
+        # Server the stored token belongs to. A token must never be
+        # sent to a different server just because server_url changed
+        # (hand-edited config, restored backup); load() drops a
+        # token whose binding does not match. "" = legacy/unbound.
+        self.token_server_url = ""
         # "libsecret" | "file" | "" (no token stored)
         self.token_storage = ""
         self._secret = _default_secret_store() if secret_store == "auto" else secret_store
@@ -83,6 +93,11 @@ class Config:
         # forget-token); serialise so two saves cannot interleave on
         # the same tmp file or resurrect a just-forgotten token.
         self._save_lock = threading.Lock()
+        # Only an explicit forget clears the keyring. A routine save
+        # with no token loaded (e.g. appearance before connecting, or
+        # a token bound to another server) must not delete a stored
+        # token it never loaded.
+        self._clear_secret_on_save = False
         self.load()
 
     def load(self):
@@ -98,6 +113,8 @@ class Config:
             data = {}
         url = data.get("server_url", "")
         self.server_url = url[:2048] if isinstance(url, str) else ""
+        bound = data.get("token_server_url", "")
+        self.token_server_url = bound[:2048] if isinstance(bound, str) else ""
         appearance = data.get("appearance", "system")
         appearance = appearance if isinstance(appearance, str) else "system"
         self.appearance = appearance if appearance in ("system", "light", "dark") else "system"
@@ -109,12 +126,18 @@ class Config:
             except Exception:
                 found = None
             if isinstance(found, str) and found:
-                self.token = found
-                self.token_storage = "libsecret"
+                if self._token_bound_ok():
+                    self.token = found
+                    self.token_storage = "libsecret"
                 return
-        if isinstance(data.get("token"), str) and data["token"]:
+        if isinstance(data.get("token"), str) and data["token"] \
+                and self._token_bound_ok():
             self.token = data["token"]
             self.token_storage = "file"
+
+    def _token_bound_ok(self):
+        return not self.token_server_url \
+            or self.token_server_url == self.server_url
 
     def save(self):
         """Persist settings; returns where the token ended up."""
@@ -130,6 +153,10 @@ class Config:
         data = {"server_url": self.server_url, "appearance": self.appearance}
         stored = ""
         if self.token:
+            self._clear_secret_on_save = False
+            # Bind the token to the server it was verified against.
+            self.token_server_url = self.server_url
+            data["token_server_url"] = self.token_server_url
             if self._secret is not None:
                 try:
                     self._secret.set(self.token)
@@ -139,11 +166,15 @@ class Config:
             if not stored:
                 data["token"] = self.token
                 stored = "file"
-        elif self._secret is not None:
-            try:
+        else:
+            self.token_server_url = ""
+            if self._clear_secret_on_save and self._secret is not None:
+                # Forget must not fail silently: if the keyring still
+                # holds the token it would resurrect on next launch.
+                # Propagate so the UI can say so; the config file is
+                # not rewritten claiming a forget that did not happen.
                 self._secret.clear()
-            except Exception:
-                pass
+                self._clear_secret_on_save = False
         # Write via a fresh fd with 0600 so a pre-existing looser file
         # is tightened, and rename so a crash cannot truncate settings.
         tmp = f"{self.path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
@@ -165,6 +196,8 @@ class Config:
 
     def clear_token(self):
         self.token = ""
+        self.token_server_url = ""
+        self._clear_secret_on_save = True
         self.save()
 
     def file_mode(self):
