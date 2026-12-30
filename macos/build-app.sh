@@ -24,6 +24,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/AgenticMac" "$APP/Contents/MacOS/AgenticMac"
 cp Support/Info.plist "$APP/Contents/Info.plist"
+cp Support/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 # Verify we really produced the architecture we claim.
 file "$APP/Contents/MacOS/AgenticMac"
