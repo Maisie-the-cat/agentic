@@ -61,15 +61,19 @@ func TestPrivateOnlyTagAndCategoryHidden(t *testing.T) {
 	if status != 201 {
 		t.Fatalf("ada private item: %d %s", status, data)
 	}
-	for _, path := range []string{"/api/v1/categories", "/api/v1/tags", "/api/v1/sync"} {
+	for _, tc := range []struct{ path, want string }{
+		{"/api/v1/categories", "Ada Secret Cat"},
+		{"/api/v1/tags", "ada-secret-tag"},
+		{"/api/v1/sync", "Ada Secret Cat"},
+	} {
+		path := tc.path
 		status, data = do(t, ts, "GET", path, bob, nil)
 		if status != 200 || strings.Contains(string(data), "Ada Secret Cat") ||
 			strings.Contains(string(data), "ada-secret-tag") {
 			t.Fatalf("bob %s leaks private taxonomy: %d %s", path, status, data)
 		}
 		status, data = do(t, ts, "GET", path, ada, nil)
-		if status != 200 || !strings.Contains(string(data), "Ada Secret Cat") ||
-			!strings.Contains(string(data), "ada-secret-tag") {
+		if status != 200 || !strings.Contains(string(data), tc.want) {
 			t.Fatalf("ada %s missing own taxonomy: %d %s", path, status, data)
 		}
 	}

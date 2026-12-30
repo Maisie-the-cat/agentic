@@ -274,8 +274,10 @@ func (s *Server) syncSnapshot(ctx context.Context, q querier, p principal) (map[
 	}
 
 	categories := []models.Category{}
-	catFrag, catArgs := p.categoryVisibleSQL()
-	crows, err := q.QueryContext(ctx, `SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at FROM categories WHERE `+catFrag+` ORDER BY categories.id`, catArgs...)
+	crows, err := q.QueryContext(ctx, `SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at FROM categories WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
+		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) ORDER BY categories.id`, p.visibleArgs()...)
 	if err != nil {
 		return nil, err
 	}
@@ -333,12 +335,15 @@ func (s *Server) syncSnapshot(ctx context.Context, q querier, p principal) (map[
 	}
 
 	tags := []models.Tag{}
-	tagFrag, tagArgs := p.tagVisibleSQL()
 	trows, err := q.QueryContext(ctx, `SELECT t.id,t.name,COUNT(items.id) FROM tags t
 		LEFT JOIN item_tags it ON it.tag_id=t.id
 		LEFT JOIN items ON items.id=it.item_id AND `+frag+`
-		WHERE `+tagFrag+`
-		GROUP BY t.id ORDER BY t.id`, append(append([]any{}, fragArgs...), tagArgs...)...)
+		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_tags it2 WHERE it2.tag_id=t.id)
+		OR EXISTS (SELECT 1 FROM item_tags it2 JOIN items ON items.id=it2.item_id
+			WHERE it2.tag_id=t.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?))))
+		GROUP BY t.id ORDER BY t.id`, append(append([]any{}, fragArgs...), p.visibleArgs()...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -518,10 +523,12 @@ func (s *Server) syncEntityDataBatch(ctx context.Context, q querier, p principal
 		if err != nil {
 			return nil, err
 		}
-		catFrag, catArgs := p.categoryVisibleSQL()
 		rows, err := q.QueryContext(ctx, `SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at,
-			CASE WHEN `+catFrag+` THEN 1 ELSE 0 END FROM categories WHERE categories.id IN (SELECT value FROM json_each(?))`,
-			append(append([]any{}, catArgs...), js)...)
+			CASE WHEN (?=1 OR NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
+		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) THEN 1 ELSE 0 END FROM categories WHERE categories.id IN (SELECT value FROM json_each(?))`,
+			append(append([]any{}, p.visibleArgs()...), js)...)
 		if err != nil {
 			return nil, err
 		}
@@ -652,13 +659,16 @@ func (s *Server) syncEntityDataBatch(ctx context.Context, q querier, p principal
 			return nil, err
 		}
 		frag, fragArgs := p.visibleItemSQL()
-		tagFrag, tagArgs := p.tagVisibleSQL()
 		rows, err := q.QueryContext(ctx, `SELECT t.id,t.name,COUNT(items.id),
-			CASE WHEN `+tagFrag+` THEN 1 ELSE 0 END FROM tags t
+			CASE WHEN (?=1 OR NOT EXISTS (SELECT 1 FROM item_tags it2 WHERE it2.tag_id=t.id)
+		OR EXISTS (SELECT 1 FROM item_tags it2 JOIN items ON items.id=it2.item_id
+			WHERE it2.tag_id=t.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) THEN 1 ELSE 0 END FROM tags t
 			LEFT JOIN item_tags it ON it.tag_id=t.id
 			LEFT JOIN items ON items.id=it.item_id AND `+frag+`
 			WHERE t.id IN (SELECT value FROM json_each(?)) GROUP BY t.id`,
-			append(append(append([]any{}, tagArgs...), fragArgs...), js)...)
+			append(append(append([]any{}, p.visibleArgs()...), fragArgs...), js)...)
 		if err != nil {
 			return nil, err
 		}

@@ -75,32 +75,6 @@ func (p principal) visibleArgs() []any {
 	return []any{admin, p.ID}
 }
 
-// categoryVisibleSQL admits a category unless every item in it is
-// private to another member (its name would leak that private
-// inventory). Unused categories stay visible: they are shared
-// taxonomy, created explicitly. Alias: categories.
-func (p principal) categoryVisibleSQL() (string, []any) {
-	if p.Admin {
-		return "1=1", nil
-	}
-	return `(NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
-		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
-			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
-				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?))))`, []any{p.ID}
-}
-
-// tagVisibleSQL is categoryVisibleSQL for tags (alias t).
-func (p principal) tagVisibleSQL() (string, []any) {
-	if p.Admin {
-		return "1=1", nil
-	}
-	return `(NOT EXISTS (SELECT 1 FROM item_tags it2 WHERE it2.tag_id=t.id)
-		OR EXISTS (SELECT 1 FROM item_tags it2 JOIN items ON items.id=it2.item_id
-			WHERE it2.tag_id=t.id
-			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
-				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?))))`, []any{p.ID}
-}
-
 func (p principal) visibleLocationSQL(alias string) (string, []any) {
 	if p.Admin {
 		return "1=1", nil

@@ -1913,8 +1913,13 @@ func validateNameIconColor(in *categoryInput) string {
 }
 
 func (s *Server) listCategories(w http.ResponseWriter, r *http.Request) {
-	frag, fragArgs := principalFrom(r.Context()).categoryVisibleSQL()
-	rows, err := s.DB.QueryContext(r.Context(), `SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at FROM categories WHERE `+frag+` ORDER BY categories.name_fold LIMIT 100000`, fragArgs...)
+	// Literal predicate (admin flag + principal id bound) so the
+	// query is never dynamically formatted: a category is hidden
+	// only when every item in it is private to another member.
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at FROM categories WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
+		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) ORDER BY categories.name_fold LIMIT 100000`, principalFrom(r.Context()).visibleArgs()...)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -2429,15 +2434,18 @@ func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
 	p := principalFrom(r.Context())
-	tagFrag, tagArgs := p.tagVisibleSQL()
 	// Predicate references items.id; join items so it can filter counts.
 	rows, err := s.DB.QueryContext(r.Context(), `SELECT t.id,t.name,COUNT(items.id) FROM tags t
 		LEFT JOIN item_tags it ON it.tag_id=t.id
 		LEFT JOIN items ON items.id=it.item_id AND (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
 		WHERE v.item_id=items.id AND v.visibility='private'
 		AND (v.owner_id IS NULL OR v.owner_id<>?)))
-		WHERE `+tagFrag+`
-		GROUP BY t.id ORDER BY t.name_fold LIMIT 100000`, append(p.visibleArgs(), tagArgs...)...)
+		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_tags it2 WHERE it2.tag_id=t.id)
+		OR EXISTS (SELECT 1 FROM item_tags it2 JOIN items ON items.id=it2.item_id
+			WHERE it2.tag_id=t.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?))))
+		GROUP BY t.id ORDER BY t.name_fold LIMIT 100000`, append(p.visibleArgs(), p.visibleArgs()...)...)
 	if err != nil {
 		s.fail(w, err)
 		return
