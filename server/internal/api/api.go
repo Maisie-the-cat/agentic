@@ -372,6 +372,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /ui/stats", s.webStats)
 	mux.HandleFunc("GET /ui/loans", s.webLoans)
 	mux.HandleFunc("GET /ui/photos/{id}", s.webPhoto)
+	// Embedded app icon (public; see favicon.go).
+	mux.HandleFunc("GET /favicon.ico", s.favicon)
+	mux.HandleFunc("GET /favicon.png", s.faviconPNGHandler)
+	mux.HandleFunc("GET /apple-touch-icon.png", s.appleTouchIcon)
 	// Methodless patterns catch the right path with the wrong method
 	// so clients get 405 (with Allow) instead of a misleading 404.
 	for path, allow := range map[string]string{
@@ -400,6 +404,9 @@ func (s *Server) Handler() http.Handler {
 		"/api/v1/household/users/{id}/token": "POST",
 		"/api/v1/sync":                       "GET",
 		"/api/v1/backup-status":              "GET",
+		"/favicon.ico":                       "GET",
+		"/favicon.png":                       "GET",
+		"/apple-touch-icon.png":              "GET",
 	} {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Allow", allow)
@@ -558,7 +565,9 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			s.logger().Info("request", "request_id", reqID, "method", r.Method, "path", r.URL.Path,
 				"status", sw.status, "bytes", sw.bytes, "dur_ms", time.Since(start).Milliseconds())
 		}()
-		isWeb := r.URL.Path == "/" || r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/")
+		isWeb := r.URL.Path == "/" || r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/") ||
+			r.URL.Path == "/favicon.ico" || r.URL.Path == "/favicon.png" ||
+			r.URL.Path == "/apple-touch-icon.png"
 		if r.URL.Path != "/api/v1/health" && !isWeb {
 			// Authenticate first and consult the limiter only on
 			// failure: checking the limiter first locked out valid
