@@ -19,8 +19,40 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
-INLINE = re.compile(r"!?\[[^\]]*\]\((<[^>]+>|[^\s)]+)")
-REFERENCE_DEF = re.compile(r"^\[[^\]]+\]:\s*(<[^>]+>|\S+)", re.M)
+def link_targets(text):
+    """Linear scan for inline/image and reference link destinations.
+
+    Deliberately not regex: nested-quantifier link patterns are a
+    backtracking hazard on hostile Markdown (Sonar S8786).
+    """
+    targets = []
+    i = 0
+    while True:
+        j = text.find("](", i)
+        if j < 0:
+            break
+        k = j + 2
+        if k < len(text) and text[k] == "<":
+            end = text.find(">", k)
+            if end > k:
+                targets.append(text[k:end + 1])
+            i = k + 1
+        else:
+            end = k
+            while end < len(text) and not text[end].isspace() \
+                    and text[end] != ")":
+                end += 1
+            if end > k:
+                targets.append(text[k:end])
+            i = end
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("[") and "]:" in stripped:
+            rest = stripped.split("]:", 1)[1].strip()
+            if rest:
+                targets.append(rest.split()[0])
+    return targets
+
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$", re.M)
 USES = re.compile(r"^\s*-?\s*uses:\s*(\S+)", re.M)
 RUNS_ON = re.compile(r"^\s*runs-on:\s*(\S+)", re.M)
@@ -54,8 +86,7 @@ def check_markdown(root=ROOT):
         text = md.read_text(encoding="utf-8", errors="replace")
         # Fenced code blocks contain example links/paths, not links.
         text = re.sub(r"```.*?```", "", text, flags=re.S)
-        targets = [m.group(1) for m in INLINE.finditer(text)]
-        targets += [m.group(1) for m in REFERENCE_DEF.finditer(text)]
+        targets = link_targets(text)
         for raw in targets:
             target = raw[1:-1] if raw.startswith("<") else raw
             if target.startswith("mailto:"):
