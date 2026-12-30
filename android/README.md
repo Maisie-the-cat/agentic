@@ -33,8 +33,27 @@ Compose + Material 3, minSdk 26, targetSdk 35.
   falling back to Google Books, and offers title/author/publisher/year/
   cover as a suggestion you confirm. It never overwrites fields you have
   typed, and does nothing when offline.
-- **Loans** — everything currently out, who has it, due dates, one-tap return.
-- **Stats** — totals, purchase value, by-category / by-location bars.
+- **Loans** — everything currently out, who has it, due dates (overdue /
+  due soon called out), one-tap return, and opt-in due-date reminder
+  notifications (inexact alarms 3 days before and on the due date;
+  needs the Android 13+ notification permission, and a loan returned
+  since scheduling does not notify).
+- **Batch scan** — scan a shelf in one pass; each code is checked
+  against the library (ISBN-10/13 equivalents count once), new codes
+  queue up to add, and a code that could not be checked is shown as
+  an error, never as new.
+- **Wishlist** — device-local list with target/current prices entered
+  by hand; at-or-below target is flagged. The server has no wishlist
+  table, so it does not sync, and no shop is scraped.
+- **Duplicate finder** (Wishlist tab → Duplicates) — groups by shared
+  equivalent barcode/ISBN or same title+creator; merge keeps the
+  chosen record, fills blanks, unions tags, keeps notes, then deletes
+  the duplicates. Merge is refused when a duplicate has photos or an
+  active loan, because deleting it would cascade-delete them.
+- **Stats** — dashboard: totals/value, by category/location/tag/
+  format/platform/condition/creator/purchase year, ratings, value
+  aggregates, completeness (including duplicate barcodes), loan
+  detail and growth; cache-computed and labelled when offline.
 - **Settings** — server/token, theme (dark by default, light, follow system), ISBN-lookup
   opt-in, app-lock opt-in (below), category & location management (add/rename with colour,
   nested locations with a parent picker that prevents cycles, delete
@@ -64,7 +83,11 @@ Compose + Material 3, minSdk 26, targetSdk 35.
   blocked.
 - **Offline** — items, categories and locations are cached in Room. The
   library stays browsable and searchable offline with a visible banner;
-  stats fall back to cache-computed numbers, labelled as such.
+  stats fall back to cache-computed numbers, labelled as such. Sync
+  uses the server delta API (snapshot, then cursor changes with
+  tombstones; the cursor is scoped to the configured server and only
+  advances after changes are applied), falling back to full paged
+  sync against an older server without `/sync`.
 
 ## Honest limitations (read this)
 

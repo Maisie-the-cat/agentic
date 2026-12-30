@@ -60,7 +60,16 @@ your data stays on hardware you own, and can be exported at any time.
   7, each one restore-tested immediately), with an export reminder
   surfaced via `GET /api/v1/backup-status`.
 - Android: barcode scanning (CameraX + ML Kit) to add or find items,
-  offline browsing from cache, JSON/CSV export sharing.
+  including a batch mode for checking a shelf in one pass; offline
+  browsing from cache via delta sync (snapshot first, then cursor
+  changes with tombstones, falling back to full paging on older
+  servers); duplicate finder with merge (refused when it would
+  delete photos or an active loan); opt-in loan due-date reminder
+  notifications; a stats dashboard (value, ratings, completeness,
+  loans, growth); a device-local wishlist with manual price watch
+  (prices are entered by hand — nothing is scraped, and it does not
+  sync because the server has no wishlist table); JSON/CSV export
+  sharing.
 - Android importers (Settings → Import): Steam games (OpenID sign-in
   plus your Steam Web API key), Goodreads books (official CSV export;
   Goodreads retired its API for new developers), Discogs music

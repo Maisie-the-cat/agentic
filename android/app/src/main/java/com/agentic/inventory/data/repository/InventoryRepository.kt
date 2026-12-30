@@ -11,6 +11,8 @@ import com.agentic.inventory.data.db.ItemDao
 import com.agentic.inventory.data.db.LocationDao
 import com.agentic.inventory.data.db.ItemEntity
 import com.agentic.inventory.data.db.LocationEntity
+import com.agentic.inventory.data.db.WishlistDao
+import com.agentic.inventory.data.db.WishlistEntity
 import com.agentic.inventory.data.dto.CategoryDto
 import com.agentic.inventory.data.dto.CategoryUpsertDto
 import com.agentic.inventory.data.dto.CountByNameDto
@@ -20,13 +22,23 @@ import com.agentic.inventory.data.dto.LoanCreateDto
 import com.agentic.inventory.data.dto.LoanDto
 import com.agentic.inventory.data.dto.LocationDto
 import com.agentic.inventory.data.dto.LocationUpsertDto
+import com.agentic.inventory.data.dto.AddedStatsDto
+import com.agentic.inventory.data.dto.CompletenessStatsDto
+import com.agentic.inventory.data.dto.LoanStatsDto
+import com.agentic.inventory.data.dto.RatingBucketDto
+import com.agentic.inventory.data.dto.RatingsStatsDto
 import com.agentic.inventory.data.dto.StatsDto
+import com.agentic.inventory.data.dto.SyncResponseDto
+import com.agentic.inventory.data.dto.ValueStatsDto
 import com.agentic.inventory.data.dto.TagCreateDto
 import com.agentic.inventory.data.dto.TagDto
 import com.agentic.inventory.data.importers.ImportCandidate
 import com.agentic.inventory.data.importers.ImportResult
 import com.agentic.inventory.data.importers.ImporterHttp
+import com.agentic.inventory.data.dto.ApiJson
 import com.agentic.inventory.util.Barcode
+import com.agentic.inventory.util.Duplicates
+import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
@@ -93,6 +105,14 @@ class InventoryRepository(
     private val clearExternalCaches: (suspend () -> Unit)? = null,
     /** Runs [block] in one DB transaction across all three DAOs. */
     private val runInTransaction: suspend (suspend () -> Unit) -> Unit = { it() },
+    /** Device-local wishlist storage; null in unit tests that skip it. */
+    private val wishlistDao: WishlistDao? = null,
+    /**
+     * Delta-sync cursor persistence, keyed by cache identity.
+     * Null providers (tests) mean every sync is a snapshot sync.
+     */
+    private val storedSyncCursor: (suspend (String?) -> String?)? = null,
+    private val storeSyncCursor: (suspend (String?, String?) -> Unit)? = null,
 ) {
     private val _offline = MutableStateFlow(false)
     val offline: StateFlow<Boolean> = _offline.asStateFlow()
@@ -288,6 +308,7 @@ class InventoryRepository(
             locationDao.clear()
         }
         clearExternalCaches?.invoke()
+        storeSyncCursor?.invoke(cacheIdentity?.invoke(), null)
         _offline.value = false
         _lastSyncError.value = null
     }
@@ -365,54 +386,14 @@ class InventoryRepository(
                 _lastSyncError.value = fetched.message
                 return fetched
             }
-            val result = call { api ->
-                // Stable paging: explicit title sort (server orders by
-                // title, id). If the total moves or a page repeats an
-                // id, the library changed mid-sync and offset paging
-                // may have skipped a row: restart, up to 3 attempts,
-                // then fail and keep the previous cache rather than
-                // caching a torn copy. Totals/pages are capped so a
-                // broken endpoint cannot page forever.
-                var all: List<ItemDto>? = null
-                var attempt = 0
-                while (all == null && attempt < 3) {
-                    attempt++
-                    val collected = mutableListOf<ItemDto>()
-                    val seen = HashSet<Long>()
-                    var offset = 0
-                    var total = -1L
-                    var torn = false
-                    while (true) {
-                        val page = api.items(sort = "title", limit = 500, offset = offset)
-                        if (page.total < 0 || page.total > MAX_SYNC_ITEMS ||
-                            page.items.size > 500
-                        ) {
-                            throw IllegalStateException(
-                                "The server returned an implausible item " +
-                                    "count; keeping the previous copy."
-                            )
-                        }
-                        if (total < 0) total = page.total
-                        else if (page.total != total) { torn = true; break }
-                        if (page.items.any { !seen.add(it.id) }) { torn = true; break }
-                        collected += page.items
-                        offset += page.items.size
-                        if (page.items.isEmpty() || offset >= total) break
-                    }
-                    if (!torn && collected.size.toLong() == total) all = collected
-                }
-                val items = all ?: throw IllegalStateException(
-                    "The library kept changing while syncing; keeping the previous copy."
-                )
-                Triple(items, api.categories(), api.locations())
-            }
+            val result = call { api -> fetchSync(api, identityAtFetch) }
             when (result) {
                 is Outcome.Err -> {
                     _lastSyncError.value = result.message
                     return result
                 }
                 is Outcome.Ok -> {
-                    val (items, cats, locs) = result.value
+                    val fetchedSync = result.value
                     var stale = false
                     val applied = gated(isWrite = false) {
                         if (writeGeneration != generationAtFetch ||
@@ -420,13 +401,14 @@ class InventoryRepository(
                         ) {
                             stale = true
                         } else {
-                            // One transaction across all three tables,
-                            // each replaceAll writing only changed rows.
-                            runInTransaction {
-                                itemDao.replaceAll(items.map { ItemEntity.fromDto(it) })
-                                categoryDao.replaceAll(cats.map { CategoryEntity.fromDto(it) })
-                                locationDao.replaceAll(locs.map { LocationEntity.fromDto(it) })
-                            }
+                            runInTransaction { applySync(fetchedSync) }
+                            // Cursor only advances after the changes
+                            // it covers are in the cache; a crash
+                            // before this replays them next sync,
+                            // which is idempotent.
+                            storeSyncCursor?.invoke(
+                                identityAtFetch, fetchedSync.nextCursor,
+                            )
                         }
                         Outcome.Ok(Unit)
                     }
@@ -448,6 +430,259 @@ class InventoryRepository(
         _lastSyncError.value = err.message
         return err
     }
+
+    /** What one sync fetch produced: a snapshot, or delta pages. */
+    private class FetchedSync(
+        val snapshotItems: List<ItemDto>?,
+        val snapshotCategories: List<CategoryDto> = emptyList(),
+        val snapshotLocations: List<LocationDto> = emptyList(),
+        val changes: List<com.agentic.inventory.data.dto.SyncChangeDto> =
+            emptyList(),
+        val nextCursor: String? = null,
+    )
+
+    /**
+     * Delta sync first: with a stored cursor the server returns only
+     * what changed (tombstones included); without one it returns a
+     * full snapshot plus the cursor to store. An older server with
+     * no /sync endpoint (404/405/501) falls back to the original
+     * paged full sync — any other failure is reported, never masked
+     * by silently re-downloading everything.
+     */
+    private suspend fun fetchSync(
+        api: InventoryApi,
+        identity: String?,
+    ): FetchedSync {
+        var cursor = storedSyncCursor?.invoke(identity)
+        val changes = mutableListOf<com.agentic.inventory.data.dto.SyncChangeDto>()
+        try {
+            var pages = 0
+            while (true) {
+                if (++pages > MAX_SYNC_PAGES) {
+                    throw IllegalStateException(
+                        "The server returned too many sync pages; " +
+                            "keeping the previous copy."
+                    )
+                }
+                val page: SyncResponseDto = api.sync(since = cursor, limit = 500)
+                if (page.mode == "snapshot" || page.snapshot != null) {
+                    val snap = page.snapshot ?: throw IllegalStateException(
+                        "The server sent a snapshot sync with no snapshot; " +
+                            "keeping the previous copy."
+                    )
+                    if (snap.items.size > MAX_SYNC_ITEMS) {
+                        throw IllegalStateException(
+                            "The server returned an implausible item " +
+                                "count; keeping the previous copy."
+                        )
+                    }
+                    return FetchedSync(
+                        snapshotItems = snap.items,
+                        snapshotCategories = snap.categories,
+                        snapshotLocations = snap.locations,
+                        nextCursor = page.nextCursor,
+                    )
+                }
+                changes += page.changes
+                if (changes.size > MAX_SYNC_ITEMS) {
+                    throw IllegalStateException(
+                        "The server returned an implausible number of " +
+                            "changes; keeping the previous copy."
+                    )
+                }
+                cursor = page.nextCursor
+                if (!page.hasMore) {
+                    return FetchedSync(
+                        snapshotItems = null,
+                        changes = changes,
+                        nextCursor = cursor,
+                    )
+                }
+                if (cursor.isNullOrBlank()) {
+                    throw IllegalStateException(
+                        "The server said more sync pages follow but " +
+                            "sent no cursor; keeping the previous copy."
+                    )
+                }
+            }
+        } catch (e: HttpException) {
+            if (e.code() !in setOf(404, 405, 501)) throw e
+            // Older server without delta sync: full paged sync below.
+        }
+        return fetchFullSync(api)
+    }
+
+    /** Original full sync: stable title-sorted paging, torn-copy safe. */
+    private suspend fun fetchFullSync(api: InventoryApi): FetchedSync {
+        var all: List<ItemDto>? = null
+        var attempt = 0
+        while (all == null && attempt < 3) {
+            attempt++
+            val collected = mutableListOf<ItemDto>()
+            val seen = HashSet<Long>()
+            var offset = 0
+            var total = -1L
+            var torn = false
+            while (true) {
+                val page = api.items(sort = "title", limit = 500, offset = offset)
+                if (page.total < 0 || page.total > MAX_SYNC_ITEMS ||
+                    page.items.size > 500
+                ) {
+                    throw IllegalStateException(
+                        "The server returned an implausible item " +
+                            "count; keeping the previous copy."
+                    )
+                }
+                if (total < 0) total = page.total
+                else if (page.total != total) { torn = true; break }
+                if (page.items.any { !seen.add(it.id) }) { torn = true; break }
+                collected += page.items
+                offset += page.items.size
+                if (page.items.isEmpty() || offset >= total) break
+            }
+            if (!torn && collected.size.toLong() == total) all = collected
+        }
+        val items = all ?: throw IllegalStateException(
+            "The library kept changing while syncing; keeping the previous copy."
+        )
+        return FetchedSync(
+            snapshotItems = items,
+            snapshotCategories = api.categories(),
+            snapshotLocations = api.locations(),
+            nextCursor = null,
+        )
+    }
+
+    /** Apply a fetched sync inside the caller's transaction. */
+    private suspend fun applySync(fetched: FetchedSync) {
+        val snapshot = fetched.snapshotItems
+        if (snapshot != null) {
+            // One transaction across all three tables, each
+            // replaceAll writing only changed rows.
+            itemDao.replaceAll(snapshot.map { ItemEntity.fromDto(it) })
+            categoryDao.replaceAll(
+                fetched.snapshotCategories.map { CategoryEntity.fromDto(it) }
+            )
+            locationDao.replaceAll(
+                fetched.snapshotLocations.map { LocationEntity.fromDto(it) }
+            )
+            return
+        }
+        // Delta: apply in server order. Item upserts carry tags,
+        // photo ids and the active loan; loan/photo changes also
+        // patch the cached item row so the library stays correct
+        // without refetching the item.
+        val itemsById = itemDao.allOnce().associateBy { it.id }.toMutableMap()
+        suspend fun putItem(entity: ItemEntity) {
+            itemsById[entity.id] = entity
+            itemDao.upsert(entity)
+        }
+        for (change in fetched.changes) {
+            when (change.entity) {
+                "item" -> if (change.action == "delete") {
+                    itemsById.remove(change.id)
+                    itemDao.delete(change.id)
+                } else {
+                    val dto = change.data?.let {
+                        runCatching {
+                            ApiJson.decodeFromJsonElement<ItemDto>(it)
+                        }.getOrNull()
+                    }
+                    if (dto != null) putItem(ItemEntity.fromDto(dto))
+                }
+                "category" -> if (change.action == "delete") {
+                    categoryDao.delete(change.id)
+                    itemDao.clearCategory(change.id)
+                    itemsById.replaceAll { _, e ->
+                        if (e.categoryId == change.id) {
+                            e.copy(categoryId = null, categoryName = null)
+                        } else e
+                    }
+                } else {
+                    change.data?.let {
+                        runCatching {
+                            ApiJson.decodeFromJsonElement<CategoryDto>(it)
+                        }.getOrNull()
+                    }?.let { categoryDao.upsert(CategoryEntity.fromDto(it)) }
+                }
+                "location" -> if (change.action == "delete") {
+                    locationDao.delete(change.id)
+                    locationDao.clearParent(change.id)
+                    itemDao.clearLocation(change.id)
+                    itemsById.replaceAll { _, e ->
+                        if (e.locationId == change.id) {
+                            e.copy(locationId = null, locationName = null)
+                        } else e
+                    }
+                } else {
+                    change.data?.let {
+                        runCatching {
+                            ApiJson.decodeFromJsonElement<LocationDto>(it)
+                        }.getOrNull()
+                    }?.let { locationDao.upsert(LocationEntity.fromDto(it)) }
+                }
+                "loan" -> {
+                    val loan = if (change.action == "delete") null else {
+                        change.data?.let {
+                            runCatching {
+                                ApiJson.decodeFromJsonElement<LoanDto>(it)
+                            }.getOrNull()
+                        }
+                    }
+                    val itemId = loan?.itemId
+                        ?: itemsById.values.firstOrNull { it.loanId == change.id }?.id
+                    val cached = itemId?.let { itemsById[it] }
+                    if (cached != null) {
+                        putItem(
+                            if (loan != null && loan.returnedAt == null) {
+                                cached.copy(
+                                    loanId = loan.id,
+                                    loanBorrower = loan.borrower,
+                                    loanedAt = loan.loanedAt,
+                                    loanDueAt = loan.dueAt,
+                                )
+                            } else {
+                                cached.copy(
+                                    loanId = null, loanBorrower = null,
+                                    loanedAt = null, loanDueAt = null,
+                                )
+                            }
+                        )
+                    }
+                }
+                "photo" -> {
+                    val photo = if (change.action == "delete") null else {
+                        change.data?.let {
+                            runCatching {
+                                ApiJson.decodeFromJsonElement<PhotoDto>(it)
+                            }.getOrNull()
+                        }
+                    }
+                    val itemId = photo?.itemId
+                        ?: itemsById.values.firstOrNull {
+                            change.id in it.photoIds
+                        }?.id
+                    val cached = itemId?.let { itemsById[it] }
+                    if (cached != null) {
+                        val ids = if (photo != null) {
+                            (cached.photoIds + change.id).distinct()
+                        } else {
+                            cached.photoIds - change.id
+                        }
+                        if (ids != cached.photoIds) {
+                            putItem(cached.copy(photoIds = ids))
+                        }
+                    }
+                }
+                // "tag" changes need no cache work: tags live on the
+                // item rows, and item_tags writes arrive as item
+                // upserts. Unknown entities are ignored so a newer
+                // server cannot break this client's sync.
+                else -> Unit
+            }
+        }
+    }
+
 
     /**
      * Health alone is unauthenticated, so a wrong token would "pass".
@@ -858,29 +1093,212 @@ class InventoryRepository(
         return scopedCall { api -> findOnServer(api, normalised) }
     }
 
+    /**
+     * Merge [duplicateIds] into [keeperId]: write the merged record
+     * (keeper wins, blanks filled, tags unioned, notes kept), then
+     * delete the duplicates. Refused — before any write — when a
+     * duplicate has photos or an active loan, because deleting it
+     * would cascade-delete them with no API to move them. If a
+     * delete fails after the merged write, the error says so; the
+     * merged record is already saved and re-running is safe.
+     */
+    suspend fun mergeDuplicates(
+        keeperId: Long,
+        duplicateIds: List<Long>,
+    ): Outcome<ItemDto> {
+        val cached = items.first()
+        val keeper = cached.firstOrNull { it.id == keeperId }
+            ?: return Outcome.Err("That item is no longer in the library.")
+        val duplicates = duplicateIds.distinct().filter { it != keeperId }
+            .map { id -> cached.firstOrNull { it.id == id } }
+        if (duplicates.any { it == null }) {
+            return Outcome.Err(
+                "One of those items is no longer in the library; " +
+                    "sync and try again."
+            )
+        }
+        val dupes = duplicates.filterNotNull()
+        Duplicates.mergeBlocker(keeper, dupes)?.let {
+            return Outcome.Err(it)
+        }
+        val body = Duplicates.mergedBody(keeper, dupes)
+        return gated {
+            when (val updated = call { api ->
+                val dto = api.updateItem(
+                    keeperId,
+                    body.copy(expectedUpdatedAt = keeper.updatedAt),
+                )
+                itemDao.upsert(ItemEntity.fromDto(dto))
+                dto
+            }) {
+                is Outcome.Err -> updated
+                is Outcome.Ok -> {
+                    var failure: Outcome.Err? = null
+                    for (dupe in dupes) {
+                        val deleted = call { api ->
+                            api.deleteItem(dupe.id)
+                            itemDao.delete(dupe.id)
+                        }
+                        if (deleted is Outcome.Err) {
+                            failure = Outcome.Err(
+                                "Merged into “${keeper.title}”, but " +
+                                    "deleting “${dupe.title}” failed: " +
+                                    deleted.message,
+                                offline = deleted.offline,
+                                httpCode = deleted.httpCode,
+                            )
+                            break
+                        }
+                    }
+                    failure ?: updated
+                }
+            }
+        }
+    }
+
+    // ---- Wishlist (device-local; see WishlistEntity) ----
+
+    val wishlist: Flow<List<WishlistEntity>> =
+        wishlistDao?.observeAll() ?: MutableStateFlow(emptyList())
+
+    suspend fun saveWishlistItem(item: WishlistEntity): Outcome<Long> {
+        val dao = wishlistDao
+            ?: return Outcome.Err("Wishlist storage is unavailable.")
+        if (item.title.isBlank()) {
+            return Outcome.Err("Give the wishlist item a title.")
+        }
+        return try {
+            Outcome.Ok(dao.upsert(item.copy(title = item.title.trim())))
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            Outcome.Err(t.toUserMessage())
+        }
+    }
+
+    suspend fun deleteWishlistItem(id: Long): Outcome<Unit> {
+        val dao = wishlistDao
+            ?: return Outcome.Err("Wishlist storage is unavailable.")
+        return try {
+            dao.delete(id)
+            Outcome.Ok(Unit)
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            Outcome.Err(t.toUserMessage())
+        }
+    }
+
     companion object {
         const val MAX_PHOTO_BYTES = 10 * 1024 * 1024
         /** Sanity cap on sync paging (a home inventory, not a census). */
         const val MAX_SYNC_ITEMS = 200_000L
+        const val MAX_SYNC_PAGES = 1_000
         val ALLOWED_PHOTO_MIMES = setOf(
             "image/jpeg", "image/png", "image/gif", "image/webp",
         )
 
         /** Local stats from cached items, for offline display (labelled in UI). */
-        fun statsFromCache(items: List<ItemDto>): StatsDto = StatsDto(
-            totalItems = items.size.toLong(),
-            byCategory = items
-                .groupingBy { it.categoryId to it.categoryName.ifBlank { "Uncategorised" } }
-                .eachCount().entries
-                .map { CountByNameDto(it.key.first, it.key.second, it.value.toLong()) }
-                .sortedByDescending { it.count },
-            byLocation = items
-                .groupingBy { it.locationId to it.locationName.ifBlank { "No location" } }
-                .eachCount().entries
-                .map { CountByNameDto(it.key.first, it.key.second, it.value.toLong()) }
-                .sortedByDescending { it.count },
-            totalValueCents = items.sumOf { it.purchasePriceCents ?: 0 },
-            activeLoans = items.count { it.activeLoan != null }.toLong(),
-        )
+        fun statsFromCache(items: List<ItemDto>): StatsDto {
+            fun byName(pick: (ItemDto) -> String?): List<CountByNameDto> =
+                items.groupingBy { pick(it)?.takeIf { v -> v.isNotBlank() } ?: "Unknown" }
+                    .eachCount().entries
+                    .map { CountByNameDto(null, it.key, it.value.toLong()) }
+                    .sortedWith(
+                        compareByDescending<CountByNameDto> { it.count }
+                            .thenBy { it.name.lowercase() }
+                    )
+            val priced = items.mapNotNull { it.purchasePriceCents }
+            val rated = items.mapNotNull { it.rating }
+            val now = java.time.LocalDate.now()
+            fun addedWithin(days: Long): Long = items.count { item ->
+                val created = item.createdAt?.take(10)?.let {
+                    runCatching { java.time.LocalDate.parse(it) }.getOrNull()
+                }
+                created != null && !created.isBefore(now.minusDays(days))
+            }.toLong()
+            val activeLoans = items.mapNotNull { it.activeLoan }
+            return StatsDto(
+                totalItems = items.size.toLong(),
+                byCategory = items
+                    .groupingBy { it.categoryId to it.categoryName.ifBlank { "Uncategorised" } }
+                    .eachCount().entries
+                    .map { CountByNameDto(it.key.first, it.key.second, it.value.toLong()) }
+                    .sortedByDescending { it.count },
+                byLocation = items
+                    .groupingBy { it.locationId to it.locationName.ifBlank { "No location" } }
+                    .eachCount().entries
+                    .map { CountByNameDto(it.key.first, it.key.second, it.value.toLong()) }
+                    .sortedByDescending { it.count },
+                totalValueCents = items.sumOf { it.purchasePriceCents ?: 0 },
+                activeLoans = activeLoans.size.toLong(),
+                byTag = items.flatMap { it.tags }
+                    .groupingBy { it }.eachCount().entries
+                    .map { CountByNameDto(null, it.key, it.value.toLong()) }
+                    .sortedByDescending { it.count },
+                byFormat = byName { it.format },
+                byPlatform = byName { it.platform },
+                byCondition = byName { it.condition },
+                byPurchaseYear = items
+                    .mapNotNull { it.purchaseDate?.take(4)?.takeIf { y -> y.length == 4 } }
+                    .groupingBy { it }.eachCount().entries
+                    .map { CountByNameDto(null, it.key, it.value.toLong()) }
+                    .sortedBy { it.name },
+                topCreators = items.mapNotNull { it.creator?.takeIf { c -> c.isNotBlank() } }
+                    .groupingBy { it }.eachCount().entries
+                    .map { CountByNameDto(null, it.key, it.value.toLong()) }
+                    .sortedByDescending { it.count }.take(20),
+                ratings = RatingsStatsDto(
+                    rated = rated.size.toLong(),
+                    unrated = (items.size - rated.size).toLong(),
+                    average = rated.takeIf { it.isNotEmpty() }?.average(),
+                    distribution = rated.groupingBy { it }.eachCount().entries
+                        .map { RatingBucketDto(it.key, it.value.toLong()) }
+                        .sortedBy { it.rating },
+                ),
+                value = ValueStatsDto(
+                    pricedItems = priced.size.toLong(),
+                    unpricedItems = (items.size - priced.size).toLong(),
+                    minCents = priced.minOrNull(),
+                    maxCents = priced.maxOrNull(),
+                    averageCents = priced.takeIf { it.isNotEmpty() }
+                        ?.average(),
+                ),
+                completeness = CompletenessStatsDto(
+                    withoutPhoto = items.count { it.photoIds.isEmpty() }.toLong(),
+                    withoutLocation = items.count { it.locationId == null }.toLong(),
+                    withoutCategory = items.count { it.categoryId == null }.toLong(),
+                    withoutBarcodeOrIsbn = items.count {
+                        it.barcode.isNullOrBlank() && it.isbn.isNullOrBlank()
+                    }.toLong(),
+                    photos = items.sumOf { it.photoIds.size }.toLong(),
+                    duplicateBarcodeGroups = items
+                        .mapNotNull { it.barcode?.takeIf { b -> b.isNotBlank() } }
+                        .groupingBy { it }.eachCount().values
+                        .count { it > 1 }.toLong(),
+                    duplicateBarcodeItems = items
+                        .mapNotNull { it.barcode?.takeIf { b -> b.isNotBlank() } }
+                        .groupingBy { it }.eachCount().values
+                        .filter { it > 1 }.sum().toLong(),
+                ),
+                added = AddedStatsDto(
+                    last30Days = addedWithin(30),
+                    last90Days = addedWithin(90),
+                    last365Days = addedWithin(365),
+                ),
+                loans = LoanStatsDto(
+                    active = activeLoans.size.toLong(),
+                    overdue = activeLoans.count {
+                        com.agentic.inventory.util.LoanDue.state(it) ==
+                            com.agentic.inventory.util.LoanDueState.OVERDUE
+                    }.toLong(),
+                    dueNext7Days = activeLoans.count { loan ->
+                        val due = com.agentic.inventory.util.LoanDue.dueDate(loan)
+                        due != null && !due.isBefore(now) &&
+                            !due.isAfter(now.plusDays(7))
+                    }.toLong(),
+                ),
+            )
+        }
     }
 }

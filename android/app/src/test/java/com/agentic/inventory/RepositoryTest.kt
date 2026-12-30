@@ -21,6 +21,11 @@ import com.agentic.inventory.data.dto.LocationDto
 import com.agentic.inventory.data.dto.LocationUpsertDto
 import com.agentic.inventory.data.dto.PhotoDto
 import com.agentic.inventory.data.dto.StatsDto
+import com.agentic.inventory.data.dto.SyncChangeDto
+import com.agentic.inventory.data.dto.SyncResponseDto
+import com.agentic.inventory.data.dto.SyncSnapshotDto
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToJsonElement
 import com.agentic.inventory.data.dto.TagCreateDto
 import com.agentic.inventory.data.dto.TagDto
 import com.agentic.inventory.data.repository.InventoryRepository
@@ -212,6 +217,20 @@ private class FakeApi(
     override suspend fun loans(active: Boolean?, limit: Int?, offset: Int?) =
         emptyList<LoanDto>()
     override suspend fun stats(): StatsDto { maybeFail(); return StatsDto(totalItems = 3) }
+    /** Delta pages to serve; empty = older server (404, full sync). */
+    var syncPages: List<SyncResponseDto> = emptyList()
+    var syncCalls = 0
+    override suspend fun sync(since: String?, limit: Int): SyncResponseDto {
+        maybeFail()
+        if (syncPages.isEmpty()) {
+            throw retrofit2.HttpException(
+                retrofit2.Response.error<SyncResponseDto>(
+                    404, "".toResponseBody(null),
+                )
+            )
+        }
+        return syncPages[minOf(syncCalls++, syncPages.lastIndex)]
+    }
     override suspend fun export(format: String): ResponseBody =
         "export-body".toResponseBody(null)
 }
@@ -600,5 +619,82 @@ class DedupAndScopeTest {
         val found = repo.findByCode("9780000000002")
         assertTrue(found is Outcome.Ok)
         assertEquals(null, (found as Outcome.Ok).value)
+    }
+
+    @Test
+    fun `delta sync applies snapshot then changes and stores cursor`() = runTest {
+        val api = FakeApi()
+        var cursor: String? = null
+        val items = FakeItemDao()
+        val repo = InventoryRepository(
+            itemDao = items,
+            categoryDao = FakeCategoryDao(),
+            locationDao = FakeLocationDao(),
+            apiProvider = ApiProvider {
+                ServerSettings("http://localhost:8471", "t")
+            },
+            apiOverride = api,
+            cacheIdentity = { "server-a" },
+            storedCacheIdentity = { "server-a" },
+            storedSyncCursor = { cursor },
+            storeSyncCursor = { _, c -> cursor = c },
+        )
+        api.syncPages = listOf(
+            SyncResponseDto(
+                mode = "snapshot", nextCursor = "c1",
+                snapshot = SyncSnapshotDto(
+                    items = listOf(sampleItem(1, "One"), sampleItem(2, "Two")),
+                    categories = listOf(CategoryDto(1, "Books")),
+                    locations = listOf(LocationDto(1, "Shelf")),
+                ),
+            )
+        )
+        assertTrue(repo.sync() is Outcome.Ok)
+        assertEquals(2, items.state.value.size)
+        assertEquals("c1", cursor)
+
+        // Delta: rename item 1, delete item 2, loan item 1.
+        api.syncCalls = 0
+        api.syncPages = listOf(
+            SyncResponseDto(
+                mode = "delta", nextCursor = "c2",
+                changes = listOf(
+                    SyncChangeDto(
+                        seq = 3, entity = "item", id = 1, action = "upsert",
+                        data = Json.encodeToJsonElement(sampleItem(1, "One (renamed)")),
+                    ),
+                    SyncChangeDto(
+                        seq = 4, entity = "item", id = 2, action = "delete",
+                    ),
+                    SyncChangeDto(
+                        seq = 5, entity = "loan", id = 9, action = "upsert",
+                        data = Json.encodeToJsonElement(
+                            LoanDto(9, 1, "Alex", dueAt = "2027-01-05")
+                        ),
+                    ),
+                ),
+            )
+        )
+        assertTrue(repo.sync() is Outcome.Ok)
+        assertEquals("c2", cursor)
+        val remaining = items.state.value.single()
+        assertEquals("One (renamed)", remaining.title)
+        assertEquals("Alex", remaining.loanBorrower)
+    }
+
+    @Test
+    fun `merge duplicates updates keeper and deletes duplicate`() = runTest {
+        val api = FakeApi()
+        val (repo, itemDao, _) = repoWith(api)
+        itemDao.state.value = listOf(
+            ItemEntity.fromDto(sampleItem(1, "Dune")),
+            ItemEntity.fromDto(
+                sampleItem(2, "Dune").copy(format = "Paperback")
+            ),
+        )
+        val result = repo.mergeDuplicates(1, listOf(2))
+        assertTrue(result is Outcome.Ok)
+        assertEquals("Paperback", api.lastUpdateBody?.format)
+        assertEquals(listOf(1L), itemDao.state.value.map { it.id })
     }
 }

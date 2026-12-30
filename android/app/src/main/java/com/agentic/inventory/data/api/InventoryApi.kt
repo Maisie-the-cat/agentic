@@ -14,6 +14,7 @@ import com.agentic.inventory.data.dto.LocationDto
 import com.agentic.inventory.data.dto.LocationUpsertDto
 import com.agentic.inventory.data.dto.PhotoDto
 import com.agentic.inventory.data.dto.StatsDto
+import com.agentic.inventory.data.dto.SyncResponseDto
 import com.agentic.inventory.data.dto.TagCreateDto
 import com.agentic.inventory.data.dto.TagDto
 import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
@@ -170,6 +171,13 @@ interface InventoryApi {
 
     @GET("stats")
     suspend fun stats(): StatsDto
+
+    /** Delta sync: no cursor = full snapshot; cursor = changes since. */
+    @GET("sync")
+    suspend fun sync(
+        @Query("since") since: String? = null,
+        @Query("limit") limit: Int = 500,
+    ): SyncResponseDto
 
     @Streaming
     @GET("export")

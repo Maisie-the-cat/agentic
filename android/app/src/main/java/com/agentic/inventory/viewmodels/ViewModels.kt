@@ -772,6 +772,24 @@ class ManageViewModel(private val repo: InventoryRepository) : ViewModel() {
 class ScanViewModel(private val repo: InventoryRepository) : ViewModel() {
     private val queue = ActionQueue(viewModelScope)
     val busy: StateFlow<Boolean> = queue.busy
+    val batch = BatchScanState()
+
+    /** Add a code to the batch and look it up in the background. */
+    fun lookupBatch(code: String, format: String? = null) {
+        val normalised = com.agentic.inventory.util.Barcode
+            .normaliseForFormat(code, format)
+        if (!batch.add(code, format)) return
+        queue.enqueue {
+            val result = try {
+                repo.findByCode(normalised, format)
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                Outcome.Err(t.message ?: "Something went wrong.")
+            }
+            batch.resolve(normalised, result)
+        }
+    }
     private val inFlight = mutableSetOf<String>()
 
     /**
@@ -801,5 +819,114 @@ class ScanViewModel(private val repo: InventoryRepository) : ViewModel() {
                 synchronized(inFlight) { inFlight.remove(code) }
             }
         }
+    }
+}
+
+/** One code in a batch scan session. */
+data class BatchEntry(
+    val code: String,
+    val format: String? = null,
+    /** Null while checking; then the matching item, if any. */
+    val existing: ItemDto? = null,
+    val checked: Boolean = false,
+    val error: String? = null,
+)
+
+/**
+ * Batch scanning: codes accumulate instead of navigating away on
+ * the first hit, so a shelf can be checked in one pass. Each code
+ * is looked up once (equivalence-aware, so ISBN-10 then ISBN-13 of
+ * the same book is one entry); a failed check is shown as an error
+ * entry, never as "new item".
+ */
+class BatchScanState {
+    private val _entries = MutableStateFlow<List<BatchEntry>>(emptyList())
+    val entries: StateFlow<List<BatchEntry>> = _entries.asStateFlow()
+
+    /** True if [code] is new to the batch and should be looked up. */
+    fun add(code: String, format: String?): Boolean {
+        val normalised = com.agentic.inventory.util.Barcode
+            .normaliseForFormat(code, format)
+        if (normalised.isEmpty()) return false
+        val duplicate = _entries.value.any {
+            com.agentic.inventory.util.Barcode.matches(it.code, normalised)
+        }
+        if (duplicate) return false
+        _entries.update { it + BatchEntry(normalised, format) }
+        return true
+    }
+
+    fun resolve(code: String, result: Outcome<ItemDto?>) {
+        _entries.update { list ->
+            list.map { entry ->
+                if (entry.code != code) entry else when (result) {
+                    is Outcome.Ok -> entry.copy(
+                        existing = result.value, checked = true, error = null,
+                    )
+                    is Outcome.Err -> entry.copy(
+                        checked = true, error = result.message,
+                    )
+                }
+            }
+        }
+    }
+
+    fun remove(code: String) {
+        _entries.update { list -> list.filterNot { it.code == code } }
+    }
+
+    fun clear() { _entries.value = emptyList() }
+}
+
+class ToolsViewModel(private val repo: InventoryRepository) : ViewModel() {
+    private val _message = MutableStateFlow<String?>(null)
+    val message: StateFlow<String?> = _message.asStateFlow()
+    private val queue = ActionQueue(viewModelScope) { t ->
+        _message.value = t.message ?: "Something went wrong."
+    }
+    val busy: StateFlow<Boolean> = queue.busy
+
+    val items: StateFlow<List<ItemDto>> =
+        repo.items.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val wishlist: StateFlow<List<com.agentic.inventory.data.db.WishlistEntity>> =
+        repo.wishlist.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    fun clearMessage() { _message.value = null }
+
+    fun merge(keeperId: Long, duplicateIds: List<Long>, onDone: () -> Unit = {}) {
+        queue.enqueue {
+            when (val r = repo.mergeDuplicates(keeperId, duplicateIds)) {
+                is Outcome.Ok -> {
+                    _message.value = "Merged into “${r.value.title}”."
+                    onDone()
+                }
+                is Outcome.Err -> _message.value = r.message
+            }
+        }
+    }
+
+    fun saveWishlist(
+        item: com.agentic.inventory.data.db.WishlistEntity,
+        onDone: () -> Unit = {},
+    ) {
+        queue.enqueue {
+            when (val r = repo.saveWishlistItem(item)) {
+                is Outcome.Ok -> onDone()
+                is Outcome.Err -> _message.value = r.message
+            }
+        }
+    }
+
+    fun deleteWishlist(id: Long) {
+        queue.enqueue {
+            when (val r = repo.deleteWishlistItem(id)) {
+                is Outcome.Ok -> Unit
+                is Outcome.Err -> _message.value = r.message
+            }
+        }
+    }
+
+    fun refresh() {
+        viewModelScope.launch { repo.sync() }
     }
 }

@@ -9,6 +9,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.room.Transaction
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
@@ -279,9 +281,65 @@ interface LocationDao {
     }
 }
 
+/**
+ * A wishlist entry. Device-local by design: the server has no
+ * wishlist table, so this lives only on this phone and is labelled
+ * as such in the UI. Prices are entered by hand — the app does not
+ * scrape shops — and "price watch" means flagging when the entered
+ * current price reaches the target.
+ */
+@Entity(tableName = "wishlist")
+data class WishlistEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val creator: String? = null,
+    val barcode: String? = null,
+    val targetPriceCents: Long? = null,
+    val currentPriceCents: Long? = null,
+    val shop: String? = null,
+    val notes: String? = null,
+    val createdAt: String? = null,
+) {
+    /** True when a known current price is at or below the target. */
+    val atTarget: Boolean
+        get() = targetPriceCents != null && currentPriceCents != null &&
+            currentPriceCents <= targetPriceCents
+}
+
+@Dao
+interface WishlistDao {
+    @Query("SELECT * FROM wishlist ORDER BY title COLLATE NOCASE ASC")
+    fun observeAll(): Flow<List<WishlistEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: WishlistEntity): Long
+
+    @Query("DELETE FROM wishlist WHERE id = :id")
+    suspend fun delete(id: Long)
+
+    @Query("DELETE FROM wishlist")
+    suspend fun clear()
+}
+
+/** v2 -> v3 adds the wishlist table; the cache tables are untouched. */
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS wishlist (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "title TEXT NOT NULL, creator TEXT, barcode TEXT, " +
+                "targetPriceCents INTEGER, currentPriceCents INTEGER, " +
+                "shop TEXT, notes TEXT, createdAt TEXT)"
+        )
+    }
+}
+
 @Database(
-    entities = [ItemEntity::class, CategoryEntity::class, LocationEntity::class],
-    version = 2, // cache only; destructive fallback is safe (server is truth)
+    entities = [
+        ItemEntity::class, CategoryEntity::class, LocationEntity::class,
+        WishlistEntity::class,
+    ],
+    version = 3,
     exportSchema = false,
 )
 @TypeConverters(Converters::class)
@@ -289,4 +347,5 @@ abstract class InventoryDatabase : RoomDatabase() {
     abstract fun items(): ItemDao
     abstract fun categories(): CategoryDao
     abstract fun locations(): LocationDao
+    abstract fun wishlist(): WishlistDao
 }
