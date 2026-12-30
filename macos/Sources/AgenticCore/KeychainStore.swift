@@ -58,14 +58,10 @@ public struct KeychainStore {
         // Require user presence (Touch ID / password) to use the
         // token, and keep it on this device only.
         var accessError: Unmanaged<CFError>?
-        if let access = SecAccessControlCreateWithFlags(
+        guard let access = SecAccessControlCreateWithFlags(
             nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            .userPresence, &accessError) {
-            attributes[kSecAttrAccessControl as String] = access
-        } else {
-            attributes[kSecAttrAccessible as String] =
-                kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        }
+            .userPresence, &accessError) else { return false }
+        attributes[kSecAttrAccessControl as String] = access
         let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecSuccess { return true }
         if updateStatus != errSecItemNotFound { return false }
