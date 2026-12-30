@@ -82,58 +82,47 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Releasing $tag (versionName $version, versionCode $version_code, prerelease $prerelease)"
 
-  # A tag must not publish signed artifacts for a commit whose CI,
-  # CodeQL or Sonar checks have not passed. Tag pushes trigger CI and
-  # CodeQL for the same SHA; this job waits for the required checks
-  # (macOS jobs excluded: runners for this account are cancelled
+  # A tag must not publish signed artifacts for a commit whose CI
+  # or CodeQL has not passed. The gate invokes those workflows
+  # directly, pinned to the tag, and waits on that run. It used to
+  # poll the check-runs API by name+SHA, which matched stale runs
+  # left on the same SHA by an earlier PR/main run (passing early
+  # on a path-filtered PR run, or failing fast on a superseded
+  # failure), and waited ~50 minutes for checks that would never
+  # report (CodeQL paths-ignore on a docs-only tag; SonarCloud,
+  # which is not configured anywhere in this repo and cannot be
+  # invoked -- so Sonar is deliberately NOT part of this gate, and
+  # a green release does not claim a Sonar pass). macOS CI jobs are
+  # skipped in the gate: runners for this account are cancelled
   # before assignment, so requiring them would block every release;
-  # Mac remains unverified by this gate, as documented) and fails
-  # the release if any required check fails or never reports.
-  gate:
-    name: Required checks for tagged commit
+  # Mac remains unverified by this gate, as documented.
+  gate-ci:
+    name: CI for tagged commit
     needs: meta
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
     permissions:
       contents: read
-      checks: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.meta.outputs.tag }}
-          persist-credentials: false
-      - name: Wait for CI/CodeQL/Sonar on this SHA
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          sha="$(git rev-parse HEAD)"
-          echo "gating release on checks for $sha"
-          required='["Android","Server (Go)","Linux app (GTK4, arm64)","Changed paths","CodeQL","Analyze (go)","Analyze (java-kotlin)","SonarCloud Code Analysis"]'
-          for attempt in $(seq 1 100); do
-            runs="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/check-runs?per_page=100" --jq '.check_runs')"
-            # Latest run per required name.
-            verdict="$(printf '%s' "$runs" | jq -r --argjson req "$required" '
-              [.[] | select(.name as $n | $req | index($n))]
-              | group_by(.name) | map(sort_by(.started_at) | last)
-              | if any(.[]; .status == "completed" and .conclusion != "success")
-                then "failed: " + ([.[] | select(.status=="completed" and .conclusion!="success") | .name] | join(", "))
-                elif (length == ($req|length)) and all(.[]; .status=="completed" and .conclusion=="success")
-                then "passed"
-                else "waiting" end')"
-            echo "attempt $attempt: $verdict"
-            case "$verdict" in
-              passed) exit 0 ;;
-              failed:*) echo "::error::required checks $verdict"; exit 1 ;;
-            esac
-            sleep 30
-          done
-          echo "::error::required checks did not all report success within ~50 minutes"
-          exit 1
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.meta.outputs.tag }}
+      skip_macos: true
+      # The signed build happens in the android job below; the
+      # gate only proves the unsigned release/R8 build, so signing
+      # secrets are not exposed to it.
+      release_signing: false
+  gate-codeql:
+    name: CodeQL for tagged commit
+    needs: meta
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    uses: ./.github/workflows/codeql.yml
+    with:
+      ref: ${{ needs.meta.outputs.tag }}
 
   server:
     name: Server tarballs
-    needs: [meta, gate]
+    needs: [meta, gate-ci, gate-codeql]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -201,7 +190,7 @@ jobs:
 
   android:
     name: Signed Android APKs (phone + wear)
-    needs: [meta, gate]
+    needs: [meta, gate-ci, gate-codeql]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -254,7 +243,7 @@ jobs:
 
   linux:
     name: Linux app .deb (arm64)
-    needs: [meta, gate]
+    needs: [meta, gate-ci, gate-codeql]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     defaults:
@@ -293,9 +282,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Best-effort asset: if the macOS runner is cancelled before
+  # assignment (recurring for this account), the release still
+  # publishes without the Mac zip and says so in the notes. A real
+  # build/test failure still blocks the release (see the release
+  # job's if:).
   macos-app:
     name: macOS app (arm64, ad-hoc signed)
-    needs: [meta, gate]
+    needs: [meta, gate-ci, gate-codeql]
     runs-on: macos-latest
     timeout-minutes: 30
     defaults:
@@ -334,6 +328,18 @@ jobs:
   release:
     name: GitHub Release
     needs: [meta, server, android, linux, macos-app]
+    # Run when every core job succeeded and the Mac job either
+    # succeeded or was cancelled (runner never assigned). A failed
+    # Mac build, or cancelling the whole workflow, still blocks
+    # publishing.
+    if: >-
+      ${{ !cancelled()
+      && needs.meta.result == 'success'
+      && needs.server.result == 'success'
+      && needs.android.result == 'success'
+      && needs.linux.result == 'success'
+      && (needs.macos-app.result == 'success'
+      || needs.macos-app.result == 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -348,6 +354,23 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Core assets present (Mac zip is the only optional one)
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          test -f "dist/agentic-${TAG}.apk"
+          test -f "dist/agentic-${TAG}-wear.apk"
+          test -f "dist/agentic-${TAG}-linux-arm64.deb"
+          for target in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 windows-amd64; do
+            test -f "dist/agentic-${TAG}-${target}.tar.gz"
+          done
+          if [ -f "dist/agentic-${TAG}-macos-arm64.zip" ]; then
+            echo "macOS zip present"
+          else
+            echo "::warning::macOS zip absent (runner cancelled); releasing without it"
+          fi
       - name: Checksums
         working-directory: dist
         run: |
@@ -371,7 +394,11 @@ jobs:
             echo "- **Wear OS**: \`agentic-${TAG}-wear.apk\` (signed with the same key; sideload to a Wear OS 3+ watch, then enter your server on the watch or use Settings -> Send to watch on the phone). Not yet verified on watch hardware."
             echo "- **Server**: \`agentic-${TAG}-<os>-<arch>.tar.gz\` for macOS (darwin), Linux and Windows. Unpack and run \`agentic serve\`; see the README in the tarball."
             echo "- **Linux client (Raspberry Pi 5 / arm64)**: \`agentic-${TAG}-linux-arm64.deb\` (GTK4/libadwaita; not yet verified on real Pi hardware)."
-            echo "- **macOS client (Apple silicon)**: \`agentic-${TAG}-macos-arm64.zip\` containing Agentic.app. Ad-hoc signed, not notarised, so Gatekeeper will warn on first open; not yet verified on a real Mac."
+            if [ -f "dist/agentic-${TAG}-macos-arm64.zip" ]; then
+              echo "- **macOS client (Apple silicon)**: \`agentic-${TAG}-macos-arm64.zip\` containing Agentic.app. Ad-hoc signed, not notarised, so Gatekeeper will warn on first open; not yet verified on a real Mac."
+            else
+              echo "- **macOS client**: not included in this release -- the macOS CI runner was cancelled before assignment, so no Agentic.app zip was built. The other assets are unaffected."
+            fi
             echo "- **Checksums**: verify downloads with \`sha256sum -c SHA256SUMS\`."
             echo
             echo "Back up your data directory before upgrading; the server migrates its database on first start."
