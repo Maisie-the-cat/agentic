@@ -79,7 +79,7 @@
              reminders, whose alarms Android drops on reboot. -->
         <receiver
             android:name=".reminders.LoanReminderBootReceiver"
-            android:exported="true">
+            android:exported="true"> <!-- NOSONAR protected system broadcasts only; receiver checks the action -->
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />

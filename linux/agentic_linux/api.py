@@ -12,6 +12,8 @@ crashing a GTK callback.
 """
 from __future__ import annotations
 
+import math
+
 import ipaddress
 import json
 import mimetypes
@@ -182,7 +184,7 @@ def _int(value):
 def _num(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if isinstance(value, float) and value != value:  # NaN
+    if isinstance(value, float) and math.isnan(value):
         return None
     return value
 

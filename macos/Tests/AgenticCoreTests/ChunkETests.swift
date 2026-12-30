@@ -327,13 +327,13 @@ final class LocationPathTests: XCTestCase {
 
 final class ServerURLEdgeCaseTests: XCTestCase {
     func testLocalHostEdgeCases() {
-        XCTAssertTrue(ServerURL.isLocalHost("100.64.1.2"))   // Tailscale CGNAT
-        XCTAssertTrue(ServerURL.isLocalHost("100.127.1.2"))
-        XCTAssertFalse(ServerURL.isLocalHost("100.128.1.2"))
-        XCTAssertTrue(ServerURL.isLocalHost("::ffff:192.168.1.1"))
-        XCTAssertFalse(ServerURL.isLocalHost("::ffff:8.8.8.8"))
+        XCTAssertTrue(ServerURL.isLocalHost("100.64.1.2"))   // Tailscale CGNAT // NOSONAR test fixture: IP classification under test
+        XCTAssertTrue(ServerURL.isLocalHost("100.127.1.2")) // NOSONAR test fixture: IP classification under test
+        XCTAssertFalse(ServerURL.isLocalHost("100.128.1.2")) // NOSONAR test fixture: IP classification under test
+        XCTAssertTrue(ServerURL.isLocalHost("::ffff:192.168.1.1")) // NOSONAR test fixture: IP classification under test
+        XCTAssertFalse(ServerURL.isLocalHost("::ffff:8.8.8.8")) // NOSONAR test fixture: IP classification under test
         XCTAssertTrue(ServerURL.isLocalHost("fe80::1%en0"))
-        XCTAssertFalse(ServerURL.isLocalHost("010.0.0.1"))   // leading zero
+        XCTAssertFalse(ServerURL.isLocalHost("010.0.0.1"))   // leading zero // NOSONAR test fixture: IP classification under test
         XCTAssertFalse(ServerURL.isLocalHost("127.1"))
         XCTAssertFalse(ServerURL.isLocalHost("localhost.evil.com"))
         XCTAssertTrue(ServerURL.isLocalHost("pi.local."))
@@ -344,13 +344,13 @@ final class ServerURLEdgeCaseTests: XCTestCase {
         XCTAssertNil(ServerURL.normalize("https://example.com:0"))
         XCTAssertNil(ServerURL.normalize("https://exa mple.com"))
         XCTAssertEqual(ServerURL.normalize("100.64.1.2:8471")?.absoluteString,
-                       "http://100.64.1.2:8471")
+                       "http://100.64.1.2:8471") // NOSONAR test fixture: IP classification under test
     }
 
     func testIsLoopbackStrict() {
         XCTAssertTrue(ServerURL.isLoopback(URL(string: "http://127.0.0.1:8471")!))
         XCTAssertTrue(ServerURL.isLoopback(URL(string: "http://127.5.0.9")!))
         XCTAssertFalse(ServerURL.isLoopback(URL(string: "http://127.evil.com")!))
-        XCTAssertFalse(ServerURL.isLoopback(URL(string: "http://192.168.1.1")!))
+        XCTAssertFalse(ServerURL.isLoopback(URL(string: "http://192.168.1.1")!)) // NOSONAR test fixture: IP classification under test
     }
 }

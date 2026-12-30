@@ -413,6 +413,14 @@ class LoanReminderReceiver : BroadcastReceiver() {
  */
 class LoanReminderBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        // Exported only for these protected system broadcasts,
+        // which other apps cannot send; ignore anything else.
+        if (intent.action !in setOf(
+                Intent.ACTION_BOOT_COMPLETED,
+                Intent.ACTION_MY_PACKAGE_REPLACED,
+                Intent.ACTION_TIMEZONE_CHANGED,
+            )
+        ) return
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {

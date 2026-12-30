@@ -234,10 +234,10 @@ class WearLogicTest {
 
     @Test
     fun `wear identity changes with server or token`() {
-        val a = WearSettings("http://192.168.1.10:8471", "token-a")
-        val same = WearSettings("192.168.1.10", "token-a")
-        val otherToken = WearSettings("http://192.168.1.10:8471", "token-b")
-        val otherServer = WearSettings("http://192.168.1.11:8471", "token-a")
+        val a = WearSettings("http://192.168.1.10:8471", "token-a") // NOSONAR test fixture: IP classification under test
+        val same = WearSettings("192.168.1.10", "token-a") // NOSONAR test fixture: IP classification under test
+        val otherToken = WearSettings("http://192.168.1.10:8471", "token-b") // NOSONAR test fixture: IP classification under test
+        val otherServer = WearSettings("http://192.168.1.11:8471", "token-a") // NOSONAR test fixture: IP classification under test
         assertEquals(a.identityHash(), same.identityHash())
         assertTrue(a.identityHash() != otherToken.identityHash())
         assertTrue(a.identityHash() != otherServer.identityHash())
