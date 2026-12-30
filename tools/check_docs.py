@@ -9,9 +9,15 @@ fetched (no network in the docs CI job), so their liveness is NOT
 checked -- that limit is deliberate and stated here.
 
 CI invariants (the pinning holes a docs-only review kept missing):
-every `uses:` in .github/workflows and .github/actions must be a
-local path or pinned to a full 40-hex commit SHA, and no job may use
-a floating *-latest runner label.
+every `uses:` in .github/workflows and .github/actions (.yml and
+.yaml) must be a local path or pinned to a full 40-hex commit SHA,
+no job may use a floating *-latest runner label, the release
+workflow must not gain a workflow_dispatch trigger (a
+dispatch-supplied tag flowing into the gate checkouts is the
+cache-poisoning vector release.yml documents), Android signing
+secrets may only be referenced from ci.yml/release.yml, and a
+workflow using actions/attest must declare the id-token and
+attestations write permissions it needs.
 """
 import re
 import sys
@@ -70,7 +76,7 @@ def yaml_values(text, key):
         if stripped.startswith(key + ":"):
             rest = stripped[len(key) + 1:].strip()
             if rest:
-                values.append(rest.split()[0])
+                values.append(rest.split()[0].strip("\"'"))
     return values
 
 
@@ -85,8 +91,10 @@ def slug(heading):
 def anchors_of(path, cache={}):
     if path not in cache:
         seen, anchors = {}, set()
-        for heading in headings(
-                path.read_text(encoding="utf-8", errors="replace")):
+        text = re.sub(r"```.*?```", "",
+                      path.read_text(encoding="utf-8", errors="replace"),
+                      flags=re.S)
+        for heading in headings(text):
             base = slug(heading)
             count = seen.get(base, 0)
             seen[base] = count + 1
@@ -133,21 +141,41 @@ def check_markdown(root=ROOT):
 
 def check_ci_pinning(root=ROOT):
     problems = []
-    files = sorted((root / ".github" / "workflows").rglob("*.yml"))
-    files += sorted((root / ".github" / "actions").rglob("*.yml"))
+    files = []
+    for pattern in ("*.yml", "*.yaml"):
+        files += sorted((root / ".github" / "workflows").rglob(pattern))
+        files += sorted((root / ".github" / "actions").rglob(pattern))
     for workflow in files:
         text = workflow.read_text(encoding="utf-8", errors="replace")
+        rel = workflow.relative_to(root)
         for uses in yaml_values(text, "uses"):
             if uses.startswith("./"):
                 continue
             if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", uses):
-                problems.append(
-                    f"{workflow.relative_to(root)}: unpinned uses: {uses}")
+                problems.append(f"{rel}: unpinned uses: {uses}")
         for runner in yaml_values(text, "runs-on"):
             if runner.endswith("-latest"):
                 problems.append(
-                    f"{workflow.relative_to(root)}: floating runner "
-                    f"{runner} (pin an OS version)")
+                    f"{rel}: floating runner {runner} "
+                    "(pin an OS version)")
+        if workflow.name == "release.yml" \
+                and re.search(r"^\s*workflow_dispatch\s*:", text, re.M):
+            problems.append(
+                f"{rel}: workflow_dispatch on the release workflow "
+                "reintroduces the dispatch-supplied-tag "
+                "cache-poisoning vector (see release.yml header)")
+        if workflow.name not in ("ci.yml", "release.yml") \
+                and "secrets.ANDROID_" in text:
+            problems.append(
+                f"{rel}: Android signing secrets referenced outside "
+                "ci.yml/release.yml")
+        if "actions/attest@" in text:
+            for permission in ("id-token: write",
+                               "attestations: write"):
+                if permission not in text:
+                    problems.append(
+                        f"{rel}: actions/attest used without "
+                        f"`{permission}` permission")
     return problems
 
 
@@ -158,7 +186,7 @@ def main() -> int:
         print("\n".join(problems))
         return 1
     print("All relative Markdown links/anchors resolve; "
-          "CI actions pinned, runners pinned.")
+          "CI actions/runners pinned, release-gate invariants hold.")
     return 0
 
 

@@ -1,0 +1,80 @@
+name: Gradle locks + verification metadata (manual)
+
+# Generates full Gradle dependency locks (debug AND release
+# configurations) and gradle/verification-metadata.xml on a real
+# GitHub runner, and uploads them as a workflow artifact for
+# review. It deliberately does NOT commit anything: every checksum
+# in verification-metadata.xml is trusted from the moment it lands,
+# so a human must download the artifact, review the diff against
+# the committed lockfiles, and commit it in a normal PR (see
+# docs/DEPENDENCY-UPGRADES.md). Auto-committing generated
+# checksums from CI would make a compromised dependency
+# self-certifying.
+#
+# Manual trigger only, default-branch code, no signing secrets,
+# no shared caches (setup-android installs no Gradle cache), so
+# this does not reopen the release gate's cache-poisoning hole:
+# nothing here feeds a release build. Unverified until first run
+# after merge (workflow_dispatch only exists on the default
+# branch).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gradle-locks
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    name: Generate locks + verification metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-android
+      # Resolve every configuration the release actually uses,
+      # not just debug: assembleRelease is unsigned here (no
+      # signing secrets in this workflow) and that is fine --
+      # dependency resolution is what is being recorded.
+      - name: Write dependency locks (debug + release)
+        run: |
+          ./gradlew --no-daemon --write-locks \
+            assembleDebug assembleRelease \
+            testDebugUnitTest lintDebug
+      - name: Write verification metadata (SHA-256)
+        run: |
+          ./gradlew --no-daemon --write-verification-metadata sha256 \
+            assembleDebug assembleRelease \
+            testDebugUnitTest lintDebug
+      # Enforced re-check: a clean build with the generated files
+      # in place must pass verification, or the artifact is not
+      # worth reviewing.
+      - name: Clean rebuild under generated locks/verification
+        run: |
+          ./gradlew --no-daemon clean \
+            assembleDebug assembleRelease \
+            testDebugUnitTest lintDebug
+      - name: Show what changed
+        working-directory: .
+        run: |
+          git status --short
+          git diff --stat
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gradle-locks-${{ github.sha }}
+          path: |
+            android/app/gradle.lockfile
+            android/wear/gradle.lockfile
+            android/settings-gradle.lockfile
+            android/gradle/verification-metadata.xml
+          if-no-files-found: error
+          retention-days: 14
