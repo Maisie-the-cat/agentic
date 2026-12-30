@@ -31,6 +31,8 @@ import com.agentic.inventory.wear.loansDueSoon
 import com.agentic.inventory.wear.reminderSignature
 import com.agentic.inventory.wear.snapshotFrom
 import java.time.LocalDate
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import java.util.concurrent.TimeUnit
 
 /**
@@ -59,9 +61,9 @@ class LoanReminderWorker(
         return try {
             // In parallel: sequential fetches let one slow endpoint
             // starve the other inside WorkManager's run window.
-            val (stats, loans) = kotlinx.coroutines.coroutineScope {
-                val s = kotlinx.coroutines.async { api.stats() }
-                val l = kotlinx.coroutines.async { api.activeLoans() }
+            val (stats, loans) = coroutineScope {
+                val s = async { api.stats() }
+                val l = async { api.activeLoans() }
                 s.await() to l.await()
             }
             // Settings may have changed mid-fetch: never write one

@@ -5016,6 +5016,11 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	insertLocation, err := prepare(`INSERT INTO locations(id,name,parent_id,notes) VALUES(?,?,?,?)`)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer insertLocation.Close()
 	insertLocVis, err := prepare(`INSERT INTO location_visibility(location_id,owner_id,visibility) VALUES(?,?,?)`)
 	if err != nil {
 		s.fail(w, err)
@@ -5028,11 +5033,6 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer insertItemVis.Close()
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	defer insertLocation.Close()
 	for _, loc := range doc.Locations {
 		if _, err := insertLocation.ExecContext(ctx,
 			loc.ID, loc.Name, nullableInt(loc.ParentID), loc.Notes); err != nil {

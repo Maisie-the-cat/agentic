@@ -131,6 +131,13 @@ def main(argv=None):
     parser.add_argument("--builder", default="local")
     parser.add_argument("--asset", action="append", default=[])
     args = parser.parse_args(argv)
+    # Outputs must stay inside the working tree: this runs in the
+    # release job with signing secrets present, so a stray --output
+    # must never overwrite files elsewhere on the runner.
+    root = Path.cwd().resolve()
+    for value in (args.output, args.provenance_output):
+        if value and root not in Path(value).resolve().parents:
+            parser.error(f"output path escapes working tree: {value}")
     sbom = build_sbom(args.version, args.commit)
     Path(args.output).write_text(
         json.dumps(sbom, indent=2, sort_keys=True) + "\n",
