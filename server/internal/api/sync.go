@@ -274,7 +274,10 @@ func (s *Server) syncSnapshot(ctx context.Context, q querier, p principal) (map[
 	}
 
 	categories := []models.Category{}
-	crows, err := q.QueryContext(ctx, `SELECT id,name,icon,color,created_at FROM categories ORDER BY id`)
+	crows, err := q.QueryContext(ctx, `SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at FROM categories WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
+		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) ORDER BY categories.id`, p.visibleArgs()...)
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +338,12 @@ func (s *Server) syncSnapshot(ctx context.Context, q querier, p principal) (map[
 	trows, err := q.QueryContext(ctx, `SELECT t.id,t.name,COUNT(items.id) FROM tags t
 		LEFT JOIN item_tags it ON it.tag_id=t.id
 		LEFT JOIN items ON items.id=it.item_id AND `+frag+`
-		GROUP BY t.id ORDER BY t.id`, fragArgs...)
+		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_tags it2 WHERE it2.tag_id=t.id)
+		OR EXISTS (SELECT 1 FROM item_tags it2 JOIN items ON items.id=it2.item_id
+			WHERE it2.tag_id=t.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?))))
+		GROUP BY t.id ORDER BY t.id`, append(append([]any{}, fragArgs...), p.visibleArgs()...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -515,17 +523,23 @@ func (s *Server) syncEntityDataBatch(ctx context.Context, q querier, p principal
 		if err != nil {
 			return nil, err
 		}
-		rows, err := q.QueryContext(ctx, `SELECT id,name,icon,color,created_at FROM categories WHERE id IN (SELECT value FROM json_each(?))`, js)
+		rows, err := q.QueryContext(ctx, `SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at,
+			CASE WHEN (?=1 OR NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
+		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) THEN 1 ELSE 0 END FROM categories WHERE categories.id IN (SELECT value FROM json_each(?))`,
+			append(append([]any{}, p.visibleArgs()...), js)...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var c models.Category
-			if err := rows.Scan(&c.ID, &c.Name, &c.Icon, &c.Color, &c.CreatedAt); err != nil {
+			var vis int
+			if err := rows.Scan(&c.ID, &c.Name, &c.Icon, &c.Color, &c.CreatedAt, &vis); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			put("category", c.ID, c, true)
+			put("category", c.ID, c, vis == 1)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -645,21 +659,27 @@ func (s *Server) syncEntityDataBatch(ctx context.Context, q querier, p principal
 			return nil, err
 		}
 		frag, fragArgs := p.visibleItemSQL()
-		rows, err := q.QueryContext(ctx, `SELECT t.id,t.name,COUNT(items.id) FROM tags t
+		rows, err := q.QueryContext(ctx, `SELECT t.id,t.name,COUNT(items.id),
+			CASE WHEN (?=1 OR NOT EXISTS (SELECT 1 FROM item_tags it2 WHERE it2.tag_id=t.id)
+		OR EXISTS (SELECT 1 FROM item_tags it2 JOIN items ON items.id=it2.item_id
+			WHERE it2.tag_id=t.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) THEN 1 ELSE 0 END FROM tags t
 			LEFT JOIN item_tags it ON it.tag_id=t.id
 			LEFT JOIN items ON items.id=it.item_id AND `+frag+`
 			WHERE t.id IN (SELECT value FROM json_each(?)) GROUP BY t.id`,
-			append(fragArgs, js)...)
+			append(append(append([]any{}, p.visibleArgs()...), fragArgs...), js)...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var tg models.Tag
-			if err := rows.Scan(&tg.ID, &tg.Name, &tg.Count); err != nil {
+			var vis int
+			if err := rows.Scan(&tg.ID, &tg.Name, &tg.Count, &vis); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			put("tag", tg.ID, tg, true)
+			put("tag", tg.ID, tg, vis == 1)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {

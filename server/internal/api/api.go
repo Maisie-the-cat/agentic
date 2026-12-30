@@ -1913,7 +1913,13 @@ func validateNameIconColor(in *categoryInput) string {
 }
 
 func (s *Server) listCategories(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.DB.QueryContext(r.Context(), `SELECT id,name,icon,color,created_at FROM categories ORDER BY name_fold LIMIT 100000`)
+	// Literal predicate (admin flag + principal id bound) so the
+	// query is never dynamically formatted: a category is hidden
+	// only when every item in it is private to another member.
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT categories.id,categories.name,categories.icon,categories.color,categories.created_at FROM categories WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id)
+		OR EXISTS (SELECT 1 FROM items WHERE items.category_id=categories.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?)))) ORDER BY categories.name_fold LIMIT 100000`, principalFrom(r.Context()).visibleArgs()...)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -2292,12 +2298,34 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", "owner_id does not exist")
 		return
 	}
-	if msg, err := checkParent(r.Context(), tx, id, in.ParentID); err != nil {
+	// A shared child under another member's private parent is
+	// served with parent_id redacted to null; a member saving it
+	// back must not silently clear the real parent. Preserve a
+	// current parent this principal cannot see when the request
+	// sends null (only admin/the parent's owner can clear it).
+	var curParent sql.NullInt64
+	if err := tx.QueryRowContext(r.Context(), `SELECT parent_id FROM locations WHERE id=?`, id).Scan(&curParent); err != nil {
 		s.fail(w, err)
 		return
-	} else if msg != "" {
-		writeErr(w, 400, "validation", msg)
-		return
+	}
+	preserveParent := false
+	if in.ParentID == nil && curParent.Valid && !principalFrom(r.Context()).Admin {
+		if visible, err := locationVisibleTo(r.Context(), tx, principalFrom(r.Context()), curParent.Int64); err != nil {
+			s.fail(w, err)
+			return
+		} else if !visible {
+			preserveParent = true
+			in.ParentID = &curParent.Int64
+		}
+	}
+	if !preserveParent {
+		if msg, err := checkParent(r.Context(), tx, id, in.ParentID); err != nil {
+			s.fail(w, err)
+			return
+		} else if msg != "" {
+			writeErr(w, 400, "validation", msg)
+			return
+		}
 	}
 	res, err := tx.ExecContext(r.Context(), `UPDATE locations SET name=?,parent_id=?,notes=? WHERE id=?`,
 		in.Name, nullableInt(in.ParentID), in.Notes, id)
@@ -2321,7 +2349,11 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, 200, models.Location{ID: id, Name: in.Name, ParentID: in.ParentID, Notes: in.Notes, Visibility: vis, OwnerID: owner})
+	respParent := in.ParentID
+	if preserveParent {
+		respParent = nil
+	}
+	writeJSON(w, 200, models.Location{ID: id, Name: in.Name, ParentID: respParent, Notes: in.Notes, Visibility: vis, OwnerID: owner})
 }
 
 func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
@@ -2408,7 +2440,12 @@ func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
 		LEFT JOIN items ON items.id=it.item_id AND (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
 		WHERE v.item_id=items.id AND v.visibility='private'
 		AND (v.owner_id IS NULL OR v.owner_id<>?)))
-		GROUP BY t.id ORDER BY t.name_fold LIMIT 100000`, p.visibleArgs()...)
+		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_tags it2 WHERE it2.tag_id=t.id)
+		OR EXISTS (SELECT 1 FROM item_tags it2 JOIN items ON items.id=it2.item_id
+			WHERE it2.tag_id=t.id
+			AND NOT EXISTS (SELECT 1 FROM item_visibility v WHERE v.item_id=items.id
+				AND v.visibility='private' AND (v.owner_id IS NULL OR v.owner_id<>?))))
+		GROUP BY t.id ORDER BY t.name_fold LIMIT 100000`, append(p.visibleArgs(), p.visibleArgs()...)...)
 	if err != nil {
 		s.fail(w, err)
 		return

@@ -419,24 +419,50 @@ func (s *Server) updateHouseholdUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Name    string `json:"name"`
-		Role    string `json:"role"`
-		Revoked *bool  `json:"revoked,omitempty"`
+		Name    *string `json:"name,omitempty"`
+		Role    *string `json:"role,omitempty"`
+		Revoked *bool   `json:"revoked,omitempty"`
 	}
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	hi := householdUserInput{Name: in.Name, Role: in.Role}
+	// Partial update: omitted fields keep their current values.
+	// In particular omitting "revoked" must not un-revoke (and
+	// resurrect the old token), and omitting "role" must not
+	// promote a readonly user to member.
+	var cur householdUser
+	err := s.DB.QueryRowContext(r.Context(),
+		`SELECT id,name,role,created_at,revoked_at FROM household_users WHERE id=?`, id).
+		Scan(&cur.ID, &cur.Name, &cur.Role, &cur.CreatedAt, &cur.RevokedAt)
+	if err == sql.ErrNoRows {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	hi := householdUserInput{Name: cur.Name, Role: cur.Role}
+	if in.Name != nil {
+		hi.Name = *in.Name
+	}
+	if in.Role != nil {
+		hi.Role = *in.Role
+	}
 	if msg := validateHouseholdInput(&hi); msg != "" {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
-	revokedAt := ""
-	if in.Revoked != nil && *in.Revoked {
-		revokedAt = now()
+	revokedAt := cur.RevokedAt
+	if in.Revoked != nil {
+		if *in.Revoked {
+			if revokedAt == "" {
+				revokedAt = now()
+			}
+		} else {
+			revokedAt = ""
+		}
 	}
-	// revoked absent/false un-revokes (token itself is unchanged;
-	// rotate it separately if it may have leaked).
 	res, err := s.DB.ExecContext(r.Context(),
 		`UPDATE household_users SET name=?,name_fold=?,role=?,revoked_at=? WHERE id=?`,
 		hi.Name, db.FoldName(hi.Name), hi.Role, revokedAt, id)
