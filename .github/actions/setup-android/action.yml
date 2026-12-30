@@ -13,6 +13,7 @@ runs:
       with:
         distribution: temurin
         java-version: "17"
+        cache: ""
     # No setup-gradle step: ./gradlew pins the Gradle version and
     # verifies the distribution checksum in
     # android/gradle/wrapper/gradle-wrapper.properties, and a shared
