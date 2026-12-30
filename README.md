@@ -23,6 +23,10 @@ your data stays on hardware you own, and can be exported at any time.
 - **`android/`** — Kotlin / Jetpack Compose / Material 3 client. Calm warm
   palette, large readable type, cover-art grid, dark mode, barcode scanning,
   offline cache (Room) with sync.
+- **`macos/`** — native SwiftUI client for Apple silicon Macs (macOS 14+):
+  dashboard with charts, browse/search, item detail/photos, add/edit/delete,
+  categories/locations, loans, settings with dark mode, token in the
+  Keychain. See [`macos/README.md`](macos/README.md).
 - **`Formula/agentic.rb`** — Homebrew formula (build from source,
   `brew services` support).
 - **`docs/API.md`** — complete REST API reference.
@@ -61,6 +65,12 @@ your data stays on hardware you own, and can be exported at any time.
   surfaced via `GET /api/v1/backup-status`.
 - Android: barcode scanning (CameraX + ML Kit) to add or find items,
   offline browsing from cache, JSON/CSV export sharing.
+- macOS app: native SwiftUI (Apple silicon), dashboard/stats charts,
+  browse/search/filter, item CRUD with photos, categories/locations,
+  loans, admin JSON/CSV export, household-aware (member/read-only
+  tokens respected, private items stay private), dark mode. No offline
+  cache and no mDNS discovery yet; library importers are Android-only
+  for now (below) and the Mac Import screen says so.
 - Android importers (Settings → Import): Steam games (OpenID sign-in
   plus your Steam Web API key), Goodreads books (official CSV export;
   Goodreads retired its API for new developers), Discogs music
@@ -138,6 +148,26 @@ On first launch the app searches your local network for the server
 (mDNS/DNS-SD, see below) — tap a found server to fill in its address,
 or type it manually (e.g. `http://192.168.1.10:8471`). Then enter the
 token from `agentic token` and tap **Test connection**.
+
+## Mac client
+
+Native SwiftUI app for Apple silicon (macOS 14+), in `macos/` as a
+SwiftPM package (open the folder in Xcode, or build from the terminal):
+
+```sh
+cd macos
+swift test          # core unit tests
+./build-app.sh      # release arm64 build -> Agentic.app (ad-hoc signed)
+open Agentic.app
+```
+
+On first launch enter the server address (e.g. `http://127.0.0.1:8471`
+if the server runs on the same Mac, or its LAN address) and the token
+from `agentic token`; the token is verified, then stored in the macOS
+Keychain. Dashboard, items, categories, locations, loans, import/export
+and settings (including dark mode) mirror the server API. Library
+importers remain Android-only for now. Full detail, security notes and
+the unverified list are in [`macos/README.md`](macos/README.md).
 
 ### Local-network discovery
 
@@ -313,7 +343,9 @@ govulncheck and `go test -race` for the server; Android unit tests +
 lint + `assembleDebug` and instrumented-test compilation
 (`compileDebugAndroidTestKotlin`; no `androidTest` sources exist yet,
 so nothing runs on an emulator) in one Gradle invocation, plus the
-release/R8 build (`assembleRelease`); and a macOS job that runs the
+release/R8 build (`assembleRelease`); a macOS app job that runs
+`swift test` and builds the SwiftUI app for arm64 (bundling and
+ad-hoc signing `Agentic.app`); and a macOS job that runs the
 server tests on macOS, taps the checkout, `brew install --HEAD`s the
 formula, runs `brew test` and smoke-tests `brew services`. On pull
 requests only the jobs whose inputs changed run, and the release
