@@ -3,12 +3,19 @@
 No third-party dependencies: urllib does the HTTP, so the app runs on a
 stock Raspberry Pi OS / Debian / Ubuntu Python 3.11+ install. The
 transport is injectable so unit tests never touch the network.
+
+Every response body is size-capped before it is read into memory
+(a Pi must not OOM on a hostile/buggy server), and every JSON shape
+is validated/sanitised before the UI sees it, so malformed server
+data raises APIError or degrades to safe defaults instead of
+crashing a GTK callback.
 """
 from __future__ import annotations
 
 import ipaddress
 import json
 import mimetypes
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,16 +23,29 @@ import uuid
 
 USER_AGENT = "agentic-linux/0.1.0"
 
+# Response caps. Photos are capped by the server at 10 MiB; JSON
+# pages/lists at 8 MiB (a 500-item page of maximal items is well
+# under that); exports get a larger but still bounded allowance.
+MAX_JSON_BYTES = 8 << 20
+MAX_PHOTO_BYTES = 10 << 20
+MAX_EXPORT_BYTES = 64 << 20
+MAX_ERROR_BYTES = 64 << 10
+MAX_LIST_ROWS = 20000
+
 
 class APIError(Exception):
     def __init__(self, message, status=None, code=None):
         super().__init__(message)
-        self.message = message
+        self.message = message if isinstance(message, str) else "Server error"
         self.status = status
         self.code = code
 
     @property
     def user_message(self):
+        if self.code == "timeout":
+            return "The server took too long to respond. Check it is running and try again."
+        if self.code == "too_large":
+            return f"The server sent more data than this app will load: {self.message}"
         if self.status == 401:
             return "The server rejected the token (401). Check it with `agentic token` on the server."
         if self.status == 403:
@@ -37,6 +57,12 @@ class APIError(Exception):
         if self.status:
             return f"{self.message} ({self.code or 'error'}, HTTP {self.status})"
         return self.message
+
+
+class RequestCancelled(Exception):
+    """A request was cancelled/superseded. Deliberately not an
+    APIError: cancellation is not a network failure and must never
+    be shown to the user as one."""
 
 
 def _is_local_host(host):
@@ -55,18 +81,30 @@ def normalise_server_url(raw):
     """Return a canonical base URL or raise APIError. Accepts a bare
     host:port (assumes http, the LAN default) and strips any trailing
     slash or /api/v1 suffix the user pasted in."""
-    text = (raw or "").strip()
+    text = raw.strip() if isinstance(raw, str) else ""
     if not text:
         raise APIError("Enter the server address, e.g. your-server.local:8471")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        raise APIError("That server address does not look valid. Use e.g. your-server.local:8471")
     if "://" not in text:
         # Bare host: plain HTTP only for local/LAN servers (the agentic
         # server's LAN mode); anything public defaults to HTTPS so the
         # bearer token is never sent in cleartext over the internet.
-        host = text.split("/")[0].rsplit(":", 1)[0].strip("[]")
+        host = text.split("/")[0]
+        if host.startswith("["):  # [::1]:8471
+            host = host[1:].split("]")[0]
+        elif host.count(":") == 1:
+            host = host.rsplit(":", 1)[0]
         scheme = "http" if _is_local_host(host) else "https"  # NOSONAR LAN-only, see _is_local_host
         text = scheme + "://" + text
-    parts = urllib.parse.urlsplit(text)
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port  # raises ValueError for junk/out-of-range ports
+    except ValueError:
+        raise APIError("That server address does not look valid. Use e.g. your-server.local:8471") from None
     if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise APIError("That server address does not look valid. Use e.g. your-server.local:8471")
+    if port is not None and not 1 <= port <= 65535:
         raise APIError("That server address does not look valid. Use e.g. your-server.local:8471")
     if parts.scheme == "http" and not _is_local_host(parts.hostname):
         raise APIError("Plain HTTP is only allowed for local/LAN servers; "
@@ -94,19 +132,174 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new
 
 
-def _default_transport(request, timeout):
+def _read_capped(stream, max_bytes):
+    """Read at most max_bytes+1; raise APIError past the cap without
+    ever holding an unbounded body in memory."""
+    chunks, total = [], 0
+    while True:
+        chunk = stream.read(min(65536, max_bytes + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise APIError(f"response over {max_bytes // (1 << 20)} MiB",
+                           code="too_large")
+    return b"".join(chunks)
+
+
+def _default_transport(request, timeout, max_bytes=MAX_JSON_BYTES):
     opener = urllib.request.build_opener(_SafeRedirectHandler())
     try:
         with opener.open(request, timeout=timeout) as response:
-            return response.status, response.read()
+            return response.status, _read_capped(response, max_bytes)
     except urllib.error.HTTPError as exc:  # 4xx/5xx still carry a body
-        return exc.code, exc.read()
+        try:
+            return exc.code, _read_capped(exc, MAX_ERROR_BYTES)
+        except APIError:
+            return exc.code, b""
+
+
+# -- malformed-server sanitising --------------------------------------
+# The UI assumes dicts with string/number fields. Anything else from
+# the wire is coerced to a safe default here, once, instead of
+# sprinkling isinstance checks through every GTK callback.
+
+def _str(value):
+    return value if isinstance(value, str) else ""
+
+
+def _int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and abs(value) <= 10**15:
+        return value
+    if isinstance(value, float) and value.is_integer() and abs(value) <= 10**15:
+        return int(value)
+    return None
+
+
+def _num(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and value != value:  # NaN
+        return None
+    return value
+
+
+def _dict(value, what):
+    if not isinstance(value, dict):
+        raise APIError(f"The server sent a malformed {what} response.")
+    return value
+
+
+def _rows(value, what):
+    if not isinstance(value, list):
+        raise APIError(f"The server sent a malformed {what} response.")
+    return [row for row in value[:MAX_LIST_ROWS] if isinstance(row, dict)]
+
+
+def _clean_loan(loan):
+    if not isinstance(loan, dict):
+        return None
+    return {
+        "id": _int(loan.get("id")), "item_id": _int(loan.get("item_id")),
+        "item_title": _str(loan.get("item_title")),
+        "borrower": _str(loan.get("borrower")),
+        "loaned_at": _str(loan.get("loaned_at")),
+        "due_at": _str(loan.get("due_at")) or None,
+        "returned_at": _str(loan.get("returned_at")) or None,
+        "notes": _str(loan.get("notes")),
+    }
+
+
+def _clean_item(item):
+    item = _dict(item, "item")
+    tags = item.get("tags")
+    photo_ids = item.get("photo_ids")
+    return {
+        "id": _int(item.get("id")), "title": _str(item.get("title")),
+        "creator": _str(item.get("creator")),
+        "category_id": _int(item.get("category_id")),
+        "category_name": _str(item.get("category_name")),
+        "format": _str(item.get("format")),
+        "platform": _str(item.get("platform")),
+        "condition": _str(item.get("condition")),
+        "location_id": _int(item.get("location_id")),
+        "location_name": _str(item.get("location_name")),
+        "barcode": _str(item.get("barcode")), "isbn": _str(item.get("isbn")),
+        "purchase_price_cents": _int(item.get("purchase_price_cents")),
+        "purchase_date": _str(item.get("purchase_date")),
+        "purchase_source": _str(item.get("purchase_source")),
+        "notes": _str(item.get("notes")),
+        "rating": _int(item.get("rating")),
+        "tags": [t for t in tags if isinstance(t, str)][:200]
+        if isinstance(tags, list) else [],
+        "photo_ids": [p for p in (_int(x) for x in photo_ids) if p is not None][:200]
+        if isinstance(photo_ids, list) else [],
+        "active_loan": _clean_loan(item.get("active_loan")),
+        "visibility": _str(item.get("visibility")) or "shared",
+        "owner_id": _int(item.get("owner_id")),
+        "created_at": _str(item.get("created_at")),
+        "updated_at": _str(item.get("updated_at")),
+    }
+
+
+def _clean_category(row):
+    return {"id": _int(row.get("id")), "name": _str(row.get("name")),
+            "icon": _str(row.get("icon")), "color": _str(row.get("color")),
+            "created_at": _str(row.get("created_at"))}
+
+
+def _clean_location(row):
+    return {"id": _int(row.get("id")), "name": _str(row.get("name")),
+            "parent_id": _int(row.get("parent_id")),
+            "notes": _str(row.get("notes")),
+            "visibility": _str(row.get("visibility")) or "shared",
+            "owner_id": _int(row.get("owner_id"))}
+
+
+def _clean_stats(stats):
+    stats = _dict(stats, "stats")
+
+    def nested(name):
+        value = stats.get(name)
+        return value if isinstance(value, dict) else {}
+
+    def buckets(name):
+        return [{"name": _str(b.get("name")), "count": _num(b.get("count")) or 0}
+                for b in _rows(stats[name], "stats")[:200]] \
+            if isinstance(stats.get(name), list) else []
+
+    ratings, completeness = nested("ratings"), nested("completeness")
+    added, loans = nested("added"), nested("loans")
+    return {
+        "total_items": _int(stats.get("total_items")) or 0,
+        "total_value_cents": _int(stats.get("total_value_cents")),
+        "active_loans": _int(stats.get("active_loans")) or 0,
+        "completeness": {"photos": _int(completeness.get("photos")) or 0,
+                         "without_photo": _int(completeness.get("without_photo")) or 0},
+        "added": {"last_30_days": _int(added.get("last_30_days")) or 0},
+        "ratings": {"average": _num(ratings.get("average"))},
+        "loans": {"overdue": _int(loans.get("overdue")) or 0},
+        "by_category": buckets("by_category"),
+        "by_location": buckets("by_location"),
+        "by_format": buckets("by_format"),
+        "top_creators": buckets("top_creators"),
+    }
+
+
+def _valid_id(value, what="id"):
+    ident = _int(value)
+    if ident is None or ident <= 0:
+        raise APIError(f"That {what} is not valid; refresh and try again.")
+    return ident
 
 
 class APIClient:
     def __init__(self, base_url, token, transport=None, timeout=30):
         self.base_url = normalise_server_url(base_url)
-        self.token = token or ""
+        self.token = token if isinstance(token, str) else ""
         self.transport = transport or _default_transport
         self.timeout = timeout
 
@@ -120,30 +313,52 @@ class APIClient:
         return url
 
     def _request(self, path, method="GET", query=None, body=None,
-                 content_type=None, idempotent=False, auth=True):
+                 content_type=None, idempotent=False, auth=True,
+                 max_bytes=MAX_JSON_BYTES):
         headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         if auth and self.token:
             headers["Authorization"] = "Bearer " + self.token
         if body is not None:
             headers["Content-Type"] = content_type or "application/json"
         if idempotent:
-            headers["Idempotency-Key"] = str(uuid.uuid4())
+            # True generates a fresh key; a string is a caller-stable
+            # key so retrying from the same dialog cannot duplicate.
+            headers["Idempotency-Key"] = idempotent if isinstance(idempotent, str) \
+                else str(uuid.uuid4())
         request = urllib.request.Request(
             self._url(path, query), data=body, headers=headers, method=method)
         try:
-            status, data = self.transport(request, self.timeout)
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            status, data = self.transport(request, self.timeout, max_bytes)
+        except RequestCancelled:
+            raise  # cancellation is not a network failure
+        except (TimeoutError, socket.timeout) as exc:
+            raise APIError("timed out", code="timeout") from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise APIError("timed out", code="timeout") from exc
+            raise APIError(f"Could not reach the server: {exc.reason}") from exc
+        except OSError as exc:
             raise APIError(f"Could not reach the server: {exc}") from exc
-        if 200 <= status < 300:
-            return data
+        if not isinstance(data, (bytes, bytearray)):
+            raise APIError("The server sent a response this app could not read.")
+        if len(data) > max_bytes:  # injected transports included
+            raise APIError(f"response over {max_bytes // (1 << 20)} MiB",
+                           code="too_large")
+        if isinstance(status, int) and 200 <= status < 300:
+            return bytes(data)
         code, message = f"http_{status}", f"HTTP {status}"
         try:
-            envelope = json.loads(data.decode("utf-8"))
-            code = envelope["error"]["code"]
-            message = envelope["error"]["message"]
-        except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+            envelope = json.loads(bytes(data[:MAX_ERROR_BYTES]).decode("utf-8"))
+            error = envelope["error"]
+            if isinstance(error.get("code"), str):
+                code = error["code"]
+            if isinstance(error.get("message"), str):
+                message = error["message"]
+        except (ValueError, KeyError, TypeError, AttributeError,
+                UnicodeDecodeError):
             pass
-        raise APIError(message, status=status, code=code)
+        raise APIError(message, status=status if isinstance(status, int) else None,
+                       code=code)
 
     def _get(self, path, query=None):
         return self._decode(self._request(path, query=query))
@@ -157,118 +372,174 @@ class APIClient:
     def _decode(data):
         try:
             return json.loads(data.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
+        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise APIError("The server sent a response this app could not read.") from exc
 
     # -- connection ---------------------------------------------------
     def health(self):
-        data = self._request("health", auth=False)
-        return self._decode(data).get("status") == "ok"
+        data = self._decode(self._request("health", auth=False))
+        return isinstance(data, dict) and data.get("status") == "ok"
 
     def me(self):
-        return self._get("me")
+        me = _dict(self._get("me"), "account")
+        return {"name": _str(me.get("name")), "role": _str(me.get("role")),
+                "id": _int(me.get("id"))}
 
     def backup_status(self):
-        return self._get("backup-status")
+        return _dict(self._get("backup-status"), "backup status")
 
     def household_users(self):
-        return self._get("household/users").get("users", [])
+        data = _dict(self._get("household/users"), "household")
+        return _rows(data.get("users"), "household")
 
     # -- items --------------------------------------------------------
     def items(self, search="", category_id=None, location_id=None, tag=None,
               loaned=None, sort="title", limit=100, offset=0):
-        query = {"q": search.strip(), "category_id": category_id,
-                 "location_id": location_id, "tag": tag, "sort": sort,
-                 "limit": limit, "offset": offset}
+        query = {"q": search.strip()[:500] if isinstance(search, str) else "",
+                 "category_id": category_id, "location_id": location_id,
+                 "tag": tag, "sort": sort,
+                 "limit": max(1, min(500, _int(limit) or 100)),
+                 "offset": max(0, _int(offset) or 0)}
         if loaned is not None:
             query["loaned"] = "true" if loaned else "false"
-        return self._get("items", query)
+        page = _dict(self._get("items", query), "items")
+        items = [_clean_item(row) for row in _rows(page.get("items"), "items")]
+        total = _int(page.get("total"))
+        return {"items": items,
+                "total": total if total is not None and total >= len(items)
+                else len(items)}
 
     def item(self, item_id):
-        return self._get(f"items/{int(item_id)}")
+        return _clean_item(self._get(f"items/{_valid_id(item_id, 'item')}"))
 
-    def create_item(self, payload):
-        return self._send("items", "POST", payload, idempotent=True)
+    def create_item(self, payload, idempotency_key=None):
+        return _clean_item(self._send("items", "POST", payload,
+                                      idempotent=idempotency_key or True))
 
     def update_item(self, item_id, payload):
-        return self._send(f"items/{int(item_id)}", "PUT", payload)
+        return _clean_item(self._send(
+            f"items/{_valid_id(item_id, 'item')}", "PUT", payload))
 
     def delete_item(self, item_id):
-        self._send(f"items/{int(item_id)}", "DELETE")
+        self._send(f"items/{_valid_id(item_id, 'item')}", "DELETE")
 
     # -- photos -------------------------------------------------------
     def photo_data(self, photo_id):
-        return self._request(f"photos/{int(photo_id)}")
+        return self._request(f"photos/{_valid_id(photo_id, 'photo')}",
+                             max_bytes=MAX_PHOTO_BYTES)
 
-    def upload_photo(self, item_id, data, filename):
+    def upload_photo(self, item_id, data, filename, idempotency_key=None):
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise APIError("That photo file is empty or unreadable.")
+        if len(data) > MAX_PHOTO_BYTES:
+            raise APIError("Photos can be at most 10 MiB.", code="too_large")
         boundary = "agentic-" + uuid.uuid4().hex
-        safe = filename.replace('"', "").replace("\r", "").replace("\n", "") or "photo"
+        safe = "".join(ch for ch in str(filename)
+                       if ch not in '"\r\n/\\' and ord(ch) >= 0x20) or "photo"
         mime = mimetypes.guess_type(safe)[0] or "application/octet-stream"
         body = (
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="file"; filename="{safe}"\r\n'
             f"Content-Type: {mime}\r\n\r\n"
-        ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        ).encode() + bytes(data) + f"\r\n--{boundary}--\r\n".encode()
         result = self._request(
-            f"items/{int(item_id)}/photos", method="POST", body=body,
-            content_type=f"multipart/form-data; boundary={boundary}",
-            idempotent=True)
-        return self._decode(result)
+            f"items/{_valid_id(item_id, 'item')}/photos", method="POST",
+            body=body, content_type=f"multipart/form-data; boundary={boundary}",
+            idempotent=idempotency_key or True)
+        return _dict(self._decode(result), "photo")
 
     def delete_photo(self, photo_id):
-        self._send(f"photos/{int(photo_id)}", "DELETE")
+        self._send(f"photos/{_valid_id(photo_id, 'photo')}", "DELETE")
 
     # -- categories / locations / tags --------------------------------
     def categories(self):
-        return self._get("categories")
+        return [_clean_category(r) for r in _rows(self._get("categories"),
+                                                  "categories")]
 
-    def create_category(self, payload):
-        return self._send("categories", "POST", payload, idempotent=True)
+    def create_category(self, payload, idempotency_key=None):
+        return _clean_category(self._send(
+            "categories", "POST", payload,
+            idempotent=idempotency_key or True))
 
     def update_category(self, category_id, payload):
-        return self._send(f"categories/{int(category_id)}", "PUT", payload)
+        return _clean_category(self._send(
+            f"categories/{_valid_id(category_id, 'category')}", "PUT", payload))
 
     def delete_category(self, category_id, force=False):
         query = {"force": "true"} if force else None
-        self._request(f"categories/{int(category_id)}", method="DELETE", query=query)
+        self._request(f"categories/{_valid_id(category_id, 'category')}",
+                      method="DELETE", query=query)
 
     def locations(self):
-        return self._get("locations")
+        return [_clean_location(r) for r in _rows(self._get("locations"),
+                                                  "locations")]
 
-    def create_location(self, payload):
-        return self._send("locations", "POST", payload, idempotent=True)
+    def create_location(self, payload, idempotency_key=None):
+        return _clean_location(self._send("locations", "POST", payload,
+                                          idempotent=idempotency_key or True))
 
     def update_location(self, location_id, payload):
-        return self._send(f"locations/{int(location_id)}", "PUT", payload)
+        return _clean_location(self._send(
+            f"locations/{_valid_id(location_id, 'location')}", "PUT", payload))
 
     def delete_location(self, location_id, force=False):
         query = {"force": "true"} if force else None
-        self._request(f"locations/{int(location_id)}", method="DELETE", query=query)
+        self._request(f"locations/{_valid_id(location_id, 'location')}",
+                      method="DELETE", query=query)
 
     def tags(self):
-        return self._get("tags")
+        return [{"id": _int(r.get("id")), "name": _str(r.get("name")),
+                 "count": _int(r.get("count")) or 0}
+                for r in _rows(self._get("tags"), "tags")]
 
     def delete_tag(self, tag_id):
-        self._send(f"tags/{int(tag_id)}", "DELETE")
+        self._send(f"tags/{_valid_id(tag_id, 'tag')}", "DELETE")
 
     # -- loans --------------------------------------------------------
     def loans(self, active=None, limit=200, offset=0):
-        query = {"limit": limit, "offset": offset}
+        query = {"limit": max(1, min(1000, _int(limit) or 200)),
+                 "offset": max(0, _int(offset) or 0)}
         if active is not None:
             query["active"] = "true" if active else "false"
-        return self._get("loans", query)
+        return [loan for loan in
+                (_clean_loan(r) for r in _rows(self._get("loans", query),
+                                               "loans"))
+                if loan is not None]
 
-    def loan_item(self, item_id, payload):
-        return self._send(f"items/{int(item_id)}/loan", "POST", payload, idempotent=True)
+    def loans_all(self, active=None, page_size=200, max_items=2000):
+        """Every loan, paging until a short page. Returns
+        (rows, truncated): truncated is True only when max_items
+        was hit with more apparently available, so the UI can say
+        so instead of silently showing a partial list."""
+        rows, offset = [], 0
+        page_size = max(1, min(1000, page_size))
+        while len(rows) < max_items:
+            want = min(page_size, max_items - len(rows))
+            page = self.loans(active=active, limit=want, offset=offset)
+            rows.extend(page)
+            offset += len(page)
+            if len(page) < want:
+                return rows, False
+        # Exactly at the cap: one probe row decides truncation.
+        probe = self.loans(active=active, limit=1, offset=offset)
+        return rows, bool(probe)
+
+    def loan_item(self, item_id, payload, idempotency_key=None):
+        result = self._send(f"items/{_valid_id(item_id, 'item')}/loan",
+                            "POST", payload,
+                            idempotent=idempotency_key or True)
+        return _clean_loan(result) or {}
 
     def return_loan(self, loan_id):
-        return self._send(f"loans/{int(loan_id)}/return", "POST")
+        result = self._send(f"loans/{_valid_id(loan_id, 'loan')}/return", "POST")
+        return _clean_loan(result) or {}
 
     # -- stats / export -----------------------------------------------
     def stats(self):
-        return self._get("stats")
+        return _clean_stats(self._get("stats"))
 
     def export_data(self, fmt):
         if fmt not in ("json", "csv"):
             raise APIError("Export format must be json or csv.")
-        return self._request("export", query={"format": fmt})
+        return self._request("export", query={"format": fmt},
+                             max_bytes=MAX_EXPORT_BYTES)

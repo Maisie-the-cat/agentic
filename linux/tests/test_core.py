@@ -18,7 +18,7 @@ class FakeTransport:
         self.responses = list(responses)
         self.requests = []
 
-    def __call__(self, request, timeout):
+    def __call__(self, request, timeout, max_bytes=None):
         self.requests.append(request)
         status, body = self.responses.pop(0)
         if isinstance(body, (dict, list)):
