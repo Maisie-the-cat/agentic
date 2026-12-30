@@ -138,7 +138,15 @@ object LoanReminders {
         borrower: String,
         dueAt: String?,
     ) {
-        if (!hasPermission(context)) return
+        // Explicit check (not just hasPermission) so lint can see
+        // the POST_NOTIFICATIONS guard on notify() below.
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         ensureChannel(context)
         val loan = LoanDto(
             id = loanId, itemId = 0, borrower = borrower, dueAt = dueAt,
