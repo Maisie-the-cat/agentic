@@ -18,14 +18,14 @@ class ImportersTest {
             124,Untitled,,,,,0,to-read,,,
         """.trimIndent()
         val items = ImportParsers.parseGoodreadsCsv(csv)
-        assertEquals(2, items.size)
+        // to-read is a wishlist, not ownership: skipped.
+        assertEquals(1, items.size)
         assertEquals("Dune, Part One", items[0].title)
         assertEquals("Frank Herbert", items[0].creator)
         assertEquals("9780441172719", items[0].isbn)
         assertEquals(5, items[0].rating)
         assertEquals("goodreads:123", items[0].dedupeTag)
         assertEquals("Books", items[0].category)
-        assertNull(items[1].rating)
     }
 
     @Test

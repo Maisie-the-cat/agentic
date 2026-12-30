@@ -75,12 +75,16 @@ fun LoansScreen(
     val loading by viewModel.loading.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val returning by viewModel.returning.collectAsStateWithLifecycle()
+    val loaded by viewModel.loaded.collectAsStateWithLifecycle()
     val titles = remember(items) { items.associate { it.id to it.title } }
 
     LaunchedEffect(Unit) { viewModel.refresh() }
     // Keep reminder alarms in step with the loaded loans.
-    LaunchedEffect(loans, remindersEnabled) {
-        if (remindersEnabled) {
+    LaunchedEffect(loans, remindersEnabled, loaded) {
+        // Never schedule from the initial empty list: schedule()
+        // cancels alarms for loans not in the list, so opening this
+        // screen before the load finished cancelled every reminder.
+        if (remindersEnabled && loaded) {
             com.agentic.inventory.reminders.LoanReminders
                 .schedule(
                     context, loans,

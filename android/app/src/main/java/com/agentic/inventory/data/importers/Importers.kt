@@ -162,6 +162,11 @@ object ImportParsers {
             val isbn = cleanIsbn(row["isbn13"]) ?: cleanIsbn(row["isbn"])
             val bookId = row["book id"]?.takeIf { it.isNotBlank() }
             val shelf = row["exclusive shelf"]?.takeIf { it.isNotBlank() }
+            // "to-read" is a wishlist, not ownership: importing it
+            // would invent owned books.
+            if (shelf.equals("to-read", ignoreCase = true)) {
+                return@mapNotNull null
+            }
             val year = row["year published"]?.takeIf { it.isNotBlank() }
                 ?: row["original publication year"]?.takeIf { it.isNotBlank() }
             val notes = listOfNotNull(
@@ -419,6 +424,13 @@ class ImporterHttp(
                 ?.takeIf { isAllowed(it, setOf("api.discogs.com")) }
             pages++
         }
+        if (url != null) {
+            throw IllegalStateException(
+                "Your Discogs collection is larger than this import " +
+                    "can fetch safely, so nothing was imported rather " +
+                    "than silently importing only part of it."
+            )
+        }
         return all
     }
 
@@ -428,15 +440,34 @@ class ImporterHttp(
             "trakt-api-key" to clientId,
         )
         val user = URLEncoder.encode(username, "UTF-8")
-        val movies = get("https://api.trakt.tv/users/$user/collection/movies", headers)
-            ?: throw IllegalStateException(
-                "Trakt did not return that collection. Check the username and " +
-                    "client ID, and that the collection is public."
+        // Trakt paginates (default page size is small); walk pages
+        // until a short page, and fail rather than truncate silently.
+        suspend fun collection(kind: String, shows: Boolean): List<ImportCandidate> {
+            val all = mutableListOf<ImportCandidate>()
+            var page = 1
+            while (page <= MAX_PAGES) {
+                val body = get(
+                    "https://api.trakt.tv/users/$user/collection/$kind" +
+                        "?page=$page&limit=100",
+                    headers,
+                ) ?: throw IllegalStateException(
+                    "Trakt did not return that collection. Check the " +
+                        "username and client ID, and that the " +
+                        "collection is public."
+                )
+                val parsed = ImportParsers.parseTraktCollection(body, shows)
+                all += parsed
+                if (parsed.size < 100) return all
+                page++
+            }
+            throw IllegalStateException(
+                "Your Trakt $kind collection is larger than this " +
+                    "import can fetch safely, so nothing was imported " +
+                    "rather than silently importing only part of it."
             )
-        val shows = get("https://api.trakt.tv/users/$user/collection/shows", headers)
-            ?: throw IllegalStateException("Trakt did not return the shows collection.")
-        return ImportParsers.parseTraktCollection(movies, shows = false) +
-            ImportParsers.parseTraktCollection(shows, shows = true)
+        }
+        return collection("movies", shows = false) +
+            collection("shows", shows = true)
     }
 
     /** Cover bytes from an allowlisted CDN, sniffed as an accepted image. */
