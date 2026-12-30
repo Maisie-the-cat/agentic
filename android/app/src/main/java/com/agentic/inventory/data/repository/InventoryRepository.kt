@@ -22,6 +22,7 @@ import com.agentic.inventory.data.dto.LoanCreateDto
 import com.agentic.inventory.data.dto.LoanDto
 import com.agentic.inventory.data.dto.LocationDto
 import com.agentic.inventory.data.dto.LocationUpsertDto
+import com.agentic.inventory.data.dto.PhotoDto
 import com.agentic.inventory.data.dto.AddedStatsDto
 import com.agentic.inventory.data.dto.CompletenessStatsDto
 import com.agentic.inventory.data.dto.LoanStatsDto
