@@ -334,9 +334,21 @@ class JobRunnerTests(unittest.TestCase):
     def test_pending_cap_rejects_and_keyed_replace_accepted(self):
         runner = JobRunner(max_workers=1, max_pending=2)
         gate = threading.Event()
-        runner.submit(lambda: gate.wait(5))
-        runner.submit(lambda: None, key="a")
-        runner.submit(lambda: None, key="b")
+        started = threading.Event()
+
+        def block():
+            started.set()
+            gate.wait(5)
+
+        runner.submit(block)
+        # max_pending counts queued jobs only, so the gate job must be
+        # running (not still queued) before a/b fill the queue. Without
+        # this wait the test raced worker-thread startup: b was rejected
+        # while the gate job still occupied a queue slot, then the worker
+        # popped the gate job and c was wrongly accepted.
+        self.assertTrue(started.wait(5))
+        self.assertIsNotNone(runner.submit(lambda: None, key="a"))
+        self.assertIsNotNone(runner.submit(lambda: None, key="b"))
         self.assertIsNone(runner.submit(lambda: None, key="c"))
         self.assertIsNotNone(runner.submit(lambda: None, key="a"))
         gate.set()
