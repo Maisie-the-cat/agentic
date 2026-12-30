@@ -80,7 +80,7 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-          queries: security-extended
+          config-file: ./.github/codeql/codeql-config.yml
       # --- manual build: go (mirrors ci.yml's server job)
       - if: matrix.language == 'go'
         name: Build Go server for CodeQL extraction
