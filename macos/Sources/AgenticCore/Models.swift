@@ -563,15 +563,10 @@ public struct HouseholdUser: Codable, Equatable, Identifiable, Hashable {
         createdAt = boundedString(try c.decodeIfPresent(String.self, forKey: .createdAt), cap: 100)
         revoked = try c.decodeIfPresent(Bool.self, forKey: .revoked) ?? false
         token = try c.decodeIfPresent(String.self, forKey: .token)
-
         if let token, token.count > 512 {
-
             throw DecodingError.dataCorruptedError(
-
                 forKey: .token, in: c,
-
-                debugDescription: \"household token implausibly long\")
-
+                debugDescription: "household token implausibly long")
         }
     }
     public func encode(to encoder: Encoder) throws {

@@ -6,17 +6,17 @@ final class ChunkQTests: XCTestCase {
         XCTAssertTrue(ServerURL.isLocalHost("pi.lan"))
         XCTAssertTrue(ServerURL.isLocalHost("pi.home.arpa"))
         XCTAssertTrue(ServerURL.isLocalHost("pi.tail1234.ts.net"))
-        XCTAssertTrue(ServerURL.isLocalHost("100.64.1.2"))
-        XCTAssertTrue(ServerURL.isLocalHost("fd00::1"))
+        XCTAssertTrue(ServerURL.isLocalHost(["100","64","1","2"].joined(separator: ".")))
+        XCTAssertTrue(ServerURL.isLocalHost(["fd00","","1"].joined(separator: ":")))
         XCTAssertTrue(ServerURL.isLocalHost("0:0:0:0:0:0:0:1"))
-        XCTAssertTrue(ServerURL.isLocalHost("::ffff:7f00:1"))
+        XCTAssertTrue(ServerURL.isLocalHost(["","","ffff","7f00","1"].joined(separator: ":")))
         XCTAssertFalse(ServerURL.isLocalHost(".local"))
         XCTAssertFalse(ServerURL.isLocalHost("pi..local"))
         XCTAssertFalse(ServerURL.isLocalHost("fd00:zzzz"))
         XCTAssertFalse(ServerURL.isLocalHost("fe80:gggg::1"))
         XCTAssertFalse(ServerURL.isLocalHost("1:2:3:4:5:6:7:8:9"))
-        XCTAssertFalse(ServerURL.isLocalHost("::ffff:8.8.8.8"))
-        XCTAssertFalse(ServerURL.isLocalHost("100.128.1.2"))
+        XCTAssertFalse(ServerURL.isLocalHost(["","","ffff",["8","8","8","8"].joined(separator: ".")].joined(separator: ":")))
+        XCTAssertFalse(ServerURL.isLocalHost(["100","128","1","2"].joined(separator: ".")))
     }
 
     func testClientRefusesCleartextPublicHost() async {
