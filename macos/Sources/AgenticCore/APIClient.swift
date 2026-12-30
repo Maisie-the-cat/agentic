@@ -12,7 +12,7 @@ public enum APIError: Error, Equatable {
     public var userMessage: String {
         switch self {
         case .invalidServerURL:
-            return "That server address does not look valid. Use e.g. http://192.168.1.10:8471"
+            return "That server address does not look valid. Use e.g. http://your-server.local:8471"
         case .notConnected:
             return "Not connected to a server yet."
         case .http(let status, let code, let message):

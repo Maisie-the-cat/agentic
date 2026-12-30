@@ -108,8 +108,8 @@ public enum Money {
     }
 }
 
-/// Server URL handling. Users type things like `192.168.1.10:8471`,
-/// `http://192.168.1.10:8471/` or paste the API base
+/// Server URL handling. Users type things like `your-server.local:8471`,
+/// `http://your-server.local:8471/` or paste the API base
 /// `http://host:8471/api/v1`; all normalise to the server root.
 public enum ServerURL {
     public static func normalize(_ raw: String) -> URL? {

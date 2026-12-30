@@ -166,10 +166,10 @@ final class FormattingTests: XCTestCase {
     }
 
     func testServerURLNormalisation() {
-        XCTAssertEqual(ServerURL.normalize("192.168.1.10:8471")?.absoluteString,
-                       "http://192.168.1.10:8471")
-        XCTAssertEqual(ServerURL.normalize("http://192.168.1.10:8471/")?.absoluteString,
-                       "http://192.168.1.10:8471")
+        XCTAssertEqual(ServerURL.normalize("your-server.local:8471")?.absoluteString,
+                       "http://your-server.local:8471")
+        XCTAssertEqual(ServerURL.normalize("http://your-server.local:8471/")?.absoluteString,
+                       "http://your-server.local:8471")
         XCTAssertEqual(ServerURL.normalize("http://host:8471/api/v1")?.absoluteString,
                        "http://host:8471")
         XCTAssertEqual(ServerURL.normalize("https://example.com/agentic/api/v1/")?.absoluteString,

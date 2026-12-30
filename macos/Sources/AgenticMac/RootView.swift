@@ -102,7 +102,7 @@ struct ConnectionView: View {
             }
 
             Form {
-                TextField("Server address", text: $serverURL, prompt: Text("http://192.168.1.10:8471"))
+                TextField("Server address", text: $serverURL, prompt: Text("http://your-server.local:8471"))
                     .textFieldStyle(.roundedBorder)
                 SecureField("API token", text: $token, prompt: Text("Token from `agentic token`"))
                     .textFieldStyle(.roundedBorder)

@@ -34,7 +34,7 @@ struct SettingsView: View {
                     Text("Not connected.")
                         .foregroundStyle(.secondary)
                 }
-                TextField("Server address", text: $serverURL, prompt: Text("http://192.168.1.10:8471"))
+                TextField("Server address", text: $serverURL, prompt: Text("http://your-server.local:8471"))
                 SecureField("API token", text: $token,
                             prompt: Text(state.hasStoredToken ? "Stored in Keychain — enter to replace" : "Token from `agentic token`"))
                 HStack {

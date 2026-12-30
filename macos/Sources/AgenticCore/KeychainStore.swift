@@ -7,10 +7,10 @@ import Security
 /// or a file. Only the (non-secret) server URL is kept in defaults.
 ///
 /// The app is not sandboxed and is ad-hoc signed when built locally
-/// (see build-app.sh), so the Keychain item uses the classic
-/// file-based keychain with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`:
-/// readable only while this Mac is unlocked, never synced or backed
-/// up to another machine.
+/// (see build-app.sh). The Keychain item requires user presence
+/// (Touch ID or account password) to read, is readable only while
+/// this Mac is unlocked, and never syncs or backs up to another
+/// machine.
 public struct KeychainStore {
     public var service: String
     public var account: String
@@ -51,11 +51,21 @@ public struct KeychainStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        let attributes: [String: Any] = [
+        var attributes: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             kSecAttrLabel as String: "agentic API token",
         ]
+        // Require user presence (Touch ID / password) to use the
+        // token, and keep it on this device only.
+        var accessError: Unmanaged<CFError>?
+        if let access = SecAccessControlCreateWithFlags(
+            nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            .userPresence, &accessError) {
+            attributes[kSecAttrAccessControl as String] = access
+        } else {
+            attributes[kSecAttrAccessible as String] =
+                kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        }
         let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecSuccess { return true }
         if updateStatus != errSecItemNotFound { return false }

@@ -237,7 +237,13 @@ jobs:
           xcodebuild -version || true
       # Unit tests for AgenticCore (models/client/formatting).
       - name: swift test
-        run: swift test
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee /tmp/swift-test.log || {
+            grep -E 'error:|XCTAssert.*failed|Test Case.*failed' /tmp/swift-test.log | head -20 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -30 /tmp/swift-test.log
+            exit 1
+          }
       # Release build for Apple silicon specifically, then the
       # bundle script (which re-checks the architecture with lipo
       # and ad-hoc signs). The runner itself is arm64, but passing
