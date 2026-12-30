@@ -193,6 +193,14 @@ fun ServerDiscoverySection(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            !state.searching && permissionGranted -> {
+                Spacer(Modifier.height(Spacing.sm))
+                OutlinedButton(
+                    onClick = { discovery.start() },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Search again") }
+            }
             state.searching && state.servers.isEmpty() -> {
                 Spacer(Modifier.height(Spacing.sm))
                 Text(

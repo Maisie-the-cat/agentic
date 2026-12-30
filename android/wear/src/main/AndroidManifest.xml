@@ -52,10 +52,20 @@
             </intent-filter>
         </activity>
 
-        <!-- Receives /agentic/settings DataItems sent from the phone. -->
+        <!-- Receives /agentic/settings messages sent from the phone
+             (ephemeral; the token is never persisted in the Data
+             Layer). DATA_CHANGED is kept only to read-and-delete
+             legacy DataItems from older phone versions. -->
         <service
             android:name=".data.WearSettingsListenerService"
             android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data
+                    android:scheme="wear"
+                    android:host="*"
+                    android:pathPrefix="/agentic/settings" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
                 <data

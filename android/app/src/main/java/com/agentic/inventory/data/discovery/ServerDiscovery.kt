@@ -6,6 +6,8 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ext.SdkExtensions
 import androidx.annotation.RequiresApi
 import java.net.Inet4Address
@@ -119,6 +121,11 @@ class ServerDiscovery(context: Context) {
     // queue for the new session) instead of resolving in parallel
     // and failing with FAILURE_ALREADY_ACTIVE.
     private var resolving = false
+    /** Token of the in-flight pre-34 resolve; a late callback from
+     *  an attempt the watchdog already abandoned must not clear
+     *  the flag (or publish) for the attempt that replaced it. */
+    private var resolveAttempt = 0
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var active = false
     private var generation = 0
     private var currentListener: NsdManager.DiscoveryListener? = null
@@ -197,16 +204,30 @@ class ServerDiscovery(context: Context) {
             val callbacks: List<Any>
             synchronized(lock) {
                 if (gen != generation) return
-                // Only the name is known here, and same-name entries
-                // are distinct: removing every entry with this name
-                // would let one advertiser's disappearance (or a
-                // spoofed goodbye) erase another's entry. Resolved
-                // entries stay until their own callback reports loss
-                // (API 34+) or the session stops; the user verifies
-                // the address before use either way.
+                // The service is gone: its entry must not linger as
+                // a stale, tappable address for the rest of the
+                // session. On API 34+ remove exactly the entries
+                // this name's callbacks produced. Pre-34 there are
+                // no per-service callbacks, so the name is all we
+                // have: remove its entries and any queued resolves
+                // for it. (A spoofed goodbye can hide a real entry
+                // until the next search either way; keeping dead
+                // addresses listed is the worse failure, and the
+                // user verifies the address before use.)
                 val holders = infoCallbacks.filter { it.name == name }
                 infoCallbacks.removeAll(holders)
                 callbacks = holders.map { it.callback }
+                if (holders.isNotEmpty()) {
+                    holders.forEach { holder ->
+                        holder.serverKey?.let { serversByKey.remove(it) }
+                    }
+                } else {
+                    serversByKey.values
+                        .filter { it.name == name }
+                        .map { it.key }
+                        .forEach { serversByKey.remove(it) }
+                    resolveQueue.removeAll { it.serviceName == name }
+                }
                 publish()
             }
             // Unregister outside the lock: NSD may call back into
@@ -274,7 +295,44 @@ class ServerDiscovery(context: Context) {
         if (!stillCurrent) {
             runCatching { manager.stopServiceDiscovery(listener) }
             releaseMulticastLock(gen)
+            return
         }
+        // Bounded session: NSD can stall silently (no found, no
+        // failure callback), which previously left "searching"
+        // spinning and the multicast lock held for as long as the
+        // screen stayed open. After the timeout the session ends,
+        // found servers stay listed, and the UI offers a re-search.
+        mainHandler.postDelayed({
+            val callbacks: List<Any>
+            val timedOutListener: NsdManager.DiscoveryListener?
+            synchronized(lock) {
+                if (!isCurrent(gen)) return@postDelayed
+                generation++
+                active = false
+                resolveQueue.clear()
+                callbacks = infoCallbacks.map { it.callback }
+                infoCallbacks.clear()
+                timedOutListener = currentListener
+                currentListener = null
+                publish(
+                    searching = false,
+                    error = if (serversByKey.isEmpty()) {
+                        "No servers found. Check the server is " +
+                            "running on this network, search again, " +
+                            "or enter the address manually."
+                    } else {
+                        null
+                    },
+                )
+            }
+            callbacks.forEach { unregisterInfoCallback(it) }
+            if (timedOutListener != null) {
+                runCatching {
+                    nsdManager?.stopServiceDiscovery(timedOutListener)
+                }
+            }
+            releaseMulticastLock(gen)
+        }, SESSION_TIMEOUT_MS)
     }
 
     fun stop() {
@@ -321,10 +379,15 @@ class ServerDiscovery(context: Context) {
         } else {
             synchronized(lock) {
                 if (!isCurrent(gen)) return
-                // Same-name services queue separately (they may be
-                // distinct advertisers); the queue is capped so an
-                // advertisement flood cannot grow it without limit.
-                if (resolveQueue.size < MAX_PENDING) {
+                // One queued resolve per name: repeated found
+                // events for the same service otherwise fill the
+                // capped queue with duplicates and starve real
+                // services behind them. (Pre-34 found events carry
+                // no address, so same-name advertisers are
+                // indistinguishable here anyway.)
+                if (resolveQueue.size < MAX_PENDING &&
+                    resolveQueue.none { it.serviceName == info.serviceName }
+                ) {
                     resolveQueue.addLast(info)
                 }
             }
@@ -397,31 +460,70 @@ class ServerDiscovery(context: Context) {
         while (true) {
             val next: NsdServiceInfo
             val gen: Int
+            val attempt: Int
             synchronized(lock) {
                 if (resolving || !active) return
                 next = resolveQueue.removeFirstOrNull() ?: return
                 resolving = true
                 gen = generation
+                attempt = ++resolveAttempt
             }
             val name = next.serviceName.orEmpty()
+            // Watchdog: if the platform never calls back, the
+            // serial queue would stall for the rest of the session
+            // (and, resolving surviving stop(), into the next one).
+            // Abandon the attempt and move on; its late callback,
+            // if it ever arrives, is recognised by attempt token
+            // and ignored. The platform may then reject the next
+            // resolve as already-active; that failure is reported
+            // and the queue still advances.
+            mainHandler.postDelayed({
+                val abandoned = synchronized(lock) {
+                    if (resolving && resolveAttempt == attempt) {
+                        resolving = false
+                        resolveAttempt++
+                        if (isCurrent(gen)) {
+                            publishResolveError(name, "timed out")
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (abandoned) resolveNext()
+            }, RESOLVE_TIMEOUT_MS)
             val listener = object : NsdManager.ResolveListener {
                 override fun onResolveFailed(
                     serviceInfo: NsdServiceInfo,
                     errorCode: Int,
                 ) {
-                    synchronized(lock) {
-                        resolving = false
-                        if (isCurrent(gen)) {
-                            publishResolveError(name, "error $errorCode")
+                    val mine = synchronized(lock) {
+                        if (resolveAttempt != attempt) {
+                            false
+                        } else {
+                            resolving = false
+                            if (isCurrent(gen)) {
+                                publishResolveError(name, "error $errorCode")
+                            }
+                            true
                         }
                     }
-                    resolveNext()
+                    if (mine) resolveNext()
                 }
 
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                    upsert(serviceInfo, gen)
-                    synchronized(lock) { resolving = false }
-                    resolveNext()
+                    val mine = synchronized(lock) {
+                        if (resolveAttempt != attempt) {
+                            false
+                        } else {
+                            resolving = false
+                            true
+                        }
+                    }
+                    if (mine) {
+                        upsert(serviceInfo, gen)
+                        resolveNext()
+                    }
                 }
             }
             try {
@@ -429,7 +531,7 @@ class ServerDiscovery(context: Context) {
                 return
             } catch (e: Exception) {
                 synchronized(lock) {
-                    resolving = false
+                    if (resolveAttempt == attempt) resolving = false
                     if (isCurrent(gen)) {
                         publishResolveError(
                             name, e.message ?: e.javaClass.simpleName,
@@ -478,6 +580,10 @@ class ServerDiscovery(context: Context) {
             ) {
                 return // advertisement flood: keep the first entries
             }
+            // Same callback, new address (DHCP change): the old
+            // entry is stale and must not stay listed alongside.
+            holder?.serverKey?.takeIf { it != server.key }
+                ?.let { serversByKey.remove(it) }
             serversByKey[server.key] = server
             holder?.serverKey = server.key
             publish(error = null)
@@ -611,5 +717,9 @@ class ServerDiscovery(context: Context) {
         const val MAX_SERVERS = 50
         const val MAX_PENDING = 32
         const val MAX_NAME_LENGTH = 128
+        /** One search session; mDNS answers well within this. */
+        const val SESSION_TIMEOUT_MS = 60_000L
+        /** One pre-34 resolve attempt before the queue moves on. */
+        const val RESOLVE_TIMEOUT_MS = 15_000L
     }
 }

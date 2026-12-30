@@ -45,7 +45,9 @@ the watch also works. Full detail and the unverified-on-hardware list:
   typed, and does nothing when offline.
 - **Loans** — everything currently out, who has it, due dates (overdue /
   due soon called out), one-tap return, and opt-in due-date reminder
-  notifications (inexact alarms 3 days before and on the due date;
+  notifications (inexact alarms 3 days before and on the due date,
+  with a one-off catch-up if that moment was missed; rescheduled
+  after reboot/timezone change and whenever the library changes;
   needs the Android 13+ notification permission, and a loan returned
   since scheduling does not notify).
 - **Batch scan** — scan a shelf in one pass; each code is checked
@@ -85,12 +87,12 @@ the watch also works. Full detail and the unverified-on-hardware list:
   a screen lock/biometric in Android Settings and unlock with it.
   If the device can no longer authenticate at all, clearing the
   app's data and re-pairing with the server token is the last
-  resort. The lock is an
-  opaque screen over the inventory (touches, focus and screen-reader
-  access to what is underneath are blocked; navigation and
-  half-typed edits survive), and while the setting is on the window
-  is flagged secure, so screenshots and the recents thumbnail are
-  blocked.
+  resort. While locked, the inventory is not composed at all —
+  no sync, screen refresh, image loading or data collection runs
+  behind the lock screen (navigation and half-typed edits survive
+  via saved state; transient screen state may reset) — and while
+  the setting is on the window is flagged secure, so screenshots
+  and the recents thumbnail are blocked.
 - **Offline** — items, categories and locations are cached in Room. The
   library stays browsable and searchable offline with a visible banner;
   stats fall back to cache-computed numbers, labelled as such. Sync
@@ -158,8 +160,9 @@ the watch also works. Full detail and the unverified-on-hardware list:
   fingerprint. The "Immediately" timeout also re-locks when returning
   from system screens the app itself opened (photo picker, share
   sheet) — that is what immediate means; pick 1 or 5 minutes if that
-  annoys. Sync is not gated by the lock (launch/connectivity sync
-  still runs underneath); only visibility and interaction are.
+  annoys. The inventory UI, its sync/refresh effects and
+  background connectivity-recovery sync do not run while locked;
+  sync happens when you unlock.
 - **Currency** is not in the API contract, so prices render in the device
   locale's currency.
 - Clearing a field in edit sends it as *absent* (nulls are omitted). The

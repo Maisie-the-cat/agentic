@@ -51,6 +51,14 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  * crash timestamp. It carries no inventory fields, server
  * address or token field of its own; the scrubbed stack trace is
  * pattern-redacted, which cannot catch every possible shape.
+ * The queue file (never the upload) also records a hash of the
+ * server that was configured when the crash happened, so a
+ * report queued under one server is never uploaded to a
+ * different server the user configured later: it stays queued
+ * (visible, deletable, expiring) until that server is configured
+ * again. Reports with no recorded server — queued by an older
+ * version, or before settings were first read — are likewise
+ * never uploaded, since their provenance is unknown.
  * The server scrubs again before storage and prunes after 90 days
  * / beyond the newest 500 (docs/API.md, "Crash reports").
  *
@@ -253,6 +261,16 @@ class CrashServerChangedException :
 data class QueuedCrashReport(
     val file: File,
     val report: CrashReportUploadDto,
+    /** Hash of the server configured at crash time; null = unknown. */
+    val serverIdentityHash: String? = null,
+)
+
+/** On-disk queue format: the report plus its server provenance. */
+@Serializable
+private data class QueuedCrashFile(
+    @SerialName("server_identity_hash")
+    val serverIdentityHash: String? = null,
+    val report: CrashReportUploadDto,
 )
 
 data class CrashUploadResult(
@@ -278,6 +296,15 @@ class CrashReporter(
             .ifBlank { "unknown" }
     },
     private val now: () -> Instant = { Instant.now() },
+    /**
+     * Normalised base URL of the configured server, readable
+     * synchronously on the crashing thread (no DataStore
+     * suspension). Null when unconfigured/unknown: the report is
+     * still queued, but will not upload until... it never will —
+     * unknown provenance is not retargeted to whatever server is
+     * configured later.
+     */
+    private val serverIdentity: () -> String? = { null },
 ) {
     private val installed = AtomicBoolean(false)
     private val uploadMutex = Mutex()
@@ -339,10 +366,16 @@ class CrashReporter(
         queueDir.mkdirs()
         val name = "${occurred.toEpochMilli()}-${report.clientReportId}.json"
         val tmp = File(queueDir, "$name.tmp")
+        val queued = QueuedCrashFile(
+            serverIdentityHash = serverIdentityHash(
+                runCatching { serverIdentity() }.getOrNull()
+            ),
+            report = report,
+        )
         // Write + fsync before the rename, so a power loss cannot
         // leave a renamed-but-empty queue file behind.
         FileOutputStream(tmp).use { out ->
-            out.write(ApiJson.encodeToString(report).toByteArray(Charsets.UTF_8))
+            out.write(ApiJson.encodeToString(queued).toByteArray(Charsets.UTF_8))
             out.flush()
             runCatching { out.fd.sync() }
         }
@@ -365,18 +398,28 @@ class CrashReporter(
                     file.delete()
                     return@mapNotNull null
                 }
-                val report = runCatching {
-                    ApiJson.decodeFromString<CrashReportUploadDto>(
-                        file.readText()
+                val text = file.readText()
+                val queued = runCatching {
+                    ApiJson.decodeFromString<QueuedCrashFile>(text)
+                }.getOrNull() ?: runCatching {
+                    // Legacy queue file (bare report, no server
+                    // provenance): keep it visible/deletable, but
+                    // with a null hash it will never upload.
+                    QueuedCrashFile(
+                        serverIdentityHash = null,
+                        report = ApiJson.decodeFromString<
+                            CrashReportUploadDto>(text),
                     )
                 }.getOrNull()
-                if (report == null) {
+                if (queued == null) {
                     // Unparseable queue entry can never upload;
                     // deleting it beats retrying it forever.
                     file.delete()
                     null
                 } else {
-                    QueuedCrashReport(file, report)
+                    QueuedCrashReport(
+                        file, queued.report, queued.serverIdentityHash,
+                    )
                 }
             }
         }
@@ -421,6 +464,7 @@ class CrashReporter(
         return uploadMutex.withLock {
             var uploaded = 0
             var dropped = 0
+            var skippedOtherServer = 0
             var error: String? = null
             var pinnedServer: String? = null
             var pinned = false
@@ -468,6 +512,17 @@ class CrashReporter(
                         "queued reports to the new server."
                     break
                 }
+                // Provenance: only reports queued under this exact
+                // server may go to it. A report from a previous
+                // server (or of unknown provenance) stays queued —
+                // switching servers must never retarget it — but
+                // does not block this server's own reports.
+                if (queued.serverIdentityHash !=
+                    serverIdentityHash(pinnedServer)
+                ) {
+                    skippedOtherServer++
+                    continue
+                }
                 try {
                     client.upload(queued.report, expectedBase = pinnedServer)
                     queued.file.delete()
@@ -503,6 +558,12 @@ class CrashReporter(
                     error = e.toUserMessage()
                     break
                 }
+            }
+            if (error == null && skippedOtherServer > 0) {
+                error = "$skippedOtherServer queued report(s) belong " +
+                    "to a different server (or an unknown one) and " +
+                    "were not sent to this server. They stay queued " +
+                    "on this phone, where they can be deleted."
             }
             CrashUploadResult(
                 uploaded = uploaded,
@@ -576,6 +637,21 @@ class CrashReporter(
         const val TMP_MAX_AGE_MS = 60L * 60 * 1000
 
         /**
+         * Provenance hash for a normalised server base URL. The
+         * queue file stores only this hash, never the address.
+         */
+        fun serverIdentityHash(baseUrl: String?): String? {
+            val base = baseUrl?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return null
+            val digest = java.security.MessageDigest
+                .getInstance("SHA-256")
+                .digest(base.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") {
+                "%02x".format(it.toInt() and 0xFF)
+            }
+        }
+
+        /**
          * Reporter for the running app: queue in app-private
          * storage, uploads to the configured server. [settings]
          * is typically `settingsRepository::current`.
@@ -583,11 +659,13 @@ class CrashReporter(
         fun create(
             context: Context,
             settings: suspend () -> ServerSettings,
+            serverIdentity: () -> String? = { null },
         ): CrashReporter {
             val appContext = context.applicationContext
             return CrashReporter(
                 queueDir = File(appContext.filesDir, "crash-reports"),
                 client = CrashReportClient(settings),
+                serverIdentity = serverIdentity,
                 appVersion = {
                     runCatching {
                         @Suppress("DEPRECATION")

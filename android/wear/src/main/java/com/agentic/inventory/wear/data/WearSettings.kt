@@ -34,6 +34,20 @@ data class WearSettings(
 ) {
     val isConfigured: Boolean
         get() = normaliseWearBaseUrl(baseUrl) != null && token.isNotBlank()
+
+    /**
+     * Identity of this server+token pair (a hash, never the token
+     * itself): glance data, reminder signatures and fetch results
+     * are pinned to it so a previous server's numbers are never
+     * shown under a new one. Null when unconfigured.
+     */
+    fun identityHash(): String? {
+        val base = normaliseWearBaseUrl(baseUrl) ?: return null
+        if (token.isBlank()) return null
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("$base\u0000${token.trim()}".toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    }
 }
 
 /**
@@ -160,6 +174,7 @@ class WearSettingsStore(private val context: Context) {
 
     suspend fun save(baseUrl: String, token: String) {
         val trimmedToken = token.trim()
+        val newIdentity = WearSettings(baseUrl, trimmedToken).identityHash()
         context.wearDataStore.edit { prefs ->
             prefs[Keys.BASE_URL] = baseUrl.trim()
             if (trimmedToken.isEmpty()) {
@@ -168,6 +183,12 @@ class WearSettingsStore(private val context: Context) {
                 prefs[Keys.TOKEN_ENCRYPTED] = encryptToken(trimmedToken)
             }
         }
+        // A different server/token must not keep showing the
+        // previous server's glance numbers (or reminder signature)
+        // until the next successful fetch: clear them now, pinned
+        // to the new identity so a fetch still in flight for the
+        // old server cannot write them back.
+        SnapshotStore.setIdentity(context, newIdentity)
     }
 
     suspend fun clear() {
@@ -187,8 +208,28 @@ class WearSettingsStore(private val context: Context) {
 object SnapshotStore {
     private const val PREFS = "glance_snapshot"
 
-    fun save(context: Context, snapshot: GlanceSnapshot) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+    /**
+     * Save a fetched snapshot, pinned to [identityHash]: a fetch
+     * that started under a previous server and finishes after the
+     * settings changed is discarded instead of resurrecting that
+     * server's numbers. Returns whether it was saved.
+     */
+    fun save(
+        context: Context,
+        snapshot: GlanceSnapshot,
+        identityHash: String? = null,
+    ): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val storedIdentity = prefs.getString("identity", null)
+        if (identityHash != null && storedIdentity != null &&
+            storedIdentity != identityHash
+        ) {
+            return false
+        }
+        // storedIdentity == null: pre-identity install; adopt this
+        // fetch's identity (settings saves pin it from then on).
+        prefs.edit()
+            .putString("identity", identityHash ?: storedIdentity)
             .putBoolean("configured", snapshot.configured)
             .putLong("total_items", snapshot.totalItems)
             .putLong("active_loans", snapshot.activeLoans)
@@ -199,7 +240,28 @@ object SnapshotStore {
             .putString("next_due_borrower", snapshot.nextDueBorrower)
             .putLong("updated_at", snapshot.updatedAtMillis)
             .apply()
+        return true
     }
+
+    /**
+     * Pin glance data to a (possibly new) server identity. On a
+     * change, the previous server's snapshot and reminder
+     * signature are cleared immediately.
+     */
+    fun setIdentity(context: Context, identityHash: String?) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // "" is the explicit unconfigured identity, distinct from
+        // a pre-identity install with no key at all.
+        val stored = identityHash ?: ""
+        if (prefs.getString("identity", null) == stored) return
+        prefs.edit().clear()
+            .putString("identity", stored)
+            .apply()
+    }
+
+    fun identity(context: Context): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("identity", null)
 
     fun load(context: Context): GlanceSnapshot {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -218,7 +280,7 @@ object SnapshotStore {
 
     fun clear(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().clear().apply()
+            .edit().clear().putString("identity", "").apply()
     }
 
     /** Last reminder signature notified (see WearLogic.reminderSignature). */

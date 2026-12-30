@@ -185,6 +185,7 @@ private fun WearApp() {
                             newStats, newLoans, today,
                             System.currentTimeMillis(),
                         ),
+                        captured.identityHash(),
                     )
                     requestGlanceUpdate(context.applicationContext)
                 } catch (e: Exception) {

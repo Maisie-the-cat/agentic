@@ -5,6 +5,7 @@ import com.agentic.inventory.data.importers.ImportParsers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class ImportersTest {
@@ -91,6 +92,35 @@ class ImportersTest {
         assertEquals(2, items.size)
         assertEquals("trakt:movie:1", items[0].dedupeTag)
         assertEquals("TV", items[1].format)
+    }
+
+    @Test
+    fun csvImportIsBounded() {
+        // Too many rows.
+        val manyRows = "title\n" + (1..ImportParsers.MAX_CSV_ROWS + 1)
+            .joinToString("\n") { "Book $it" }
+        assertThrows(IllegalArgumentException::class.java) {
+            ImportParsers.parseGenericCsv(manyRows)
+        }
+        // One giant field.
+        val giantField = "title\n" + "x".repeat(
+            ImportParsers.MAX_CSV_FIELD_CHARS + 1
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            ImportParsers.parseGenericCsv(giantField)
+        }
+        // Too many columns.
+        val wide = (1..ImportParsers.MAX_CSV_COLUMNS + 1)
+            .joinToString(",") { "c$it" } + "\n" +
+            (1..ImportParsers.MAX_CSV_COLUMNS + 1)
+                .joinToString(",") { "v$it" }
+        assertThrows(IllegalArgumentException::class.java) {
+            ImportParsers.parseCsv(wide)
+        }
+        // Oversized file.
+        assertThrows(IllegalArgumentException::class.java) {
+            ImportParsers.parseCsv("x".repeat(ImportParsers.MAX_CSV_CHARS + 1))
+        }
     }
 
     @Test

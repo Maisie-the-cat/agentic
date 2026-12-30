@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -19,9 +20,8 @@ import com.agentic.inventory.MainActivity
 import com.agentic.inventory.R
 import com.agentic.inventory.data.dto.LoanDto
 import com.agentic.inventory.util.LoanDue
-import java.time.LocalDate
-import java.time.LocalTime
-import java.time.ZoneId
+import com.agentic.inventory.util.reminderPlan
+import java.time.ZonedDateTime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -33,21 +33,46 @@ import kotlinx.coroutines.launch
  * Scheduling uses inexact [AlarmManager.setWindow] alarms (no exact-
  * alarm permission, no WorkManager dependency): one alarm per loan
  * at 09:00 local on the day it enters the due-soon window, and
- * again on the due date if still out. Alarms are (re)scheduled
- * whenever the loan list is loaded or a loan changes, and cancelled
- * for returned loans. The receiver re-checks the cache before
- * posting, so a loan returned since scheduling does not notify.
- * Notifications need POST_NOTIFICATIONS on Android 13+; without it
- * reminders simply do not post (the Loans screen still shows due
- * state in-app).
+ * again on the due date if still out (see reminderPlan, which also
+ * plans a one-off catch-up for a slot already passed instead of
+ * dropping it). Notifications need POST_NOTIFICATIONS on Android
+ * 13+; without it reminders simply do not post (the Loans screen
+ * still shows due state in-app).
+ *
+ * Completeness rules, because alarms are easy to lose track of:
+ * - The set of scheduled loan ids, the server identity they belong
+ *   to, and which catch-ups already posted are persisted. Every
+ *   [schedule] cancels alarms for loans no longer in the list
+ *   (returned/deleted elsewhere), not just the ones it is handed.
+ * - Alarms carry the server identity; the receiver refuses to post
+ *   for a different server than the one now configured, and
+ *   refuses when reminders have been turned off since scheduling
+ *   (disabling also cancels everything persisted, via [cancelAll]).
+ * - [LoanReminderBootReceiver] reschedules after reboot, app
+ *   update and timezone change, when alarms are lost or their
+ *   09:00-local meaning shifts.
+ * - Scheduling is refreshed from the cache on app start and
+ *   whenever the library changes ([scheduleFromCache]), not only
+ *   when the Loans screen happens to be opened — lending from the
+ *   item screen schedules a reminder too.
+ * - The receiver re-checks the cache before posting, so a loan
+ *   returned since scheduling does not notify; a cache that cannot
+ *   answer (scope mismatch) is not read as "returned".
  */
 object LoanReminders {
     private const val CHANNEL_ID = "loan_reminders"
+    private const val PREFS = "loan_reminders_state"
+    private const val KEY_SCHEDULED_IDS = "scheduled_ids"
+    private const val KEY_IDENTITY = "identity"
+    private const val KEY_NOTIFIED = "notified"
     private const val EXTRA_LOAN_ID = "loan_id"
     private const val EXTRA_ITEM_ID = "item_id"
     private const val EXTRA_TITLE = "title"
     private const val EXTRA_BORROWER = "borrower"
     private const val EXTRA_DUE = "due"
+    private const val EXTRA_SLOT = "slot"
+    private const val EXTRA_IDENTITY = "identity"
+    private const val EXTRA_KEY = "reminder_key"
 
     fun hasPermission(context: Context): Boolean =
         Build.VERSION.SDK_INT < 33 ||
@@ -55,61 +80,187 @@ object LoanReminders {
                 context, Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
 
-    /** (Re)schedule reminders for [loans]; cancel for all others known. */
-    fun schedule(context: Context, loans: List<LoanDto>) {
+    private fun prefs(context: Context) =
+        context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun scheduledIds(context: Context): Set<Long> =
+        prefs(context).getString(KEY_SCHEDULED_IDS, "")
+            ?.split(",")?.mapNotNull { it.toLongOrNull() }?.toSet()
+            ?: emptySet()
+
+    private fun notifiedKeys(context: Context): MutableSet<String> =
+        prefs(context).getStringSet(KEY_NOTIFIED, emptySet())
+            ?.toMutableSet() ?: mutableSetOf()
+
+    /**
+     * (Re)schedule reminders for [loans] under server [identity];
+     * cancel alarms for every previously scheduled loan not in the
+     * list, and for everything if the identity changed.
+     */
+    fun schedule(context: Context, loans: List<LoanDto>, identity: String?) {
         val alarm = context.getSystemService(AlarmManager::class.java) ?: return
         ensureChannel(context)
-        val today = LocalDate.now()
-        for (loan in loans) {
-            // Two slots per loan: due-soon entry and due date.
+        val prefs = prefs(context)
+        val previousIdentity = prefs.getString(KEY_IDENTITY, null)
+        val previousIds = scheduledIds(context)
+        val active = loans.filter { it.returnedAt == null }
+        val activeIds = active.map { it.id }.toSet()
+
+        // Loans gone from the list (returned/deleted) and, on an
+        // identity change, every old alarm: cancel both slots.
+        val toCancel = if (previousIdentity != identity) {
+            previousIds
+        } else {
+            previousIds - activeIds
+        }
+        for (id in toCancel) {
             for (slot in 0..1) {
-                val pending = pendingIntent(context, loan, slot)
-                val due = LoanDue.dueDate(loan)
-                val fireDate = when {
-                    loan.returnedAt != null || due == null -> null
-                    slot == 0 -> due.minusDays(LoanDue.DUE_SOON_DAYS)
-                    else -> due
+                alarm.cancel(pendingIntent(context, id, slot, previousIdentity))
+            }
+        }
+
+        val notified = notifiedKeys(context)
+        val now = ZonedDateTime.now()
+        for (loan in active) {
+            val plan = reminderPlan(loan, now, notified)
+            val plannedSlots = plan.map { it.slot }.toSet()
+            for (slot in 0..1) {
+                if (slot !in plannedSlots) {
+                    alarm.cancel(pendingIntent(context, loan.id, slot, identity))
                 }
-                if (fireDate == null || fireDate.isBefore(today)) {
-                    alarm.cancel(pending)
-                    continue
-                }
-                val fireAt = fireDate.atTime(LocalTime.of(9, 0))
-                    .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-                if (fireAt <= System.currentTimeMillis()) {
-                    alarm.cancel(pending)
-                    continue
-                }
+            }
+            for (reminder in plan) {
                 // One-hour inexact window: battery-friendly and needs
-                // no exact-alarm permission.
+                // no exact-alarm permission. Catch-ups (fire time a
+                // minute out) use a short window so they are prompt.
+                val window = if (reminder.fireAtMillis - System.currentTimeMillis() < 10 * 60 * 1000L) {
+                    5 * 60 * 1000L
+                } else {
+                    60 * 60 * 1000L
+                }
                 alarm.setWindow(
-                    AlarmManager.RTC_WAKEUP, fireAt, 60 * 60 * 1000L, pending,
+                    AlarmManager.RTC_WAKEUP, reminder.fireAtMillis, window,
+                    pendingIntent(context, loan, reminder.slot, identity, reminder.key),
                 )
             }
         }
+        // Prune notified keys for loans no longer active so the set
+        // cannot grow without limit.
+        val keptNotified = notified.filter { key ->
+            key.substringBefore(':').toLongOrNull() in activeIds
+        }.toSet()
+        prefs.edit()
+            .putString(KEY_SCHEDULED_IDS, activeIds.joinToString(","))
+            .putString(KEY_IDENTITY, identity)
+            .putStringSet(KEY_NOTIFIED, keptNotified)
+            .apply()
+    }
+
+    /** Cancel every persisted alarm (reminders turned off). */
+    fun cancelAll(context: Context) {
+        val alarm = context.getSystemService(AlarmManager::class.java)
+        val identity = prefs(context).getString(KEY_IDENTITY, null)
+        if (alarm != null) {
+            for (id in scheduledIds(context)) {
+                for (slot in 0..1) {
+                    alarm.cancel(pendingIntent(context, id, slot, identity))
+                }
+            }
+        }
+        prefs(context).edit()
+            .remove(KEY_SCHEDULED_IDS)
+            .remove(KEY_IDENTITY)
+            .apply()
     }
 
     fun cancel(context: Context, loan: LoanDto) {
         val alarm = context.getSystemService(AlarmManager::class.java) ?: return
-        for (slot in 0..1) alarm.cancel(pendingIntent(context, loan, slot))
+        val identity = prefs(context).getString(KEY_IDENTITY, null)
+        for (slot in 0..1) alarm.cancel(pendingIntent(context, loan.id, slot, identity))
+        val remaining = scheduledIds(context) - loan.id
+        prefs(context).edit()
+            .putString(KEY_SCHEDULED_IDS, remaining.joinToString(","))
+            .apply()
     }
+
+    /**
+     * Refresh alarms from the cached library if reminders are on;
+     * cancel everything if they are off. Safe to call on app start,
+     * after sync, after lending/returning, and from the boot
+     * receiver. A cache that cannot answer (scope mismatch) leaves
+     * existing alarms alone — the receiver's identity/enabled
+     * checks still guard posting.
+     */
+    suspend fun scheduleFromCache(context: Context) {
+        val app = context.applicationContext as? InventoryApplication
+            ?: return
+        val enabled = runCatching {
+            app.container.settingsRepository.loanRemindersEnabled.first()
+        }.getOrDefault(false)
+        if (!enabled) {
+            cancelAll(context)
+            return
+        }
+        val loans = runCatching {
+            app.container.repository.cachedActiveLoans()
+        }.getOrNull() ?: return
+        val identity = runCatching {
+            app.container.repository.currentCacheIdentity()
+        }.getOrNull()
+        schedule(context, loans, identity)
+    }
+
+    internal fun markNotified(context: Context, key: String?) {
+        if (key.isNullOrBlank()) return
+        val notified = notifiedKeys(context)
+        notified += key
+        prefs(context).edit().putStringSet(KEY_NOTIFIED, notified).apply()
+    }
+
+    private fun pendingIntent(
+        context: Context,
+        loanId: Long,
+        slot: Int,
+        identity: String?,
+    ): PendingIntent = pendingIntent(context, loanId, slot, identity, null, null)
 
     private fun pendingIntent(
         context: Context,
         loan: LoanDto,
         slot: Int,
+        identity: String?,
+        key: String,
+    ): PendingIntent = pendingIntent(context, loan.id, slot, identity, key, loan)
+
+    private fun pendingIntent(
+        context: Context,
+        loanId: Long,
+        slot: Int,
+        identity: String?,
+        key: String?,
+        loan: LoanDto?,
     ): PendingIntent {
         val intent = Intent(context, LoanReminderReceiver::class.java).apply {
-            putExtra(EXTRA_LOAN_ID, loan.id)
-            putExtra(EXTRA_ITEM_ID, loan.itemId)
-            putExtra(EXTRA_TITLE, loan.itemTitle)
-            putExtra(EXTRA_BORROWER, loan.borrower)
-            putExtra(EXTRA_DUE, loan.dueAt)
+            // Distinct data URI per loan+slot+identity: PendingIntent
+            // identity ignores extras, and (loanId * 2 + slot) as a
+            // request code alone collides for large ids.
+            data = Uri.parse(
+                "agentic://loan-reminder/${identity ?: "none"}/$loanId/$slot"
+            )
+            putExtra(EXTRA_LOAN_ID, loanId)
+            putExtra(EXTRA_SLOT, slot)
+            putExtra(EXTRA_IDENTITY, identity)
+            putExtra(EXTRA_KEY, key)
+            if (loan != null) {
+                putExtra(EXTRA_ITEM_ID, loan.itemId)
+                putExtra(EXTRA_TITLE, loan.itemTitle)
+                putExtra(EXTRA_BORROWER, loan.borrower)
+                putExtra(EXTRA_DUE, loan.dueAt)
+            }
         }
-        // Request code per loan+slot; loan ids are server-unique.
-        val requestCode = (loan.id * 2 + slot).toInt()
         return PendingIntent.getBroadcast(
-            context, requestCode, intent,
+            context, (loanId * 2 + slot).hashCode(), intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
@@ -134,10 +285,11 @@ object LoanReminders {
     internal fun post(
         context: Context,
         loanId: Long,
+        slot: Int,
         title: String,
         borrower: String,
         dueAt: String?,
-    ) {
+    ): Boolean {
         // Explicit check (not just hasPermission) so lint can see
         // the POST_NOTIFICATIONS guard on notify() below.
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -145,16 +297,17 @@ object LoanReminders {
                 context, Manifest.permission.POST_NOTIFICATIONS,
             ) != PackageManager.PERMISSION_GRANTED
         ) {
-            return
+            return false
         }
         ensureChannel(context)
         val loan = LoanDto(
             id = loanId, itemId = 0, borrower = borrower, dueAt = dueAt,
         )
         val open = PendingIntent.getActivity(
-            context, loanId.toInt(),
+            context, loanId.hashCode(),
             Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+                data = Uri.parse("agentic://loan/$loanId")
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -167,39 +320,117 @@ object LoanReminders {
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()
-        runCatching {
+        return runCatching {
             NotificationManagerCompat.from(context)
-                .notify(loanId.toInt(), notification)
-        }
+                .notify("loan:$loanId:$slot".hashCode(), notification)
+            true
+        }.getOrDefault(false)
+    }
+
+    internal object Extras {
+        const val LOAN_ID = EXTRA_LOAN_ID
+        const val ITEM_ID = EXTRA_ITEM_ID
+        const val TITLE = EXTRA_TITLE
+        const val BORROWER = EXTRA_BORROWER
+        const val DUE = EXTRA_DUE
+        const val SLOT = EXTRA_SLOT
+        const val IDENTITY = EXTRA_IDENTITY
+        const val KEY = EXTRA_KEY
     }
 }
 
 class LoanReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val loanId = intent.getLongExtra("loan_id", -1L)
-        val itemId = intent.getLongExtra("item_id", -1L)
-        val title = intent.getStringExtra("title") ?: ""
-        val borrower = intent.getStringExtra("borrower") ?: ""
-        val due = intent.getStringExtra("due")
+        val loanId = intent.getLongExtra(LoanReminders.Extras.LOAN_ID, -1L)
+        val itemId = intent.getLongExtra(LoanReminders.Extras.ITEM_ID, -1L)
+        val title = intent.getStringExtra(LoanReminders.Extras.TITLE) ?: ""
+        val borrower = intent.getStringExtra(LoanReminders.Extras.BORROWER) ?: ""
+        val due = intent.getStringExtra(LoanReminders.Extras.DUE)
+        val slot = intent.getIntExtra(LoanReminders.Extras.SLOT, 0)
+        val identity = intent.getStringExtra(LoanReminders.Extras.IDENTITY)
+        val key = intent.getStringExtra(LoanReminders.Extras.KEY)
         if (loanId < 0) return
-        // Suppress if the cache says this loan is no longer active
-        // (returned since scheduling). If the cache cannot answer,
-        // still post: a possibly-stale reminder beats a missed one,
-        // and the text names the borrower/due date to check.
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val app = context.applicationContext as? InventoryApplication
+                // Turned off since scheduling: never post, and drop
+                // the remaining alarms for good measure.
+                val enabled = app?.let {
+                    runCatching {
+                        it.container.settingsRepository
+                            .loanRemindersEnabled.first()
+                    }.getOrNull()
+                }
+                if (enabled == false) {
+                    LoanReminders.cancelAll(context)
+                    return@launch
+                }
+                // Scheduled under a different server than the one now
+                // configured: that library's loans are not this
+                // server's to remind about.
+                val currentIdentity = app?.let {
+                    runCatching {
+                        it.container.repository.currentCacheIdentity()
+                    }.getOrNull()
+                }
+                if (identity != null && currentIdentity != null &&
+                    identity != currentIdentity
+                ) {
+                    return@launch
+                }
+                // Suppress if the cache says this loan is no longer
+                // active (returned since scheduling). If the cache
+                // cannot answer, still post: a possibly-stale
+                // reminder beats a missed one, and the text names
+                // the borrower/due date to check.
                 val stillOut = app?.let {
                     runCatching {
-                        it.container.repository.items.first()
-                            .firstOrNull { item -> item.id == itemId }
-                            ?.activeLoan?.id == loanId
+                        it.container.repository
+                            .cachedLoanStillOut(loanId, itemId)
                     }.getOrNull()
                 }
                 if (stillOut != false) {
-                    LoanReminders.post(context, loanId, title, borrower, due)
+                    if (LoanReminders.post(
+                            context, loanId, slot, title, borrower, due,
+                        )
+                    ) {
+                        LoanReminders.markNotified(context, key)
+                    }
                 }
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+}
+
+/**
+ * Alarms do not survive reboot or app update, and a timezone change
+ * moves what 09:00 local means: reschedule from the cache on each.
+ * These are protected system broadcasts (only Android can send
+ * them).
+ */
+class LoanReminderBootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                // Sync first if configured, so loans lent/returned
+                // on another device since the cache was filled are
+                // reflected; scheduleFromCache falls back to the
+                // cache if the sync cannot run.
+                val app = context.applicationContext as? InventoryApplication
+                if (app != null) {
+                    runCatching {
+                        if (app.container.settingsRepository.current()
+                                .isConfigured
+                        ) {
+                            app.container.repository.sync()
+                        }
+                    }
+                }
+                LoanReminders.scheduleFromCache(context)
             } finally {
                 pending.finish()
             }

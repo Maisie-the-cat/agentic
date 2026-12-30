@@ -8,6 +8,8 @@ import com.agentic.inventory.wear.data.WearApiException
 import com.agentic.inventory.wear.data.WearJson
 import com.agentic.inventory.wear.data.WearTokenCrypto
 import com.agentic.inventory.wear.data.normaliseWearBaseUrl
+import com.agentic.inventory.wear.data.WearSettings
+import org.junit.Assert.assertFalse
 import java.io.ByteArrayInputStream
 import java.time.LocalDate
 import javax.crypto.KeyGenerator
@@ -200,6 +202,46 @@ class WearLogicTest {
         val empty = snapshotFrom(StatsDto(totalItems = 5), emptyList(), today, 0)
         assertEquals("Nothing out", empty.complicationShortText())
         assertTrue(empty.complicationLongText(today).contains("nothing on loan"))
+    }
+
+    @Test
+    fun `phone settings must be fresh and not a replay`() {
+        val now = 1_000_000_000L
+        assertTrue(isFreshPhoneSettings(now - 60_000, now, 0))
+        // Stale send (e.g. leftover DataItem) is rejected.
+        assertFalse(isFreshPhoneSettings(now - 16 * 60_000, now, 0))
+        // Replay of an already-applied send is rejected.
+        assertFalse(isFreshPhoneSettings(now - 60_000, now, now - 60_000))
+        assertFalse(isFreshPhoneSettings(now - 120_000, now, now - 60_000))
+        // Small clock skew is tolerated; far-future is not.
+        assertTrue(isFreshPhoneSettings(now + 60_000, now, 0))
+        assertFalse(isFreshPhoneSettings(now + 60 * 60_000, now, 0))
+        assertFalse(isFreshPhoneSettings(0, now, 0))
+    }
+
+    @Test
+    fun `only transient wear errors are retryable`() {
+        assertTrue(isRetryableWearError(null, isNetworkFailure = true))
+        assertTrue(isRetryableWearError(429, isNetworkFailure = false))
+        assertTrue(isRetryableWearError(500, isNetworkFailure = false))
+        assertTrue(isRetryableWearError(503, isNetworkFailure = false))
+        assertFalse(isRetryableWearError(401, isNetworkFailure = false))
+        assertFalse(isRetryableWearError(403, isNetworkFailure = false))
+        assertFalse(isRetryableWearError(404, isNetworkFailure = false))
+        assertFalse(isRetryableWearError(302, isNetworkFailure = false))
+        assertFalse(isRetryableWearError(null, isNetworkFailure = false))
+    }
+
+    @Test
+    fun `wear identity changes with server or token`() {
+        val a = WearSettings("http://192.168.1.10:8471", "token-a")
+        val same = WearSettings("192.168.1.10", "token-a")
+        val otherToken = WearSettings("http://192.168.1.10:8471", "token-b")
+        val otherServer = WearSettings("http://192.168.1.11:8471", "token-a")
+        assertEquals(a.identityHash(), same.identityHash())
+        assertTrue(a.identityHash() != otherToken.identityHash())
+        assertTrue(a.identityHash() != otherServer.identityHash())
+        assertNull(WearSettings("", "").identityHash())
     }
 
     @Test

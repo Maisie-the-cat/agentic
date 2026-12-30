@@ -545,15 +545,49 @@ private fun ImportSection(viewModel: SettingsViewModel, busy: Boolean) {
         traktClientId = traktClient, traktUsername = traktUser,
     )
 
+    val csvScope = rememberCoroutineScope()
     fun readCsv(uri: Uri?, goodreads: Boolean) {
         if (uri == null) return
-        val text = runCatching {
-            context.contentResolver.openInputStream(uri)?.use {
-                it.readBytes().toString(Charsets.UTF_8)
+        // Bounded read off the UI thread: the picked file is
+        // user/third-party data of arbitrary size, and readBytes()
+        // on the main thread both froze the UI and could OOM.
+        csvScope.launch {
+            val limit =
+                com.agentic.inventory.data.importers.ImportParsers.MAX_CSV_CHARS
+            val result = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(64 * 1024)
+                        var total = 0
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            require(total <= limit) {
+                                "That CSV is over the " +
+                                    "${limit / (1024 * 1024)} MiB import " +
+                                    "limit. Split it and import in parts."
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    }
+                }
             }
-        }.getOrNull()
-        if (text.isNullOrBlank()) return
-        viewModel.importCsv(text, goodreads)
+            result.onSuccess { text ->
+                if (text.isNullOrBlank()) {
+                    viewModel.reportError("That CSV file was empty.")
+                } else {
+                    viewModel.importCsv(text, goodreads)
+                }
+            }.onFailure { t ->
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                viewModel.reportError(
+                    t.message ?: "Couldn't read that CSV file."
+                )
+            }
+        }
     }
     val goodreadsPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
