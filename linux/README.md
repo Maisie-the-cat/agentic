@@ -37,10 +37,11 @@ No offline cache and no mDNS discovery yet (type the address, e.g.
 
 ## Install on a Raspberry Pi 5
 
-From the CI artifact or a release `.deb` (arm64):
+From the CI artifact or a release `.deb` (arm64; releases after
+v0.1.0 include `agentic-v<version>-linux-arm64.deb`):
 
 ```sh
-sudo apt install ./agentic-linux_0.1.0_arm64.deb
+sudo apt install ./agentic-v0.2.0-linux-arm64.deb
 agentic-linux        # or launch "agentic" from the desktop menu
 ```
 

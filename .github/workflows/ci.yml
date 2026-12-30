@@ -38,6 +38,7 @@ jobs:
       android: ${{ steps.filter.outputs.android }}
       macapp: ${{ steps.filter.outputs.macapp }}
       linux: ${{ steps.filter.outputs.linux }}
+      docs: ${{ steps.filter.outputs.docs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,20 +56,28 @@ jobs:
             echo "android=true" >> "$GITHUB_OUTPUT"
             echo "macapp=true" >> "$GITHUB_OUTPUT"
             echo "linux=true" >> "$GITHUB_OUTPUT"
+            echo "docs=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
           echo "Changed files:"; echo "$files"
-          server=false; macos=false; android=false; macapp=false; linux=false
+          server=false; macos=false; android=false; macapp=false; linux=false; docs=false
           while IFS= read -r f; do
             case "$f" in
-              server/*) server=true; macos=true ;;
+              # Server changes are API-contract changes: every client
+              # must still compile/test against them, not just the server.
+              server/*) server=true; macos=true; android=true; macapp=true; linux=true ;;
               android/*) android=true ;;
               macos/*) macapp=true ;;
               linux/*) linux=true ;;
               Formula/*) macos=true ;;
-              .github/workflows/ci.yml|.github/workflows/release.yml|.github/actions/*) server=true; macos=true; android=true; macapp=true; linux=true ;;
+              # Icon master/generator feed every client's resources.
+              assets/*|tools/*) server=true; android=true; macapp=true; linux=true; docs=true ;;
+              docs/*|*.md|LICENSE) docs=true ;;
+              .github/workflows/ci.yml|.github/workflows/release.yml|.github/actions/*) server=true; macos=true; android=true; macapp=true; linux=true; docs=true ;;
+              .github/workflows/codeql.yml) server=true; android=true ;;
               .github/go-tools/*) server=true ;;
+              .github/dependabot.yml) docs=true ;;
             esac
           done < <(printf '%s\n' "$files")
           echo "server=$server" >> "$GITHUB_OUTPUT"
@@ -76,6 +85,7 @@ jobs:
           echo "android=$android" >> "$GITHUB_OUTPUT"
           echo "macapp=$macapp" >> "$GITHUB_OUTPUT"
           echo "linux=$linux" >> "$GITHUB_OUTPUT"
+          echo "docs=$docs" >> "$GITHUB_OUTPUT"
 
   server:
     name: Server (Go)
@@ -446,3 +456,16 @@ jobs:
             android/wear/build/outputs/androidTest-results/
           if-no-files-found: ignore
           retention-days: 7
+
+  docs:
+    name: Docs links
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Relative Markdown links resolve
+        run: python3 tools/check_docs.py

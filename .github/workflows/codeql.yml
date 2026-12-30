@@ -3,6 +3,7 @@ name: CodeQL
 on:
   push:
     branches: [main]
+    tags: ["v*.*.*"]
     # Docs-only changes cannot change analysis results; the weekly
     # schedule below still runs unfiltered.
     paths-ignore: ["docs/**", "README.md", "LICENSE"]
