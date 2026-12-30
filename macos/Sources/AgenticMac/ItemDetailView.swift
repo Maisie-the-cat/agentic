@@ -16,6 +16,7 @@ struct ItemDetailView: View {
     @State private var showingPhotoImporter = false
     @State private var selectedPhotoID: Int64?
     @State private var photoToDelete: Int64?
+    @State private var loadGeneration = 0
 
     var body: some View {
         Group {
@@ -204,7 +205,9 @@ struct ItemDetailView: View {
 
     private func photoGallery(_ item: Item) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
+            // Lazy: only visible thumbnails fetch, instead of all
+            // (up to 100) photos at once.
+            LazyHStack(spacing: 10) {
                 ForEach(item.photoIDs, id: \.self) { photoID in
                     PhotoImage(photoID: photoID)
                         .frame(width: 84, height: 84)
@@ -291,12 +294,17 @@ struct ItemDetailView: View {
 
     private func load() async {
         guard let client = state.client else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
-        defer { isLoading = false }
+        defer { if generation == loadGeneration { isLoading = false } }
         _ = await perform($errorMessage) {
-            item = try await client.item(id: itemID)
-            if let item, selectedPhotoID == nil || !item.photoIDs.contains(selectedPhotoID ?? -1) {
-                selectedPhotoID = item.photoIDs.first
+            let fetched = try await client.item(id: itemID)
+            guard generation == loadGeneration else { return }
+            item = fetched
+            if selectedPhotoID == nil
+                || !fetched.photoIDs.contains(selectedPhotoID ?? -1) {
+                selectedPhotoID = fetched.photoIDs.first
             }
         }
     }
@@ -336,27 +344,67 @@ struct ItemDetailView: View {
         guard let client = state.client else { return }
         switch result {
         case .failure(let error):
-            errorMessage = error.localizedDescription
+            if !APIError.isCancellation(error) {
+                errorMessage = error.localizedDescription
+            }
         case .success(let urls):
+            // Server cap is 100 photos per item; refuse an oversized
+            // batch up front instead of uploading some and then
+            // failing part-way without saying which.
+            let existingCount = item?.photoIDs.count ?? 0
+            let remaining = max(0, 100 - existingCount)
+            guard urls.count <= remaining else {
+                errorMessage = "This item already has \(existingCount) photos and can "
+                    + "hold at most 100, so only \(remaining) more can be added. "
+                    + "Nothing was uploaded."
+                return
+            }
+            var uploaded = 0
+            var failure: String?
             for url in urls {
+                if Task.isCancelled { break }
                 let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                // Stop accessing at the end of this iteration, not
+                // at function exit (a `defer` here would hold every
+                // file open until the whole batch finished).
                 do {
+                    // Check size before reading the file into memory;
+                    // uploadPhoto re-checks the actual byte count.
+                    let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?
+                        .fileSize ?? 0
+                    guard size > 0, size <= APILimits.photoBytes else {
+                        failure = "\(url.lastPathComponent) is larger than the "
+                            + "10 MiB photo limit."
+                        if accessed { url.stopAccessingSecurityScopedResource() }
+                        break
+                    }
                     let data = try Data(contentsOf: url)
                     let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
                         ?? "application/octet-stream"
                     _ = try await client.uploadPhoto(itemID: itemID, data: data,
                                                      filename: url.lastPathComponent,
                                                      mimeType: mime)
-                } catch let error as APIError {
-                    errorMessage = error.userMessage
-                    break
+                    uploaded += 1
                 } catch {
-                    errorMessage = error.localizedDescription
+                    if !APIError.isCancellation(error) {
+                        failure = (error as? APIError)?.userMessage
+                            ?? error.localizedDescription
+                    }
+                    if accessed { url.stopAccessingSecurityScopedResource() }
                     break
                 }
+                if accessed { url.stopAccessingSecurityScopedResource() }
             }
-            state.markDataChanged()
+            if let failure {
+                errorMessage = uploaded > 0
+                    ? "Imported \(uploaded) of \(urls.count) photos, then stopped: \(failure)"
+                    : failure
+            } else if uploaded > 0 {
+                errorMessage = nil
+            }
+            if uploaded > 0 {
+                state.markDataChanged()
+            }
         }
     }
 }
@@ -368,7 +416,7 @@ struct FlowTags: View {
         // are short, so this reads as a chip cloud.
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), alignment: .leading)],
                   alignment: .leading, spacing: 6) {
-            ForEach(tags, id: \.self) { tag in
+            ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
                 Text(tag)
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
@@ -387,7 +435,10 @@ struct LoanSheet: View {
 
     @State private var borrower = ""
     @State private var hasDueDate = false
-    @State private var dueDate = Date().addingTimeInterval(14 * 24 * 3600)
+    // Calendar days, not 14*24h: across a DST change the latter
+    // lands at 23:00/01:00 and can shift the displayed day.
+    @State private var dueDate = Calendar.current.date(
+        byAdding: .day, value: 14, to: Date()) ?? Date()
     @State private var notes = ""
     @State private var errorMessage: String?
     @State private var isSaving = false

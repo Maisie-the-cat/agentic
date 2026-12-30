@@ -42,7 +42,8 @@ modern file importer/exporter).
   Category deletion (and location force-delete) is admin-only,
   matching the server.
 - **Loans** — lend from an item, see what's out / overdue / returned,
-  mark returned.
+  mark returned. Long loan histories page in explicitly (500 at a
+  time) rather than truncating silently.
 - **Import** — the library importers (Steam, Goodreads, Discogs,
   Trakt, generic CSV) currently live in the **Android app**
   (Settings → Import) against the same server; anything imported
@@ -65,6 +66,13 @@ Keyboard: ⌘1–⌘5 switch sections, ⌘N new item, ⌘R refresh.
   permits the LAN HTTP server while still blocking arbitrary internet
   HTTP. A server on a public hostname over plain HTTP will be refused
   by ATS — put it behind HTTPS if you need that.
+- Server responses are size-capped while streaming (32 MiB JSON,
+  10 MiB per photo matching the server cap, 128 MiB export), redirects
+  are only followed within the connected origin so the token cannot
+  be redirected to another host, and decoded lists are de-duplicated
+  and count-checked — a malformed server gets an error message, not
+  unbounded memory use or a crash. Photos are downsampled to display
+  size and held in a bounded in-memory cache.
 - The app is not sandboxed. Local builds are ad-hoc signed; there is
   no Developer ID / notarisation yet, so Gatekeeper will warn when
   the `.app` is copied to another Mac (right-click → Open, or build

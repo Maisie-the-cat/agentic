@@ -7,6 +7,7 @@ struct DashboardView: View {
     @State private var stats: Stats?
     @State private var errorMessage: String?
     @State private var isLoading = false
+    @State private var loadGeneration = 0
 
     var body: some View {
         ScrollView {
@@ -49,13 +50,18 @@ struct DashboardView: View {
     }
 
     private func load() async {
-        guard let client = state.client else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
-        defer { isLoading = false }
+        defer { if generation == loadGeneration { isLoading = false } }
         _ = await perform($errorMessage) {
-            stats = try await client.stats()
+            let fetched = try await state.stats()
+            // A slower earlier load must not overwrite a newer one.
+            if generation == loadGeneration { stats = fetched }
         }
-        await state.refreshBackupStatus()
+        if generation == loadGeneration {
+            await state.refreshBackupStatus()
+        }
     }
 
     private func cards(_ stats: Stats) -> some View {
@@ -112,7 +118,12 @@ struct DashboardView: View {
         HStack(alignment: .top, spacing: 16) {
             if !stats.byCategory.isEmpty {
                 chartCard(title: "Items by category") {
-                    Chart(stats.byCategory, id: \.name) { bucket in
+                    // Capped: a server with thousands of categories
+                    // must not produce a kilometre-tall chart, and
+                    // identity is by position (names can repeat in
+                    // malformed data).
+                    Chart(Array(stats.byCategory.prefix(30).enumerated()),
+                          id: \.offset) { _, bucket in
                         BarMark(
                             x: .value("Items", bucket.count),
                             y: .value("Category", bucket.name)
@@ -123,19 +134,25 @@ struct DashboardView: View {
                         }
                     }
                     .chartXAxis(.hidden)
-                    .frame(height: max(90, CGFloat(stats.byCategory.count) * 30))
+                    .frame(height: max(90, CGFloat(min(stats.byCategory.count, 30)) * 30))
+                    if stats.byCategory.count > 30 {
+                        Text("Showing the first 30 of \(stats.byCategory.count) categories.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             if !stats.addedByMonth.isEmpty {
                 chartCard(title: "Added by month") {
-                    Chart(Array(stats.addedByMonth.suffix(12)), id: \.name) { bucket in
+                    Chart(Array(stats.addedByMonth.suffix(12).enumerated()),
+                          id: \.offset) { _, bucket in
                         BarMark(
                             x: .value("Month", bucket.name),
                             y: .value("Added", bucket.count)
                         )
                         .foregroundStyle(.teal.gradient)
                     }
-                    .frame(height: max(90, CGFloat(min(stats.byCategory.count, 6)) * 30))
+                    .frame(height: 180)
                 }
             }
         }
@@ -171,7 +188,7 @@ struct DashboardView: View {
         if !buckets.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text(title).font(.headline)
-                ForEach(buckets, id: \.name) { bucket in
+                ForEach(Array(buckets.prefix(50).enumerated()), id: \.offset) { _, bucket in
                     HStack {
                         Text(bucket.name.isEmpty ? "—" : bucket.name)
                             .lineLimit(1)
@@ -186,6 +203,11 @@ struct DashboardView: View {
                             .monospacedDigit()
                     }
                     .font(.callout)
+                }
+                if buckets.count > 50 {
+                    Text("…and \(buckets.count - 50) more")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(16)

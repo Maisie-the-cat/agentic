@@ -9,6 +9,7 @@ struct CategoriesView: View {
     @State private var editorTarget: CategoryEditorTarget?
     @State private var deleteTarget: ItemCategory?
     @State private var statsByCategory: [Int64: StatsBucket] = [:]
+    @State private var loadGeneration = 0
 
     private enum CategoryEditorTarget: Identifiable {
         case new
@@ -114,13 +115,19 @@ struct CategoriesView: View {
     }
 
     private func loadCounts() async {
-        guard let client = state.client,
-              let stats = try? await client.stats() else { return }
-        var map: [Int64: StatsBucket] = [:]
-        for bucket in stats.byCategory {
-            if let id = bucket.id { map[id] = bucket }
+        loadGeneration += 1
+        let generation = loadGeneration
+        // Shared/coalesced stats via AppState; failures surface
+        // instead of leaving stale counts looking current.
+        _ = await perform($errorMessage) {
+            let stats = try await state.stats()
+            guard generation == loadGeneration else { return }
+            var map: [Int64: StatsBucket] = [:]
+            for bucket in stats.byCategory {
+                if let id = bucket.id, map[id] == nil { map[id] = bucket }
+            }
+            statsByCategory = map
         }
-        statsByCategory = map
     }
 
     private func delete(_ category: ItemCategory, force: Bool) async {
@@ -223,6 +230,7 @@ struct LocationsView: View {
     @State private var editorTarget: LocationEditorTarget?
     @State private var deleteTarget: Location?
     @State private var statsByLocation: [Int64: StatsBucket] = [:]
+    @State private var loadGeneration = 0
 
     private enum LocationEditorTarget: Identifiable {
         case new
@@ -252,7 +260,7 @@ struct LocationsView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 20)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(locationPath(for: location, in: state.locations))
+                            Text(state.locationPath(id: location.id))
                                 .font(.body.weight(.medium))
                             if !location.notes.isEmpty {
                                 Text(location.notes)
@@ -328,13 +336,17 @@ struct LocationsView: View {
     }
 
     private func loadCounts() async {
-        guard let client = state.client,
-              let stats = try? await client.stats() else { return }
-        var map: [Int64: StatsBucket] = [:]
-        for bucket in stats.byLocation {
-            if let id = bucket.id { map[id] = bucket }
+        loadGeneration += 1
+        let generation = loadGeneration
+        _ = await perform($errorMessage) {
+            let stats = try await state.stats()
+            guard generation == loadGeneration else { return }
+            var map: [Int64: StatsBucket] = [:]
+            for bucket in stats.byLocation {
+                if let id = bucket.id, map[id] == nil { map[id] = bucket }
+            }
+            statsByLocation = map
         }
-        statsByLocation = map
     }
 
     private func delete(_ location: Location, force: Bool) async {
@@ -360,22 +372,10 @@ struct LocationEditorView: View {
     @State private var didLoad = false
 
     /// A location cannot be its own ancestor; the server rejects
-    /// cycles too, this just keeps the picker honest.
+    /// cycles too, this just keeps the picker honest. O(n) in
+    /// AgenticCore (children index + DFS).
     private var parentCandidates: [Location] {
-        guard let existing else { return state.locations }
-        var excluded: Set<Int64> = [existing.id]
-        var changed = true
-        while changed {
-            changed = false
-            for location in state.locations {
-                if let parent = location.parentID, excluded.contains(parent),
-                   !excluded.contains(location.id) {
-                    excluded.insert(location.id)
-                    changed = true
-                }
-            }
-        }
-        return state.locations.filter { !excluded.contains($0.id) }
+        locationParentCandidates(state.locations, excluding: existing?.id)
     }
 
     var body: some View {
@@ -388,7 +388,7 @@ struct LocationEditorView: View {
                 Picker("Inside", selection: $parentID) {
                     Text("Top level").tag(Int64?.none)
                     ForEach(parentCandidates) { location in
-                        Text(locationPath(for: location, in: state.locations))
+                        Text(state.locationPath(id: location.id))
                             .tag(Int64?.some(location.id))
                     }
                 }
