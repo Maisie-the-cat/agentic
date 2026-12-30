@@ -65,6 +65,7 @@ import com.agentic.inventory.data.api.guardedNetworkInterceptor
 import com.agentic.inventory.data.api.tagOrigin
 import com.agentic.inventory.data.api.ServerSettings
 import com.agentic.inventory.data.db.InventoryDatabase
+import com.agentic.inventory.data.db.MIGRATION_2_3
 import com.agentic.inventory.data.repository.InventoryRepository
 import com.agentic.inventory.data.repository.SettingsRepository
 import com.agentic.inventory.security.AppLockAuth
@@ -82,6 +83,7 @@ import com.agentic.inventory.ui.screens.ScanScreen
 import com.agentic.inventory.ui.screens.SettingsScreen
 import com.agentic.inventory.ui.screens.SetupScreen
 import com.agentic.inventory.ui.screens.StatsScreen
+import com.agentic.inventory.ui.screens.ToolsScreen
 import com.agentic.inventory.ui.theme.InventoryTheme
 import com.agentic.inventory.viewmodels.AppContainer
 import com.agentic.inventory.viewmodels.ItemViewModel
@@ -91,6 +93,7 @@ import com.agentic.inventory.viewmodels.ManageViewModel
 import com.agentic.inventory.viewmodels.ScanViewModel
 import com.agentic.inventory.viewmodels.SettingsViewModel
 import com.agentic.inventory.viewmodels.StatsViewModel
+import com.agentic.inventory.viewmodels.ToolsViewModel
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -116,6 +119,11 @@ class InventoryApplication : Application() {
         crashReporter.install()
         apiProvider = ApiProvider { settingsRepository.current() }
         val db = Room.databaseBuilder(this, InventoryDatabase::class.java, "inventory.db")
+            // Wishlist (v3) is device-local user data, not cache:
+            // migrate it properly. Destructive fallback remains only
+            // for unknown future jumps, where the cache tables are
+            // server truth anyway.
+            .addMigrations(MIGRATION_2_3)
             .fallbackToDestructiveMigration()
             .build()
         val repository = InventoryRepository(
@@ -137,6 +145,11 @@ class InventoryApplication : Application() {
                 }
             },
             runInTransaction = { block -> db.withTransaction { block() } },
+            wishlistDao = db.wishlist(),
+            storedSyncCursor = { owner -> settingsRepository.syncCursor(owner) },
+            storeSyncCursor = { owner, cursor ->
+                settingsRepository.setSyncCursor(owner, cursor)
+            },
         )
         container = AppContainer(
             settingsRepository = settingsRepository,
@@ -498,6 +511,7 @@ private object Routes {
     const val LIBRARY = "library"
     const val LOANS = "loans"
     const val STATS = "stats"
+    const val TOOLS = "tools"
     const val SETTINGS = "settings"
     const val SCAN = "scan"
     const val CATEGORIES = "categories"
@@ -543,7 +557,7 @@ private fun InventoryApp(
         if (settings.isConfigured) Routes.LIBRARY else Routes.SETUP
     }
     val showBottomBar = currentRoute in
-        setOf(Routes.LIBRARY, Routes.LOANS, Routes.STATS, Routes.SETTINGS)
+        setOf(Routes.LIBRARY, Routes.LOANS, Routes.TOOLS, Routes.STATS, Routes.SETTINGS)
     val coverPhotos by container.settingsRepository.coverPhotos
         .collectAsStateWithLifecycle(initialValue = emptyMap())
     val coverScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -565,6 +579,12 @@ private fun InventoryApp(
                         onClick = { navController.navigateTop(Routes.LOANS) },
                         icon = { Icon(AppIcons.Handshake, contentDescription = null) },
                         label = { Text("Loans") },
+                    )
+                    NavigationBarItem(
+                        selected = currentRoute == Routes.TOOLS,
+                        onClick = { navController.navigateTop(Routes.TOOLS) },
+                        icon = { Icon(AppIcons.MenuBook, contentDescription = null) },
+                        label = { Text("Wishlist") },
                     )
                     NavigationBarItem(
                         selected = currentRoute == Routes.STATS,
@@ -622,6 +642,17 @@ private fun InventoryApp(
                 )
                 LoansScreen(
                     viewModel = loansVm,
+                    settingsRepository = container.settingsRepository,
+                    onItemClick = { navController.navigate(Routes.item(it)) },
+                )
+            }
+            composable(Routes.TOOLS) { entry ->
+                val toolsVm: ToolsViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = container.factory { ToolsViewModel(it.repository) },
+                )
+                ToolsScreen(
+                    viewModel = toolsVm,
                     onItemClick = { navController.navigate(Routes.item(it)) },
                 )
             }

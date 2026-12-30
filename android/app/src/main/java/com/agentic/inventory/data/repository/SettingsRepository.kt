@@ -148,6 +148,10 @@ class SettingsRepository(private val context: Context) {
         val DISCOGS_USERNAME = stringPreferencesKey("discogs_username")
         val TRAKT_CLIENT_ID_ENCRYPTED = stringPreferencesKey("trakt_client_id_encrypted")
         val TRAKT_USERNAME = stringPreferencesKey("trakt_username")
+        /** Delta-sync cursor, stored as "<cacheOwner>|<cursor>". */
+        val SYNC_CURSOR = stringPreferencesKey("sync_cursor")
+        /** Opt-in loan reminder notifications; absent = off. */
+        val LOAN_REMINDERS = booleanPreferencesKey("loan_reminders_enabled")
     }
 
     /** Serialises read-modify-write sequences (migration, saveServer)
@@ -319,10 +323,42 @@ class SettingsRepository(private val context: Context) {
                 // sees stored != current and shows empty, never the
                 // previous server's library under the new server.
                 prefs.remove(Keys.CACHE_OWNER)
+                prefs.remove(Keys.SYNC_CURSOR)
             }
         }
         decryptCache = null
         return changed
+    }
+
+    /**
+     * Stored delta-sync cursor for [owner], or null if none or it
+     * belongs to a different server identity (a cursor from another
+     * server would silently skip changes).
+     */
+    suspend fun syncCursor(owner: String?): String? {
+        if (owner == null) return null
+        val raw = context.dataStore.data.first()[Keys.SYNC_CURSOR] ?: return null
+        val sep = raw.indexOf('|')
+        if (sep < 0 || raw.substring(0, sep) != owner) return null
+        return raw.substring(sep + 1).ifBlank { null }
+    }
+
+    suspend fun setSyncCursor(owner: String?, cursor: String?) {
+        context.dataStore.edit { prefs ->
+            if (owner == null || cursor.isNullOrBlank()) {
+                prefs.remove(Keys.SYNC_CURSOR)
+            } else {
+                prefs[Keys.SYNC_CURSOR] = "$owner|$cursor"
+            }
+        }
+    }
+
+    val loanRemindersEnabled: Flow<Boolean> =
+        context.dataStore.data.map { it[Keys.LOAN_REMINDERS] ?: false }
+            .distinctUntilChanged()
+
+    suspend fun setLoanRemindersEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs -> prefs[Keys.LOAN_REMINDERS] = enabled }
     }
 
     suspend fun clearCoverPhotos() {

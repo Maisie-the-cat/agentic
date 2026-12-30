@@ -27,26 +27,49 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.Manifest
+import android.os.Build
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.agentic.inventory.ui.components.EmptyState
 import com.agentic.inventory.ui.theme.Spacing
 import com.agentic.inventory.util.Format
 import com.agentic.inventory.viewmodels.LoansViewModel
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LoansScreen(
     viewModel: LoansViewModel,
+    settingsRepository: com.agentic.inventory.data.repository.SettingsRepository,
     onItemClick: (Long) -> Unit,
 ) {
+    val context = LocalContext.current
+    val remindersEnabled by settingsRepository.loanRemindersEnabled
+        .collectAsStateWithLifecycle(initialValue = false)
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var permissionDenied by remember { mutableStateOf(false) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        permissionDenied = !granted
+        scope.launch {
+            settingsRepository.setLoanRemindersEnabled(granted)
+        }
+    }
     val loans by viewModel.loans.collectAsStateWithLifecycle()
     val items by viewModel.items.collectAsStateWithLifecycle()
     val loading by viewModel.loading.collectAsStateWithLifecycle()
@@ -55,6 +78,13 @@ fun LoansScreen(
     val titles = remember(items) { items.associate { it.id to it.title } }
 
     LaunchedEffect(Unit) { viewModel.refresh() }
+    // Keep reminder alarms in step with the loaded loans.
+    LaunchedEffect(loans, remindersEnabled) {
+        if (remindersEnabled) {
+            com.agentic.inventory.reminders.LoanReminders
+                .schedule(context, loans)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -74,6 +104,72 @@ fun LoansScreen(
             modifier = Modifier.fillMaxSize().padding(padding),
         ) {
             Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Due-date reminders",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Text(
+                            if (permissionDenied) {
+                                "Notification permission denied — due " +
+                                    "dates still show here."
+                            } else {
+                                "Notify 3 days before and on the due date."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = remindersEnabled,
+                        onCheckedChange = { enabled ->
+                            if (enabled && Build.VERSION.SDK_INT >= 33 &&
+                                !com.agentic.inventory.reminders
+                                    .LoanReminders.hasPermission(context)
+                            ) {
+                                permissionLauncher.launch(
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                )
+                            } else {
+                                permissionDenied = false
+                                scope.launch {
+                                    settingsRepository
+                                        .setLoanRemindersEnabled(enabled)
+                                }
+                                if (!enabled) {
+                                    loans.forEach { loan ->
+                                        com.agentic.inventory.reminders
+                                            .LoanReminders.cancel(context, loan)
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+                val needing = remember(loans) {
+                    com.agentic.inventory.util.LoanDue.needingReminder(loans)
+                }
+                if (needing.isNotEmpty()) {
+                    Text(
+                        "${needing.size} loan(s) overdue or due soon: " +
+                            needing.joinToString(", ") { loan ->
+                                (loan.itemTitle.ifBlank { "Item" }) +
+                                    " (" +
+                                    com.agentic.inventory.util.LoanDue
+                                        .describe(loan) + ")"
+                            },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(
+                            horizontal = Spacing.lg, vertical = Spacing.sm,
+                        ),
+                    )
+                }
                 if (error != null) {
                     Text(
                         "Couldn't load loans: ${error!!}",
@@ -134,7 +230,8 @@ fun LoansScreen(
                                     val dates = listOfNotNull(
                                         Format.date(loan.loanedAt)?.let { "Since $it" },
                                         Format.date(loan.dueAt)?.let {
-                                            if (overdue) "Overdue — due $it" else "Due $it"
+                                            com.agentic.inventory.util.LoanDue
+                                                .describe(loan) + " ($it)"
                                         },
                                     ).joinToString(" · ")
                                     if (dates.isNotEmpty()) {

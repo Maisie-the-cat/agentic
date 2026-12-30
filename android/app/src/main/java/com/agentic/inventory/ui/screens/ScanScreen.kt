@@ -10,7 +10,11 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,7 +30,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -88,6 +98,8 @@ fun ScanScreen(
     }
     var manualCode by rememberSaveable { mutableStateOf("") }
     var status by rememberSaveable { mutableStateOf<String?>(null) }
+    var batchMode by rememberSaveable { mutableStateOf(false) }
+    val batchEntries by viewModel.batch.entries.collectAsStateWithLifecycle()
     val handled = remember { AtomicBoolean(false) }
     val activeNow by rememberUpdatedState(active)
 
@@ -105,6 +117,13 @@ fun ScanScreen(
         if (!activeNow) return
         val code = Barcode.normaliseForFormat(raw, format)
         if (code.isEmpty() || code.length > 100) return
+        if (batchMode) {
+            // Batch: accumulate and check in the background; the
+            // camera stays live for the next item on the shelf.
+            viewModel.lookupBatch(code, format)
+            status = "Batch: ${batchEntries.size + 1} code(s) — keep scanning."
+            return
+        }
         if (!handled.compareAndSet(false, true)) return
         status = "Found $code — checking your library…"
         viewModel.lookup(code, format) { result ->
@@ -152,8 +171,32 @@ fun ScanScreen(
             Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = Spacing.lg)
         ) {
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                SegmentedButton(
+                    selected = !batchMode,
+                    onClick = { batchMode = false },
+                    shape = SegmentedButtonDefaults.itemShape(0, 2),
+                ) { Text("Single") }
+                SegmentedButton(
+                    selected = batchMode,
+                    onClick = { batchMode = true },
+                    shape = SegmentedButtonDefaults.itemShape(1, 2),
+                ) { Text("Batch") }
+            }
+            Spacer(Modifier.height(Spacing.md))
+            if (batchMode) {
+                Text(
+                    "Scan a shelf in one pass. Each code is checked " +
+                        "against your library; nothing is added until " +
+                        "you tap a new code.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(Spacing.md))
+            }
             if (!active) {
                 Text(
                     "Camera paused while the app is locked.",
@@ -195,6 +238,77 @@ fun ScanScreen(
                 Text(status!!, style = MaterialTheme.typography.bodyLarge)
             }
 
+            if (batchMode && batchEntries.isNotEmpty()) {
+                Spacer(Modifier.height(Spacing.lg))
+                val found = batchEntries.count { it.existing != null }
+                val newCodes = batchEntries.count {
+                    it.checked && it.existing == null && it.error == null
+                }
+                val errors = batchEntries.count { it.error != null }
+                Row(Modifier.fillMaxWidth()) {
+                    Text(
+                        "${batchEntries.size} scanned · $found in library · " +
+                            "$newCodes new" +
+                            if (errors > 0) " · $errors couldn't be checked" else "",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { viewModel.batch.clear() }) {
+                        Text("Clear")
+                    }
+                }
+                batchEntries.forEach { entry ->
+                    Card(
+                        onClick = {
+                            val existing = entry.existing
+                            if (existing != null) {
+                                onExistingItem(existing.id)
+                            } else if (entry.checked && entry.error == null) {
+                                onNewItemWithCode(entry.code)
+                            }
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surface
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(vertical = Spacing.xs),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(Spacing.md),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    entry.existing?.title ?: entry.code,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                )
+                                Text(
+                                    when {
+                                        entry.error != null ->
+                                            "Couldn't check: ${entry.error}"
+                                        !entry.checked -> "Checking…"
+                                        entry.existing != null ->
+                                            "In library · ${entry.code}"
+                                        else -> "New — tap to add · ${entry.code}"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (entry.error != null) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme
+                                            .onSurfaceVariant
+                                    },
+                                )
+                            }
+                            TextButton(
+                                onClick = { viewModel.batch.remove(entry.code) }
+                            ) { Text("Remove") }
+                        }
+                    }
+                }
+            }
+
             Spacer(Modifier.height(Spacing.xl))
             Text("Or type it in", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Spacing.sm))
@@ -222,7 +336,7 @@ fun ScanScreen(
                 enabled = !busy && manualCode.isNotBlank(),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth().height(56.dp),
-            ) { Text("Look up this code") }
+) { Text(if (batchMode) "Add code to batch" else "Look up this code") }
         }
     }
 }
