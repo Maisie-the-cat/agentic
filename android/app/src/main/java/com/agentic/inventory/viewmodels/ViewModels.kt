@@ -332,7 +332,10 @@ class ItemViewModel(private val repo: InventoryRepository) : ViewModel() {
         name: String,
         mime: String,
         onDone: () -> Unit = {},
-    ) = run({ onDone() }) { repo.uploadPhoto(itemId, bytes, name, mime) }
+        onFailed: () -> Unit = {},
+    ) = run({ onDone() }, { onFailed() }) {
+        repo.uploadPhoto(itemId, bytes, name, mime)
+    }
 
     /** Surface a client-side error (e.g. unreadable photo) in the UI. */
     fun reportError(message: String) { _message.value = message }
@@ -354,6 +357,9 @@ class LoansViewModel(private val repo: InventoryRepository) : ViewModel() {
     val loading: StateFlow<Boolean> = _loading.asStateFlow()
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
+    private val _loaded = MutableStateFlow(false)
+    /** True only after a successful load; initial empty list is not truth. */
+    val loaded: StateFlow<Boolean> = _loaded.asStateFlow()
 
     /** Item titles from cache, for loans whose payload lacks item_title. */
     val items: StateFlow<List<ItemDto>> =
@@ -369,7 +375,7 @@ class LoansViewModel(private val repo: InventoryRepository) : ViewModel() {
             _loading.value = true
             try {
                 when (val r = repo.activeLoans()) {
-                    is Outcome.Ok -> { _loans.value = r.value; _error.value = null }
+                    is Outcome.Ok -> { _loans.value = r.value; _error.value = null; _loaded.value = true }
                     is Outcome.Err -> _error.value = r.message
                 }
             } catch (t: kotlinx.coroutines.CancellationException) {

@@ -509,6 +509,16 @@ class InventoryRepository(
         identity: String?,
     ): FetchedSync {
         var cursor = storedSyncCursor?.invoke(identity)
+        if (cursor != null && itemDao.allOnce().isEmpty() &&
+            categoryDao.allOnce().isEmpty() &&
+            locationDao.allOnce().isEmpty()
+        ) {
+            // Cache was wiped (e.g. destructive Room migration) but
+            // the cursor survived in settings: a delta applied to an
+            // empty cache would permanently miss everything older.
+            // A genuinely empty library just re-snapshots cheaply.
+            cursor = null
+        }
         val changes = mutableListOf<com.agentic.inventory.data.dto.SyncChangeDto>()
         try {
             var pages = 0
@@ -573,10 +583,38 @@ class InventoryRepository(
                 }
             }
         } catch (e: HttpException) {
+            if (e.code() == 400 && cursor != null && changes.isEmpty()) {
+                // Stored cursor no longer valid (server reset /
+                // pruned past it): drop it and take a snapshot once
+                // instead of wedging every future sync on the 400.
+                storeSyncCursor?.invoke(identity, null)
+                return fetchSyncSnapshot(api)
+            }
             if (e.code() !in setOf(404, 405, 501)) throw e
             // Older server without delta sync: full paged sync below.
         }
         return fetchFullSync(api)
+    }
+
+    /** Snapshot sync with no cursor (invalid-cursor recovery). */
+    private suspend fun fetchSyncSnapshot(api: InventoryApi): FetchedSync {
+        val page: SyncResponseDto = api.sync(since = null, limit = 500)
+        val snap = page.snapshot ?: throw IllegalStateException(
+            "The server sent a snapshot sync with no snapshot; " +
+                "keeping the previous copy."
+        )
+        if (snap.items.size > MAX_SYNC_ITEMS) {
+            throw IllegalStateException(
+                "The server returned an implausible item count; " +
+                    "keeping the previous copy."
+            )
+        }
+        return FetchedSync(
+            snapshotItems = snap.items,
+            snapshotCategories = snap.categories,
+            snapshotLocations = snap.locations,
+            nextCursor = page.nextCursor,
+        )
     }
 
     /** Original full sync: stable title-sorted paging, torn-copy safe. */
@@ -970,7 +1008,12 @@ class InventoryRepository(
         val identity = cacheIdentity?.invoke()
         val existing = itemDao.allOnce().map { it.toDto() }
         val seenTags = existing.flatMap { it.tags }.map { it.lowercase() }.toMutableSet()
-        val seenIsbn = existing.mapNotNull { it.isbn }.toMutableSet()
+        // Equivalent code forms dedupe too: ISBN-10 vs 13, UPC-A vs
+        // EAN-13, UPC-E expansion (same equivalence as duplicates).
+        val seenCodes = existing
+            .flatMap { listOfNotNull(it.isbn, it.barcode) }
+            .flatMap { Barcode.equivalentCodes(it) }
+            .toMutableSet()
         val categoryIds = categoryDao.allOnce()
             .associate { it.name.lowercase() to it.id }.toMutableMap()
         var created = 0
@@ -991,8 +1034,11 @@ class InventoryRepository(
                         "you want; already-imported items are skipped."
                 )
             }
+            val candidateCodes = listOfNotNull(
+                candidate.isbn, candidate.barcode,
+            ).flatMap { Barcode.equivalentCodes(it) }
             if (candidate.dedupeTag.lowercase() in seenTags ||
-                (candidate.isbn != null && candidate.isbn in seenIsbn)
+                candidateCodes.any { it in seenCodes }
             ) {
                 skipped++
                 continue
@@ -1022,7 +1068,7 @@ class InventoryRepository(
                 is Outcome.Ok -> {
                     created++
                     seenTags += candidate.dedupeTag.lowercase()
-                    candidate.isbn?.let { seenIsbn += it }
+                    seenCodes += candidateCodes
                     val cover = candidate.coverUrl?.let { importerHttp.downloadCover(it) }
                     // Re-encode before upload: strips EXIF/XMP/GIF
                     // comment metadata and applies orientation, the
@@ -1345,7 +1391,29 @@ class InventoryRepository(
             val fetched = call { api ->
                 val keeper = api.item(keeperId)
                 val dupes = dupeIds.map { api.item(it) }
-                keeper to dupes
+                // Returned-loan history cascades on delete too, and
+                // ItemDto only carries the active loan: check the
+                // full loan list for any loan on a duplicate.
+                val dupeIdSet = dupeIds.toSet()
+                var offset = 0
+                var historyTitle: String? = null
+                while (historyTitle == null) {
+                    val page = api.loans(limit = 1000, offset = offset)
+                    if (page.size > 1000) {
+                        throw IllegalStateException(
+                            "The server returned an implausible loan count."
+                        )
+                    }
+                    historyTitle = page.firstOrNull {
+                        it.itemId in dupeIdSet && it.returnedAt != null
+                    }?.let { loan ->
+                        dupes.firstOrNull { it.id == loan.itemId }?.title
+                            ?: loan.itemTitle
+                    }
+                    offset += page.size
+                    if (page.size < 1000) break
+                }
+                Triple(keeper, dupes, historyTitle)
             }
             when (fetched) {
                 is Outcome.Err -> Outcome.Err(
@@ -1359,8 +1427,13 @@ class InventoryRepository(
                     httpCode = fetched.httpCode,
                 )
                 is Outcome.Ok -> {
-                    val (keeper, dupes) = fetched.value
+                    val (keeper, dupes, historyTitle) = fetched.value
                     val blocker = Duplicates.mergeBlocker(keeper, dupes)
+                        ?: historyTitle?.let {
+                            "\u201c$it\u201d has returned-loan history " +
+                                "that would be deleted with it. Keep " +
+                                "that copy as the main record instead."
+                        }
                     if (blocker != null) {
                         // Refresh the cache rows we just read so the
                         // UI shows why (the photo/loan that blocks).

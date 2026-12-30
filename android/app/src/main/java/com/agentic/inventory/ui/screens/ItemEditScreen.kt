@@ -307,9 +307,13 @@ fun ItemEditScreen(
                 scope.launch {
                     readPhoto(context, Uri.parse(uriString))
                         .onSuccess { (bytes, name, mime) ->
-                            viewModel.uploadPhoto(saved.id, bytes, name, mime) {
-                                onSaved(saved.id)
-                            }
+                            viewModel.uploadPhoto(
+                                saved.id, bytes, name, mime,
+                                onDone = { onSaved(saved.id) },
+                                // Item is saved; staying on the create
+                                // form invites a duplicate on re-save.
+                                onFailed = { onSaved(saved.id) },
+                            )
                         }
                         .onFailure {
                             viewModel.reportError(
