@@ -125,3 +125,33 @@ fun formatMoney(cents: Long): String =
 /** "★ 4" style rating, or "" when unrated. */
 fun ratingLabel(rating: Int?): String =
     if (rating == null || rating <= 0) "" else "★ $rating"
+
+/**
+ * Phone-sent settings are accepted only when fresh and not a
+ * replay: sent within the last 15 minutes (small clock skew
+ * allowed), and newer than the last send this watch applied.
+ * A DataItem/message left over from an old send — possibly with a
+ * since-rotated token, or for a server the user has since changed
+ * on the watch by hand — must not silently overwrite current
+ * settings.
+ */
+fun isFreshPhoneSettings(
+    sentAtMillis: Long,
+    nowMillis: Long,
+    lastAppliedSentAtMillis: Long,
+): Boolean {
+    if (sentAtMillis <= 0L) return false
+    if (sentAtMillis <= lastAppliedSentAtMillis) return false
+    val age = nowMillis - sentAtMillis
+    return age in -5 * 60 * 1000L..15 * 60 * 1000L
+}
+
+/**
+ * Whether a failed fetch is worth WorkManager retrying. Network
+ * failures, 429 and 5xx may heal; auth/redirect/not-found/other
+ * 4xx and malformed responses will fail identically until the
+ * user changes something, so retrying them just burns watch
+ * battery (the periodic schedule still re-checks later).
+ */
+fun isRetryableWearError(httpCode: Int?, isNetworkFailure: Boolean): Boolean =
+    isNetworkFailure || httpCode == 429 || (httpCode != null && httpCode >= 500)

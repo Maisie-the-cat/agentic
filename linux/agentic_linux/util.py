@@ -1,97 +1,294 @@
-"""Pure formatting/parsing helpers (unit-tested, no GTK)."""
+"""Pure formatting/parsing helpers (unit-tested, no GTK).
+
+Every helper tolerates malformed server data (wrong JSON types,
+out-of-range numbers, junk dates) by returning a safe display value
+instead of raising: a hostile or buggy server must not crash the UI.
+Input parsers are the opposite — they raise ValueError with a
+user-facing message so the editor can keep the dialog open.
+"""
 from __future__ import annotations
 
+import math
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
+
+# Server caps (docs/API.md): price 0..100,000,000,000 cents,
+# rating 0..5, at most 50 tags of 1..100 chars.
+MAX_PRICE_CENTS = 100_000_000_000
+MAX_TAGS = 50
+MAX_TAG_CHARS = 100
+
+
+def _as_int(value):
+    """int for genuine ints (and integral floats), else None.
+
+    Booleans are not numbers here, and absurd magnitudes from a
+    malformed server are rejected rather than formatted."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if abs(value) <= 10**15 else None
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value) if abs(value) <= 10**15 else None
+    return None
 
 
 def format_money(cents):
+    cents = _as_int(cents)
     if cents is None:
         return ""
     sign = "-" if cents < 0 else ""
-    cents = abs(int(cents))
+    cents = abs(cents)
     return f"{sign}£{cents // 100:,}.{cents % 100:02d}"
 
 
+def format_money_input(cents):
+    """Exact editor text for a cents value (no float division, so
+    large prices round-trip precisely); '' when unset/malformed."""
+    cents = _as_int(cents)
+    if cents is None:
+        return ""
+    sign = "-" if cents < 0 else ""
+    cents = abs(cents)
+    return f"{sign}{cents // 100}.{cents % 100:02d}"
+
+
+_MONEY_RE = re.compile(
+    r"(?:£\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{0,2})?|(?:£\s*)?\.\d{1,2}")
+
+
 def parse_money(text):
-    """'12', '12.5', '£1,234.56' -> cents; '' -> None; junk raises."""
-    text = (text or "").strip().replace("£", "").replace(",", "")
+    """'12', '12.5', '£1,234.56', '.50' -> cents; '' -> None.
+
+    Rejects negatives, misplaced commas, junk and amounts over the
+    server cap instead of silently rounding or truncating."""
+    text = (text or "").strip() if isinstance(text, str) else ""
     if not text:
         return None
-    if not re.fullmatch(r"-?\d+(\.\d{1,2})?", text):
+    if not _MONEY_RE.fullmatch(text):
         raise ValueError("Price must be a number like 12.50")
-    negative = text.startswith("-")
-    pounds, _, pence = text.lstrip("-").partition(".")
-    value = int(pounds) * 100 + int((pence + "00")[:2])
-    return -value if negative else value
+    cleaned = text.replace("£", "").replace(",", "").strip()
+    pounds, _, pence = cleaned.partition(".")
+    value = int(pounds or "0") * 100 + int((pence + "00")[:2])
+    if value > MAX_PRICE_CENTS:
+        raise ValueError("Price is too large (maximum £1,000,000,000.00)")
+    return value
 
 
 def parse_tags(text):
     seen, out = set(), []
-    for part in (text or "").split(","):
+    for part in (text or "").split(",") if isinstance(text, str) else []:
         tag = part.strip()
         if tag and tag.lower() not in seen:
+            if len(tag) > MAX_TAG_CHARS:
+                raise ValueError(f"Tags can be at most {MAX_TAG_CHARS} characters")
             seen.add(tag.lower())
             out.append(tag)
+    if len(out) > MAX_TAGS:
+        raise ValueError(f"At most {MAX_TAGS} tags per item")
     return out
 
 
-def format_date(value):
-    """RFC3339/date string -> '30 Dec 2026'; passes junk through."""
-    if not value:
-        return ""
-    text = str(value)
+def _parse_datetime(value):
+    """Aware datetime for an RFC3339/date string, else None.
+
+    Date-only values parse as midnight UTC; callers that care about
+    end-of-day semantics handle that themselves."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return parsed.strftime("%d %b %Y")
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00")
+                                        .replace("z", "+00:00"))
     except ValueError:
-        return text[:10]
+        return None
+    if parsed.tzinfo is None:
+        # A bare date is a calendar day, not an instant; keep it as
+        # midnight UTC and let format_date special-case it. A naive
+        # datetime from the server is treated as UTC (server stores
+        # UTC timestamps).
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def is_date_only(value):
+    return isinstance(value, str) and re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}", value.strip()) is not None
+
+
+def format_date(value):
+    """RFC3339/date string -> '30 Dec 2026' in local time.
+
+    Date-only values are shown as that calendar day (no timezone
+    shift); datetimes are converted to local time so an evening UTC
+    timestamp does not show the wrong day. Junk returns ''."""
+    if is_date_only(value):
+        try:
+            return date.fromisoformat(value.strip()).strftime("%d %b %Y")
+        except ValueError:
+            return ""
+    parsed = _parse_datetime(value)
+    if parsed is None:
+        return ""
+    return parsed.astimezone().strftime("%d %b %Y")
+
+
+def normalise_date_input(text, field="Date"):
+    """Validate an editor date field; '' stays ''.
+
+    Accepts YYYY-MM-DD (returned as-is) or a full RFC3339 datetime
+    (kept, so editing an item whose purchase_date the server stored
+    as a timestamp does not force a rewrite). Anything else raises
+    ValueError so the dialog stays open with the input intact."""
+    text = text.strip() if isinstance(text, str) else ""
+    if not text:
+        return ""
+    if is_date_only(text):
+        try:
+            date.fromisoformat(text)
+        except ValueError:
+            raise ValueError(f"{field} must be a real date like 2026-01-31") from None
+        return text
+    if _parse_datetime(text) is not None and "T" in text:
+        return text
+    raise ValueError(f"{field} must be a date like 2026-01-31")
+
+
+def due_at_from_input(text):
+    """Lend-dialog due date -> RFC3339 string or None.
+
+    A date-only value means the end of that day in local time (not
+    23:59 UTC, which is already tomorrow in BST). A full datetime is
+    passed through after validation."""
+    text = text.strip() if isinstance(text, str) else ""
+    if not text:
+        return None
+    if is_date_only(text):
+        try:
+            day = date.fromisoformat(text)
+        except ValueError:
+            raise ValueError("Due date must be a real date like 2026-01-31") from None
+        end = datetime.combine(day, time(23, 59, 59)).astimezone()
+        return end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if _parse_datetime(text) is not None and "T" in text:
+        return text
+    raise ValueError("Due date must be a date like 2026-01-31")
 
 
 def is_overdue(loan, now=None):
-    if not loan or loan.get("returned_at") or not loan.get("due_at"):
+    if not isinstance(loan, dict) or loan.get("returned_at"):
         return False
-    try:
-        due = datetime.fromisoformat(str(loan["due_at"]).replace("Z", "+00:00"))
-    except ValueError:
+    due_raw = loan.get("due_at")
+    due = _parse_datetime(due_raw)
+    if due is None:
         return False
-    if due.tzinfo is None:
-        due = due.replace(tzinfo=timezone.utc)
-    return due < (now or datetime.now(timezone.utc))
+    if is_date_only(due_raw):
+        # Due *on* that day: overdue only once the day has ended.
+        due = due + timedelta(days=1) - timedelta(seconds=1)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return due < now
+
+
+def stars(rating):
+    rating = _as_int(rating)
+    if rating is None:
+        return ""
+    return "★" * max(0, min(5, rating))
+
+
+def _text(value):
+    return value if isinstance(value, str) else ""
 
 
 def item_subtitle(item):
-    parts = [item.get("creator", ""), item.get("category_name", ""),
-             item.get("location_name", ""), item.get("format", "")]
+    if not isinstance(item, dict):
+        return ""
+    parts = [_text(item.get("creator")), _text(item.get("category_name")),
+             _text(item.get("location_name")), _text(item.get("format"))]
     return " · ".join(p for p in parts if p)
 
 
 def location_path(location, by_id):
     """'House › Living room › Shelf 2', cycle-safe."""
+    if not isinstance(location, dict) or not isinstance(by_id, dict):
+        return ""
     names, seen, current = [], set(), location
-    while current and current.get("id") not in seen:
+    while isinstance(current, dict) and current.get("id") not in seen:
         seen.add(current.get("id"))
-        names.append(current.get("name", ""))
+        names.append(_text(current.get("name")))
         current = by_id.get(current.get("parent_id"))
     return " › ".join(reversed([n for n in names if n]))
 
 
+def location_paths(locations):
+    """{id: path} for every location in O(n) total.
+
+    Calling location_path per row is O(n^2) on a deep chain, which
+    matters on a Pi with many nested locations. Memoised walk with
+    cycle detection: nodes in (or below) a cycle get the acyclic
+    prefix, matching location_path's behaviour closely enough for
+    display."""
+    by_id = {}
+    for loc in locations or []:
+        if isinstance(loc, dict) and loc.get("id") is not None:
+            by_id[loc["id"]] = loc
+    paths = {}
+
+    def resolve(loc_id, trail):
+        if loc_id in paths:
+            return paths[loc_id]
+        loc = by_id.get(loc_id)
+        if loc is None:
+            return ""
+        if loc_id in trail:  # cycle: stop, do not memoise the loop
+            return _text(loc.get("name"))
+        parent_id = loc.get("parent_id")
+        name = _text(loc.get("name"))
+        if parent_id is None or parent_id not in by_id:
+            result = name
+        else:
+            parent_path = resolve(parent_id, trail | {loc_id})
+            result = f"{parent_path} › {name}" if parent_path and name \
+                else parent_path or name
+        if loc_id not in trail:
+            paths[loc_id] = result
+        return result
+
+    for loc_id in by_id:
+        resolve(loc_id, set())
+    return paths
+
+
 def item_payload(fields):
     """Build a full-replacement ItemInput dict from editor fields."""
+    fields = fields if isinstance(fields, dict) else {}
+
+    def text(name):
+        value = fields.get(name, "")
+        return value.strip() if isinstance(value, str) else ""
+
+    rating = _as_int(fields.get("rating"))
+    price = _as_int(fields.get("purchase_price_cents"))
+    tags = fields.get("tags", [])
     return {
-        "title": fields["title"].strip(),
-        "creator": fields.get("creator", "").strip(),
-        "category_id": fields.get("category_id"),
-        "format": fields.get("format", "").strip(),
-        "platform": fields.get("platform", "").strip(),
-        "condition": fields.get("condition", "").strip(),
-        "location_id": fields.get("location_id"),
-        "barcode": fields.get("barcode", "").strip(),
-        "isbn": fields.get("isbn", "").strip(),
-        "purchase_price_cents": fields.get("purchase_price_cents"),
-        "purchase_date": fields.get("purchase_date", "").strip(),
-        "purchase_source": fields.get("purchase_source", "").strip(),
-        "notes": fields.get("notes", "").strip(),
-        "rating": fields.get("rating") or None,
-        "tags": fields.get("tags", []),
+        "title": text("title"),
+        "creator": text("creator"),
+        "category_id": _as_int(fields.get("category_id")),
+        "format": text("format"),
+        "platform": text("platform"),
+        "condition": text("condition"),
+        "location_id": _as_int(fields.get("location_id")),
+        "barcode": text("barcode"),
+        "isbn": text("isbn"),
+        "purchase_price_cents": price if price is not None
+        and 0 <= price <= MAX_PRICE_CENTS else None,
+        "purchase_date": text("purchase_date"),
+        "purchase_source": text("purchase_source"),
+        "notes": text("notes"),
+        "rating": rating if rating is not None and 1 <= rating <= 5 else None,
+        "tags": [t for t in tags if isinstance(t, str) and t.strip()]
+        if isinstance(tags, list) else [],
     }

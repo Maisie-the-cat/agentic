@@ -44,8 +44,9 @@ sudo apt install ./agentic-linux_0.1.0_arm64.deb
 agentic-linux        # or launch "agentic" from the desktop menu
 ```
 
-The package depends on `python3`, `python3-gi`, `gir1.2-gtk-4.0` and
-`gir1.2-adw-1`, and recommends `gir1.2-secret-1`. A `.tar.gz` with the
+The package depends on `python3`, `python3-gi`, `gir1.2-gtk-4.0`,
+`gir1.2-adw-1` and `gir1.2-gdkpixbuf-2.0`, and recommends
+`gir1.2-secret-1`. A `.tar.gz` with the
 same `/usr` tree is built alongside for manual installs. An AppImage
 was considered and rejected: bundling GTK4/libadwaita/PyGObject is
 fragile, while Raspberry Pi OS already ships them.
@@ -53,7 +54,7 @@ fragile, while Raspberry Pi OS already ships them.
 From source (any Linux):
 
 ```sh
-sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-secret-1
+sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gdkpixbuf-2.0 gir1.2-secret-1
 cd linux
 python3 -m agentic_linux
 ```

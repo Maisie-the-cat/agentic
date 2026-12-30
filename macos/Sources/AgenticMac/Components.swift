@@ -32,8 +32,15 @@ struct PhotoImage: View {
             }
         }
         .task(id: photoID) {
-            image = await state.photoImage(id: photoID)
-            failed = image == nil
+            // Reset for the new ID, and never let a cancelled load
+            // for a previous ID overwrite the current one or flash
+            // the failure placeholder while scrolling.
+            image = nil
+            failed = false
+            let loaded = await state.photoImage(id: photoID)
+            guard !Task.isCancelled else { return }
+            image = loaded
+            failed = loaded == nil
         }
     }
 }
@@ -41,7 +48,7 @@ struct PhotoImage: View {
 struct RatingStars: View {
     let rating: Int?
     var body: some View {
-        if let rating, rating > 0 {
+        if let rating, (1...5).contains(rating) {
             HStack(spacing: 1) {
                 ForEach(1...5, id: \.self) { star in
                     Image(systemName: star <= rating ? "star.fill" : "star")
@@ -134,7 +141,11 @@ extension Color {
         var text = hex.trimmingCharacters(in: .whitespaces)
         guard text.hasPrefix("#") else { return nil }
         text.removeFirst()
-        guard let value = UInt64(text, radix: 16) else { return nil }
+        // Strict hex digits only: UInt64(radix:) also accepts a
+        // leading "+", which would shift the channel parsing.
+        guard [3, 6, 8].contains(text.count),
+              text.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+              let value = UInt64(text, radix: 16) else { return nil }
         switch text.count {
         case 3:
             let r = Double((value >> 8) & 0xF) / 15

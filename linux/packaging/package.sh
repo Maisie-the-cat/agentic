@@ -40,7 +40,7 @@ Version: $VERSION
 Section: utils
 Priority: optional
 Architecture: $ARCH
-Depends: python3 (>= 3.11), python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1
+Depends: python3 (>= 3.11), python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-gdkpixbuf-2.0
 Recommends: gir1.2-secret-1
 Maintainer: Samuel Thornhill <samuelthornhill@gmail.com>
 Description: Native GTK4 client for the agentic home inventory server

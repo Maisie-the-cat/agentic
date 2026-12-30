@@ -90,7 +90,13 @@ data class ErrorBodyDto(
     val message: String? = null,
 )
 
-class WearApiException(message: String) : Exception(message)
+class WearApiException(
+    message: String,
+    /** HTTP status when the server answered; null for local/network. */
+    val httpCode: Int? = null,
+    /** True when the server could not be reached at all. */
+    val isNetworkFailure: Boolean = false,
+) : Exception(message)
 
 /** True for localhost, mDNS .local names and private/loopback/link-local IPs. */
 fun isWearLocalHost(host: String): Boolean {
@@ -182,8 +188,30 @@ class WearApi(serverAddress: String, private val token: String) {
     suspend fun item(id: Long): ItemDto =
         WearJson.decodeFromString(get("items/$id"))
 
-    suspend fun activeLoans(limit: Int = 100): List<LoanDto> =
-        WearJson.decodeFromString(get("loans?active=true&limit=$limit"))
+    /**
+     * Every active loan, paged: a single limit=100 page silently
+     * truncated the glance/reminder set at 100 loans (the 101st
+     * could be the overdue one). Capped total so a broken endpoint
+     * cannot page forever on a watch.
+     */
+    suspend fun activeLoans(): List<LoanDto> {
+        val all = mutableListOf<LoanDto>()
+        var offset = 0
+        while (true) {
+            val page: List<LoanDto> = WearJson.decodeFromString(
+                get("loans?active=true&limit=$LOAN_PAGE&offset=$offset")
+            )
+            if (page.size > LOAN_PAGE || all.size + page.size > MAX_LOANS) {
+                throw WearApiException(
+                    "The server returned an implausible loan count."
+                )
+            }
+            all += page
+            offset += page.size
+            if (page.size < LOAN_PAGE) break
+        }
+        return all.distinctBy { it.id }
+    }
 
     suspend fun stats(): StatsDto =
         WearJson.decodeFromString(get("stats"))
@@ -208,7 +236,8 @@ class WearApi(serverAddress: String, private val token: String) {
                 code in 300..399 -> throw WearApiException(
                     "The server redirected the watch (HTTP $code). " +
                         "Check the server address in Settings — redirects " +
-                        "are not followed, so your token stays put."
+                        "are not followed, so your token stays put.",
+                    httpCode = code,
                 )
                 code !in 200..299 -> {
                     val body = runCatching {
@@ -226,7 +255,8 @@ class WearApi(serverAddress: String, private val token: String) {
                                 "The server rejected the token (HTTP $code). Check it in Settings."
                             code == 404 -> "Not found on the server (HTTP 404)."
                             else -> "Server error (HTTP $code)."
-                        }
+                        },
+                        httpCode = code,
                     )
                 }
                 else -> connection.inputStream.use { readBounded(it, MAX_BODY_BYTES) }
@@ -236,7 +266,8 @@ class WearApi(serverAddress: String, private val token: String) {
         } catch (e: IOException) {
             throw WearApiException(
                 "Couldn't reach the server. Check the address and that " +
-                    "the watch is on the same network (or tethered via your phone)."
+                    "the watch is on the same network (or tethered via your phone).",
+                isNetworkFailure = true,
             )
         } finally {
             connection.disconnect()
@@ -245,6 +276,8 @@ class WearApi(serverAddress: String, private val token: String) {
 
     companion object {
         const val MAX_BODY_BYTES: Long = 4L * 1024 * 1024
+        const val LOAN_PAGE = 500
+        const val MAX_LOANS = 20_000
         const val MAX_ERROR_BYTES: Long = 64L * 1024
 
         /** Read at most [maxBytes]; throw rather than truncate silently. */

@@ -82,7 +82,10 @@ fun LoansScreen(
     LaunchedEffect(loans, remindersEnabled) {
         if (remindersEnabled) {
             com.agentic.inventory.reminders.LoanReminders
-                .schedule(context, loans)
+                .schedule(
+                    context, loans,
+                    viewModel.currentIdentity(),
+                )
         }
     }
 
@@ -142,10 +145,11 @@ fun LoansScreen(
                                         .setLoanRemindersEnabled(enabled)
                                 }
                                 if (!enabled) {
-                                    loans.forEach { loan ->
-                                        com.agentic.inventory.reminders
-                                            .LoanReminders.cancel(context, loan)
-                                    }
+                                    // Every persisted alarm, not
+                                    // just the loans currently
+                                    // loaded on this screen.
+                                    com.agentic.inventory.reminders
+                                        .LoanReminders.cancelAll(context)
                                 }
                             }
                         },

@@ -64,7 +64,7 @@ struct ItemEditorView: View {
                     Picker("Location", selection: $locationID) {
                         Text("None").tag(Int64?.none)
                         ForEach(state.locations) { location in
-                            Text(locationPath(for: location, in: state.locations)
+                            Text(state.locationPath(id: location.id)
                                  + (location.isPrivate ? " (private)" : ""))
                                 .tag(Int64?.some(location.id))
                         }
@@ -130,7 +130,9 @@ struct ItemEditorView: View {
         purchaseDate = String(existing.purchaseDate.prefix(10))
         purchaseSource = existing.purchaseSource
         notes = existing.notes
-        rating = existing.rating ?? 0
+        // Malformed ratings are already nil after decoding; clamp
+        // again so the picker always has a matching tag.
+        rating = min(max(existing.rating ?? 0, 0), 5)
         tagsText = existing.tags.joined(separator: ", ")
         visibility = existing.visibility
     }
@@ -149,8 +151,13 @@ struct ItemEditorView: View {
             return
         }
         let trimmedDate = purchaseDate.trimmingCharacters(in: .whitespaces)
-        if !trimmedDate.isEmpty, AgenticDate.parse(trimmedDate) == nil || trimmedDate.count != 10 {
-            errorMessage = "Purchase date must be YYYY-MM-DD, or empty."
+        if !trimmedDate.isEmpty && !AgenticDate.isPlainDate(trimmedDate) {
+            errorMessage = "Purchase date must be a real date as YYYY-MM-DD, or empty."
+            return
+        }
+        let tags = parseTags(tagsText)
+        if tags.count > 50 || tags.contains(where: { $0.count > 100 }) {
+            errorMessage = "At most 50 tags, each at most 100 characters."
             return
         }
 
@@ -170,7 +177,7 @@ struct ItemEditorView: View {
             purchaseSource: purchaseSource.trimmingCharacters(in: .whitespaces),
             notes: notes,
             rating: rating == 0 ? nil : rating,
-            tags: parseTags(tagsText),
+            tags: tags,
             expectedUpdatedAt: existing.flatMap { $0.updatedAt.isEmpty ? nil : $0.updatedAt },
             visibility: visibilityChanged ? visibility : nil,
             ownerID: nil

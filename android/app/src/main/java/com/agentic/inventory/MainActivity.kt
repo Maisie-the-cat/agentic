@@ -40,11 +40,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.foundation.focusGroup
-import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -113,9 +108,14 @@ class InventoryApplication : Application() {
         // Crash capture first, so early startup crashes are queued
         // too. Reports are scrubbed and queued locally; they upload
         // only if the user opted in (Settings -> Crash reports).
-        val crashReporter = CrashReporter.create(this) {
-            settingsRepository.current()
-        }
+        val crashReporter = CrashReporter.create(
+            this,
+            settings = { settingsRepository.current() },
+            // Synchronous mirror, readable on the crashing thread:
+            // stamps each queued report with its server so it is
+            // never uploaded to a different one configured later.
+            serverIdentity = { settingsRepository.cachedServerBaseUrl() },
+        )
         crashReporter.install()
         apiProvider = ApiProvider { settingsRepository.current() }
         val db = Room.databaseBuilder(this, InventoryDatabase::class.java, "inventory.db")
@@ -138,6 +138,13 @@ class InventoryApplication : Application() {
                 // Cover choices and Coil's memory/disk image caches
                 // belong to the previous server's ids/photos.
                 settingsRepository.clearCoverPhotos()
+                // Plaintext exports of the previous server's
+                // inventory must not linger shareable under the
+                // new server either.
+                withContext(Dispatchers.IO) {
+                    File(cacheDir, "exports").listFiles()
+                        ?.forEach { it.delete() }
+                }
                 withContext(Dispatchers.IO) {
                     val loader = Coil.imageLoader(this@InventoryApplication)
                     loader.memoryCache?.clear()
@@ -202,6 +209,13 @@ class InventoryApplication : Application() {
         // the banner up until the user manually refreshes.
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         appScope.launch {
+            // Loan reminders: refresh alarms from the cache on every
+            // start (they are also rescheduled after reboot and
+            // whenever the library changes; see LoanReminders).
+            runCatching {
+                com.agentic.inventory.reminders.LoanReminders
+                    .scheduleFromCache(this@InventoryApplication)
+            }
             runCatching {
                 if (settingsRepository.current().isConfigured) {
                     // Lambda, not a sampled Boolean: the opt-in is
@@ -225,7 +239,15 @@ class InventoryApplication : Application() {
                         recoveryJob?.cancel()
                         recoveryJob = appScope.launch {
                             kotlinx.coroutines.delay(2_000)
-                            if (settingsRepository.current().isConfigured) {
+                            // Not while the app lock is engaged: the
+                            // inventory (and its launch sync) runs
+                            // when the user unlocks.
+                            val locked = settingsRepository
+                                .appLockEnabledCached() &&
+                                !container.appLockSession.unlocked.value
+                            if (!locked &&
+                                settingsRepository.current().isConfigured
+                            ) {
                                 repository.sync()
                             }
                         }
@@ -449,43 +471,24 @@ private fun AppLockGate(
         }
     }
 
-    // Back while locked must not navigate the inventory underneath
-    // (it stays composed) or pop the scan screen etc. Background
-    // the task instead, like a system lock screen.
+    // Back while locked backgrounds the task, like a system lock
+    // screen, instead of exiting through the lock.
     BackHandler(enabled = locked) {
         activity.moveTaskToBack(true)
     }
 
-    // The inventory stays composed under an opaque lock screen, so
-    // navigation and any half-typed edit survive a timeout lock.
-    // While locked it is unreachable: touches are consumed before
-    // they reach it, its semantics are cleared (screen readers see
-    // only the lock screen) and it cannot take focus.
+    // The inventory is NOT composed while locked. Keeping it live
+    // under an opaque lock screen (the previous design) meant sync,
+    // screen LaunchedEffects (loans/stats/reports refresh, ISBN
+    // lookup), image loading and data collection all kept running
+    // behind the lock, and the library was present in the
+    // composition for anything that could reach it. Navigation and
+    // half-typed edits survive via rememberSaveable/NavController
+    // saved state; transient ViewModel state may reset, which is
+    // the right trade for a lock that actually locks.
     Box(Modifier.fillMaxSize()) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .then(
-                    if (locked) {
-                        Modifier
-                            .clearAndSetSemantics { }
-                            .focusGroup()
-                            .focusProperties { canFocus = false }
-                            .pointerInput(Unit) {
-                                awaitPointerEventScope {
-                                    while (true) {
-                                        awaitPointerEvent(
-                                            PointerEventPass.Initial
-                                        ).changes.forEach { it.consume() }
-                                    }
-                                }
-                            }
-                    } else {
-                        Modifier
-                    }
-                )
-        ) {
-            content(locked)
+        if (!locked) {
+            content(false)
         }
         if (locked) {
             AppLockScreen(
@@ -537,6 +540,7 @@ private fun InventoryApp(
     settings: ServerSettings,
     appLockLocked: Boolean,
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
@@ -555,6 +559,10 @@ private fun InventoryApp(
     // its cache-scope check clears a previous server's cache first.
     LaunchedEffect(settings.baseUrl, settings.token) {
         if (settings.isConfigured) container.repository.sync()
+        // Server identity may have changed: alarms belong to the
+        // old library until rescheduled under the new one.
+        com.agentic.inventory.reminders.LoanReminders
+            .scheduleFromCache(context)
     }
 
     val startDestination = remember {
@@ -562,6 +570,19 @@ private fun InventoryApp(
     }
     val showBottomBar = currentRoute in
         setOf(Routes.LIBRARY, Routes.LOANS, Routes.TOOLS, Routes.STATS, Routes.SETTINGS)
+    LaunchedEffect(container) {
+        var lastSignature: String? = null
+        container.repository.items.collect { items ->
+            val signature = items.mapNotNull { item ->
+                item.activeLoan?.let { "${it.id}:${it.dueAt}" }
+            }.sorted().joinToString(",")
+            if (signature != lastSignature) {
+                lastSignature = signature
+                com.agentic.inventory.reminders.LoanReminders
+                    .scheduleFromCache(context)
+            }
+        }
+    }
     val coverPhotos by container.settingsRepository.coverPhotos
         .collectAsStateWithLifecycle(initialValue = emptyMap())
     val coverScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -709,11 +730,9 @@ private fun InventoryApp(
                     factory = container.factory { ScanViewModel(it.repository) },
                 )
                 ScanScreen(
-                    // Camera must stop while the app lock is up:
-                    // the inventory stays composed under the lock
-                    // screen, so without this the preview/analyser
-                    // would keep running (and could navigate on a
-                    // scanned code) behind it.
+                    // The inventory is not composed while the app
+                    // lock is up, so the camera cannot run behind
+                    // it; active stays as a belt-and-braces gate.
                     active = !appLockLocked,
                     viewModel = scanVm,
                     onBack = { navController.popBackStack() },

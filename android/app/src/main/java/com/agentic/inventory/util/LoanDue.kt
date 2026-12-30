@@ -52,3 +52,49 @@ object LoanDue {
         }
     }
 }
+
+/** One planned reminder alarm for a loan. */
+data class ReminderSlot(
+    val slot: Int,
+    val fireAtMillis: Long,
+    /** Stable identity of this reminder, for once-only catch-ups. */
+    val key: String,
+)
+
+/**
+ * Reminder planning (pure, unit-tested): slot 0 fires at 09:00
+ * local on the day the loan enters the due-soon window, slot 1 at
+ * 09:00 on the due date. A slot whose time has already passed —
+ * reminders enabled late, phone off, app not opened — is not
+ * silently dropped (the old behaviour: an overdue loan simply
+ * never reminded): the most recent passed slot becomes a one-off
+ * catch-up a minute from now, unless [notified] shows it already
+ * posted. Only the most recent passed slot catches up, so a loan
+ * found long overdue produces one notification, not two.
+ */
+fun reminderPlan(
+    loan: LoanDto,
+    now: java.time.ZonedDateTime,
+    notified: Set<String>,
+): List<ReminderSlot> {
+    if (loan.returnedAt != null) return emptyList()
+    val due = LoanDue.dueDate(loan) ?: return emptyList()
+    val dates = listOf(due.minusDays(LoanDue.DUE_SOON_DAYS), due)
+    val slots = dates.mapIndexed { slot, date ->
+        ReminderSlot(
+            slot = slot,
+            fireAtMillis = date.atTime(9, 0).atZone(now.zone)
+                .toInstant().toEpochMilli(),
+            key = "${loan.id}:$slot:${loan.dueAt}",
+        )
+    }
+    val nowMillis = now.toInstant().toEpochMilli()
+    val future = slots.filter { it.fireAtMillis > nowMillis }
+    val passed = slots.filter {
+        it.fireAtMillis <= nowMillis && it.key !in notified
+    }
+    val catchUp = passed.maxByOrNull { it.slot }?.let {
+        it.copy(fireAtMillis = nowMillis + 60_000L)
+    }
+    return listOfNotNull(catchUp) + future
+}
