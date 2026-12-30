@@ -43,27 +43,36 @@ green in CI, then install on a device/emulator and check barcode
 scanning, Keystore token storage, mDNS discovery and the biometric
 lock — the parts CI cannot exercise.
 
-## Not yet in place: Gradle dependency verification / lockfiles
+## Partial: Gradle dependency locks; verification metadata missing
 
-There is currently no `gradle/verification-metadata.xml` and no
-dependency lockfiles, so a compromised or substituted artifact from
-Google Maven/Maven Central would not be detected beyond TLS. The
-wrapper distribution itself is checksum-pinned. Adding verification
-metadata and lockfiles must be generated from a real, trusted
-build, not hand-written:
+Dependency locking is enabled (`lockAllConfigurations()` in both
+modules) and `gradle.lockfile` files are committed, but they only
+cover the debug configurations that were resolved when they were
+generated — the release configurations are not locked, so a
+compromised or substituted release artifact from Google
+Maven/Maven Central would not be detected beyond TLS. There is
+also no `gradle/verification-metadata.xml`. The wrapper
+distribution itself is checksum-pinned.
+
+Regenerating both must be done from a real, trusted build, not
+hand-written:
 
 ```sh
 cd android
+./gradlew --write-locks assembleDebug assembleRelease testDebugUnitTest lintDebug
 ./gradlew --write-verification-metadata sha256 assembleDebug assembleRelease testDebugUnitTest lintDebug
-./gradlew dependencies --write-locks   # after enabling locking in settings/build files
+./gradlew clean assembleDebug assembleRelease testDebugUnitTest lintDebug  # enforced re-check
 ```
 
-That needs the Android SDK and network access to the repositories,
-and the generated file should be reviewed (every artifact's
-checksum is being trusted from that moment) before committing.
-Until then this is a known gap, recorded here rather than faked
-with a placeholder file that would either break the build or
-verify nothing.
+Attempted 2026-12-30 in the build VM (JDK 17 + Android SDK 35
+present): the Gradle daemon dies on startup there ("first result
+from the daemon was empty"), the same VM limitation that stops
+`testDebugUnitTest` forked executors connecting back, so the files
+could not be generated or verified in that environment and were
+not faked. Run the commands above on a real machine or in CI,
+review the generated checksums (every artifact's checksum is being
+trusted from that moment), and commit the result. Until then this
+is a known gap, recorded here rather than papered over.
 
 ## Go
 
