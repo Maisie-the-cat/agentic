@@ -63,6 +63,10 @@ type Server struct {
 	// that passes a client-supplied header through unchanged would
 	// let clients evade the limiter by forging addresses.
 	TrustedProxies []netip.Prefix
+	// BackupInterval/ExportReminderDays drive GET /backup-status
+	// due flags; zero means the defaults (24h / 30 days).
+	BackupInterval     time.Duration
+	ExportReminderDays int
 
 	mu           sync.Mutex
 	limiter      *authLimiter
@@ -349,28 +353,53 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/crash-reports", s.listCrashReports)
 	mux.HandleFunc("GET /api/v1/crash-reports/{id}", s.getCrashReport)
 	mux.HandleFunc("DELETE /api/v1/crash-reports/{id}", s.deleteCrashReport)
+	mux.HandleFunc("GET /api/v1/me", s.me)
+	mux.HandleFunc("GET /api/v1/household/users", s.listHouseholdUsers)
+	mux.HandleFunc("POST /api/v1/household/users", s.createHouseholdUser)
+	mux.HandleFunc("PUT /api/v1/household/users/{id}", s.updateHouseholdUser)
+	mux.HandleFunc("DELETE /api/v1/household/users/{id}", s.deleteHouseholdUser)
+	mux.HandleFunc("POST /api/v1/household/users/{id}/token", s.rotateHouseholdToken)
+	mux.HandleFunc("GET /api/v1/sync", s.syncChanges)
+	mux.HandleFunc("GET /api/v1/backup-status", s.backupStatus)
+	// Read-only web UI (session-cookie auth inside the handlers;
+	// exempt from bearer auth in middleware).
+	mux.HandleFunc("GET /{$}", s.webRoot)
+	mux.HandleFunc("GET /ui", s.webHome)
+	mux.HandleFunc("GET /ui/login", s.webLoginPage)
+	mux.HandleFunc("POST /ui/login", s.webLogin)
+	mux.HandleFunc("POST /ui/logout", s.webLogout)
+	mux.HandleFunc("GET /ui/items/{id}", s.webItem)
+	mux.HandleFunc("GET /ui/stats", s.webStats)
+	mux.HandleFunc("GET /ui/loans", s.webLoans)
+	mux.HandleFunc("GET /ui/photos/{id}", s.webPhoto)
 	// Methodless patterns catch the right path with the wrong method
 	// so clients get 405 (with Allow) instead of a misleading 404.
 	for path, allow := range map[string]string{
-		"/api/v1/health":             "GET",
-		"/api/v1/items":              "GET, POST",
-		"/api/v1/items/{id}":         "GET, PUT, DELETE",
-		"/api/v1/items/{id}/photos":  "POST",
-		"/api/v1/items/{id}/loan":    "POST",
-		"/api/v1/photos/{id}":        "GET, DELETE",
-		"/api/v1/categories":         "GET, POST",
-		"/api/v1/categories/{id}":    "PUT, DELETE",
-		"/api/v1/locations":          "GET, POST",
-		"/api/v1/locations/{id}":     "PUT, DELETE",
-		"/api/v1/tags":               "GET, POST",
-		"/api/v1/tags/{id}":          "DELETE",
-		"/api/v1/loans":              "GET",
-		"/api/v1/loans/{id}/return":  "POST",
-		"/api/v1/stats":              "GET",
-		"/api/v1/export":             "GET",
-		"/api/v1/import":             "POST",
-		"/api/v1/crash-reports":      "GET, POST",
-		"/api/v1/crash-reports/{id}": "GET, DELETE",
+		"/api/v1/health":                     "GET",
+		"/api/v1/items":                      "GET, POST",
+		"/api/v1/items/{id}":                 "GET, PUT, DELETE",
+		"/api/v1/items/{id}/photos":          "POST",
+		"/api/v1/items/{id}/loan":            "POST",
+		"/api/v1/photos/{id}":                "GET, DELETE",
+		"/api/v1/categories":                 "GET, POST",
+		"/api/v1/categories/{id}":            "PUT, DELETE",
+		"/api/v1/locations":                  "GET, POST",
+		"/api/v1/locations/{id}":             "PUT, DELETE",
+		"/api/v1/tags":                       "GET, POST",
+		"/api/v1/tags/{id}":                  "DELETE",
+		"/api/v1/loans":                      "GET",
+		"/api/v1/loans/{id}/return":          "POST",
+		"/api/v1/stats":                      "GET",
+		"/api/v1/export":                     "GET",
+		"/api/v1/import":                     "POST",
+		"/api/v1/crash-reports":              "GET, POST",
+		"/api/v1/crash-reports/{id}":         "GET, DELETE",
+		"/api/v1/me":                         "GET",
+		"/api/v1/household/users":            "GET, POST",
+		"/api/v1/household/users/{id}":       "PUT, DELETE",
+		"/api/v1/household/users/{id}/token": "POST",
+		"/api/v1/sync":                       "GET",
+		"/api/v1/backup-status":              "GET",
 	} {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Allow", allow)
@@ -529,12 +558,13 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			s.logger().Info("request", "request_id", reqID, "method", r.Method, "path", r.URL.Path,
 				"status", sw.status, "bytes", sw.bytes, "dur_ms", time.Since(start).Milliseconds())
 		}()
-		if r.URL.Path != "/api/v1/health" {
+		isWeb := r.URL.Path == "/" || r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/")
+		if r.URL.Path != "/api/v1/health" && !isWeb {
 			// Authenticate first and consult the limiter only on
 			// failure: checking the limiter first locked out valid
 			// clients sharing an IP (NAT, reverse proxy) with an
 			// attacker guessing tokens.
-			ok, err := s.authorized(r)
+			p, ok, err := s.authenticate(r)
 			if err != nil {
 				s.logger().Error("auth check failed", "err", err, "request_id", reqID)
 				writeErr(sw, http.StatusInternalServerError, "internal", "internal server error")
@@ -555,6 +585,12 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				return
 			}
 			limiter.recordSuccess(ip, fingerprint)
+			r = r.WithContext(withPrincipal(r.Context(), p))
+			if !p.canWrite() && r.Method != http.MethodGet && r.Method != http.MethodHead &&
+				!(r.Method == http.MethodPost && r.URL.Path == "/api/v1/crash-reports") {
+				writeErr(sw, http.StatusForbidden, "forbidden", "this household token is read-only")
+				return
+			}
 		}
 		s.idempotency(next).ServeHTTP(sw, r)
 	})
@@ -572,31 +608,6 @@ func tokenFingerprint(r *http.Request) string {
 		return ""
 	}
 	return auth.Hash(token)[:16]
-}
-
-// authorized reports whether the bearer token is valid. The stored
-// hash is read on every request so `agentic token` rotation takes
-// effect without restarting the server.
-func (s *Server) authorized(r *http.Request) (bool, error) {
-	h := r.Header.Get("Authorization")
-	if len(h) < 8 || !strings.EqualFold(h[:7], "Bearer ") {
-		return false, nil
-	}
-	token := strings.TrimSpace(h[7:])
-	if token == "" || strings.ContainsAny(token, " \t") {
-		return false, nil
-	}
-	if s.EnvToken != "" {
-		return auth.Verify(token, auth.Hash(s.EnvToken)), nil
-	}
-	hash, err := db.GetSettingContext(r.Context(), s.DB, db.TokenHashKey)
-	if err != nil {
-		return false, err
-	}
-	if hash == "" {
-		return false, nil
-	}
-	return auth.Verify(token, hash), nil
 }
 
 // --- helpers ---
@@ -868,20 +879,23 @@ const itemCols = `items.id, items.title, items.creator, items.category_id,
 	COALESCE(c.name,''), items.format, items.platform, items.condition,
 	items.location_id, COALESCE(l.name,''), items.barcode, items.isbn,
 	items.purchase_price_cents, items.purchase_date, items.purchase_source,
-	items.notes, items.rating, items.created_at, items.updated_at`
+	items.notes, items.rating, items.created_at, items.updated_at,
+	COALESCE(iv.visibility,'shared'), iv.owner_id`
 
 const itemFrom = ` FROM items
 	LEFT JOIN categories c ON c.id = items.category_id
-	LEFT JOIN locations l ON l.id = items.location_id`
+	LEFT JOIN locations l ON l.id = items.location_id
+	LEFT JOIN item_visibility iv ON iv.item_id = items.id`
 
 func scanItem(row interface{ Scan(...any) error }) (*models.Item, error) {
 	var it models.Item
 	var catID, locID, price sql.NullInt64
 	var rating sql.NullInt64
+	var owner sql.NullInt64
 	err := row.Scan(&it.ID, &it.Title, &it.Creator, &catID, &it.CategoryName,
 		&it.Format, &it.Platform, &it.Condition, &locID, &it.LocationName,
 		&it.Barcode, &it.ISBN, &price, &it.PurchaseDate, &it.PurchaseSource,
-		&it.Notes, &rating, &it.CreatedAt, &it.UpdatedAt)
+		&it.Notes, &rating, &it.CreatedAt, &it.UpdatedAt, &it.Visibility, &owner)
 	if err != nil {
 		return nil, err
 	}
@@ -897,6 +911,12 @@ func scanItem(row interface{ Scan(...any) error }) (*models.Item, error) {
 	if rating.Valid {
 		v := int(rating.Int64)
 		it.Rating = &v
+	}
+	if owner.Valid {
+		it.OwnerID = &owner.Int64
+	}
+	if it.Visibility == "" {
+		it.Visibility = "shared"
 	}
 	it.Tags = []string{}
 	it.PhotoIDs = []int64{}
@@ -990,7 +1010,6 @@ func (s *Server) enrichBatch(ctx context.Context, q querier, items []*models.Ite
 	if err != nil {
 		return err
 	}
-	defer lrows.Close()
 	for lrows.Next() {
 		var ln models.Loan
 		var due, ret sql.NullString
@@ -1009,7 +1028,62 @@ func (s *Server) enrichBatch(ctx context.Context, q querier, items []*models.Ite
 			it.ActiveLoan = &loan
 		}
 	}
-	return lrows.Err()
+	lrows.Close()
+	if err := lrows.Err(); err != nil {
+		return err
+	}
+	// A shared item may sit in another member's private location;
+	// its location must not leak through the item. Redact id+name.
+	p := principalFrom(ctx)
+	if !p.Admin {
+		var locIDs []int64
+		seen := map[int64]bool{}
+		for _, it := range items {
+			if it.LocationID != nil && !seen[*it.LocationID] {
+				seen[*it.LocationID] = true
+				locIDs = append(locIDs, *it.LocationID)
+			}
+		}
+		if len(locIDs) > 0 {
+			locJSON, err := json.Marshal(locIDs)
+			if err != nil {
+				return err
+			}
+			vrows, err := q.QueryContext(ctx, `SELECT location_id,visibility,owner_id
+				FROM location_visibility WHERE location_id IN (SELECT value FROM json_each(?))`, string(locJSON))
+			if err != nil {
+				return err
+			}
+			hidden := map[int64]bool{}
+			for vrows.Next() {
+				var locID int64
+				var vis string
+				var owner sql.NullInt64
+				if err := vrows.Scan(&locID, &vis, &owner); err != nil {
+					vrows.Close()
+					return err
+				}
+				var ownerPtr *int64
+				if owner.Valid {
+					ownerPtr = &owner.Int64
+				}
+				if !canSee(p, vis, ownerPtr) {
+					hidden[locID] = true
+				}
+			}
+			vrows.Close()
+			if err := vrows.Err(); err != nil {
+				return err
+			}
+			for _, it := range items {
+				if it.LocationID != nil && hidden[*it.LocationID] {
+					it.LocationID = nil
+					it.LocationName = ""
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Server) fetchItem(ctx context.Context, q querier, id int64) (*models.Item, error) {
@@ -1041,6 +1115,11 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 	var where []string
 	var args []any
 	join := ""
+	p := principalFrom(r.Context())
+	if frag, fragArgs := p.visibleItemSQL(); frag != "1=1" {
+		where = append(where, frag)
+		args = append(args, fragArgs...)
+	}
 	if v := strings.TrimSpace(q.Get("q")); v != "" {
 		if len([]rune(v)) > 500 || len(strings.Fields(v)) > 32 {
 			writeErr(w, 400, "validation", "q must be at most 500 characters and 32 terms")
@@ -1151,6 +1230,15 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 // or "". Pass the transaction so the check and the write are atomic
 // against a concurrent category/location delete.
 func checkRefs(ctx context.Context, q querier, in *models.ItemInput) (string, error) {
+	if in.LocationID != nil {
+		visible, err := locationVisibleTo(ctx, q, principalFrom(ctx), *in.LocationID)
+		if err != nil {
+			return "", err
+		}
+		if !visible {
+			return "location_id does not exist", nil
+		}
+	}
 	for _, ref := range []struct {
 		id    *int64
 		table string
@@ -1432,6 +1520,22 @@ func (s *Server) createItem(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
+	vis, owner, msg, forbidden := resolveVisibility(principalFrom(ctx), "shared", nil, in.Visibility, in.OwnerID, true)
+	if msg != "" {
+		status := 400
+		if forbidden {
+			status = 403
+		}
+		writeErr(w, status, map[bool]string{true: "forbidden", false: "validation"}[forbidden], msg)
+		return
+	}
+	if ok, err := ownerExists(ctx, tx, owner); err != nil {
+		s.fail(w, err)
+		return
+	} else if !ok {
+		writeErr(w, 400, "validation", "owner_id does not exist")
+		return
+	}
 	ts := now()
 	res, err := tx.ExecContext(ctx, `INSERT INTO items(title,creator,category_id,format,platform,condition,
 		location_id,barcode,isbn,purchase_price_cents,purchase_date,purchase_source,notes,rating,created_at,updated_at)
@@ -1448,6 +1552,10 @@ func (s *Server) createItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := res.LastInsertId()
+	if err := setItemVisibility(ctx, tx, id, vis, owner); err != nil {
+		s.fail(w, err)
+		return
+	}
 	if err := setTags(ctx, tx, id, in.Tags); err != nil {
 		s.fail(w, err)
 		return
@@ -1483,7 +1591,16 @@ func (s *Server) getItemHandler(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	w.Header().Set("ETag", `"`+it.UpdatedAt+`"`)
+	if !canSee(principalFrom(r.Context()), it.Visibility, it.OwnerID) {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
+	etag := `"` + it.UpdatedAt + `"`
+	w.Header().Set("ETag", etag)
+	if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match == etag || match == "*" {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	writeJSON(w, 200, it)
 }
 
@@ -1516,7 +1633,8 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var prevUpdated string
-	err = tx.QueryRowContext(ctx, `SELECT updated_at FROM items WHERE id=?`, id).Scan(&prevUpdated)
+	var prevLocation sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT updated_at, location_id FROM items WHERE id=?`, id).Scan(&prevUpdated, &prevLocation)
 	if err == sql.ErrNoRows {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
@@ -1524,6 +1642,42 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.fail(w, err)
 		return
+	}
+	curVis, curOwner, _, err := itemVisibility(ctx, tx, id)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if !canSee(principalFrom(ctx), curVis, curOwner) {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
+	vis, owner, vmsg, forbidden := resolveVisibility(principalFrom(ctx), curVis, curOwner, in.Visibility, in.OwnerID, false)
+	if vmsg != "" {
+		status, code := 400, "validation"
+		if forbidden {
+			status, code = 403, "forbidden"
+		}
+		writeErr(w, status, code, vmsg)
+		return
+	}
+	if ok, err := ownerExists(ctx, tx, owner); err != nil {
+		s.fail(w, err)
+		return
+	} else if !ok {
+		writeErr(w, 400, "validation", "owner_id does not exist")
+		return
+	}
+	// Preserve a location the editor cannot see (redacted to null
+	// in their view) instead of clearing it on a full-replacement PUT.
+	if in.LocationID == nil && prevLocation.Valid {
+		if visible, err := locationVisibleTo(ctx, tx, principalFrom(ctx), prevLocation.Int64); err != nil {
+			s.fail(w, err)
+			return
+		} else if !visible {
+			loc := prevLocation.Int64
+			in.LocationID = &loc
+		}
 	}
 	// Optional optimistic concurrency: expected_updated_at in the
 	// body or an If-Match header. Absent = unconditional (older
@@ -1558,6 +1712,10 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	if err := setItemVisibility(ctx, tx, id, vis, owner); err != nil {
+		s.fail(w, err)
+		return
+	}
 	if err := setTags(ctx, tx, id, in.Tags); err != nil {
 		s.fail(w, err)
 		return
@@ -1571,6 +1729,7 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	w.Header().Set("ETag", `"`+it.UpdatedAt+`"`)
 	writeJSON(w, 200, it)
 }
 
@@ -1587,6 +1746,13 @@ func (s *Server) deleteItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	if visible, err := itemVisibleTo(ctx, tx, principalFrom(ctx), id); err != nil {
+		s.fail(w, err)
+		return
+	} else if !visible {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT filename FROM photos WHERE item_id=?`, id)
 	if err != nil {
 		s.fail(w, err)
@@ -1802,6 +1968,11 @@ func forceFlag(r *http.Request) (force, ok bool) {
 }
 
 func (s *Server) deleteCategory(w http.ResponseWriter, r *http.Request) {
+	// Categories are shared, but deleting one clears it on private
+	// items too and the in-use count would leak their existence.
+	if !requireAdmin(w, r) {
+		return
+	}
 	id, ok := pathID(r)
 	if !ok {
 		writeErr(w, 404, "not_found", "resource not found")
@@ -1852,9 +2023,11 @@ func (s *Server) deleteCategory(w http.ResponseWriter, r *http.Request) {
 }
 
 type locationInput struct {
-	Name     string `json:"name"`
-	ParentID *int64 `json:"parent_id"`
-	Notes    string `json:"notes"`
+	Name       string  `json:"name"`
+	ParentID   *int64  `json:"parent_id"`
+	Notes      string  `json:"notes"`
+	Visibility *string `json:"visibility,omitempty"`
+	OwnerID    *int64  `json:"owner_id,omitempty"`
 }
 
 // checkParent validates existence and rejects cycles. selfID 0 on create.
@@ -1867,6 +2040,11 @@ func checkParent(ctx context.Context, q querier, selfID int64, parentID *int64) 
 	}
 	if *parentID == selfID {
 		return "parent_id must not be the location itself", nil
+	}
+	if visible, err := locationVisibleTo(ctx, q, principalFrom(ctx), *parentID); err != nil {
+		return "", err
+	} else if !visible {
+		return "parent_id does not exist", nil
 	}
 	cur := *parentID
 	for depth := 0; depth < 100; depth++ {
@@ -1901,7 +2079,13 @@ func validateLocation(in *locationInput) string {
 }
 
 func (s *Server) listLocations(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.DB.QueryContext(r.Context(), `SELECT id,name,parent_id,notes FROM locations ORDER BY name COLLATE NOCASE LIMIT 100000`)
+	p := principalFrom(r.Context())
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT locations.id,locations.name,locations.parent_id,locations.notes,
+		COALESCE(lv.visibility,'shared'),lv.owner_id FROM locations
+		LEFT JOIN location_visibility lv ON lv.location_id=locations.id
+		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM location_visibility v
+		WHERE v.location_id=locations.id AND v.visibility='private'
+		AND (v.owner_id IS NULL OR v.owner_id<>?))) ORDER BY locations.name COLLATE NOCASE LIMIT 100000`, p.visibleArgs()...)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -1910,19 +2094,36 @@ func (s *Server) listLocations(w http.ResponseWriter, r *http.Request) {
 	out := []models.Location{}
 	for rows.Next() {
 		var loc models.Location
-		var parent sql.NullInt64
-		if err := rows.Scan(&loc.ID, &loc.Name, &parent, &loc.Notes); err != nil {
+		var parent, owner sql.NullInt64
+		if err := rows.Scan(&loc.ID, &loc.Name, &parent, &loc.Notes, &loc.Visibility, &owner); err != nil {
 			s.fail(w, err)
 			return
 		}
 		if parent.Valid {
 			loc.ParentID = &parent.Int64
 		}
+		if owner.Valid {
+			loc.OwnerID = &owner.Int64
+		}
 		out = append(out, loc)
 	}
 	if err := rows.Err(); err != nil {
 		s.fail(w, err)
 		return
+	}
+	rows.Close()
+	// Redact parent_id pointing at a location this principal cannot
+	// see (shared child under another member's private parent).
+	if !p.Admin {
+		visibleIDs := map[int64]bool{}
+		for _, loc := range out {
+			visibleIDs[loc.ID] = true
+		}
+		for i := range out {
+			if out[i].ParentID != nil && !visibleIDs[*out[i].ParentID] {
+				out[i].ParentID = nil
+			}
+		}
 	}
 	writeJSON(w, 200, out)
 }
@@ -1951,6 +2152,22 @@ func (s *Server) createLocation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
+	vis, owner, vmsg, forbidden := resolveVisibility(principalFrom(r.Context()), "shared", nil, in.Visibility, in.OwnerID, true)
+	if vmsg != "" {
+		status, code := 400, "validation"
+		if forbidden {
+			status, code = 403, "forbidden"
+		}
+		writeErr(w, status, code, vmsg)
+		return
+	}
+	if ok, err := ownerExists(r.Context(), tx, owner); err != nil {
+		s.fail(w, err)
+		return
+	} else if !ok {
+		writeErr(w, 400, "validation", "owner_id does not exist")
+		return
+	}
 	res, err := tx.ExecContext(r.Context(), `INSERT INTO locations(name,parent_id,notes) VALUES(?,?,?)`,
 		in.Name, nullableInt(in.ParentID), in.Notes)
 	if err != nil {
@@ -1958,11 +2175,15 @@ func (s *Server) createLocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := res.LastInsertId()
+	if err := setLocationVisibility(r.Context(), tx, id, vis, owner); err != nil {
+		s.fail(w, err)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, 201, models.Location{ID: id, Name: in.Name, ParentID: in.ParentID, Notes: in.Notes})
+	writeJSON(w, 201, models.Location{ID: id, Name: in.Name, ParentID: in.ParentID, Notes: in.Notes, Visibility: vis, OwnerID: owner})
 }
 
 func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
@@ -1985,6 +2206,36 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	curVis, curOwner, _, err := locationVisibility(r.Context(), tx, id)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	var exists int
+	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM locations WHERE id=?`, id).Scan(&exists); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if exists == 0 || !canSee(principalFrom(r.Context()), curVis, curOwner) {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
+	vis, owner, vmsg, forbidden := resolveVisibility(principalFrom(r.Context()), curVis, curOwner, in.Visibility, in.OwnerID, false)
+	if vmsg != "" {
+		status, code := 400, "validation"
+		if forbidden {
+			status, code = 403, "forbidden"
+		}
+		writeErr(w, status, code, vmsg)
+		return
+	}
+	if ok, err := ownerExists(r.Context(), tx, owner); err != nil {
+		s.fail(w, err)
+		return
+	} else if !ok {
+		writeErr(w, 400, "validation", "owner_id does not exist")
+		return
+	}
 	if msg, err := checkParent(r.Context(), tx, id, in.ParentID); err != nil {
 		s.fail(w, err)
 		return
@@ -2002,6 +2253,10 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
+	if err := setLocationVisibility(r.Context(), tx, id, vis, owner); err != nil {
+		s.fail(w, err)
+		return
+	}
 	if err := touchItemsWhere(r.Context(), tx, touchByLocation, id); err != nil {
 		s.fail(w, err)
 		return
@@ -2010,7 +2265,7 @@ func (s *Server) updateLocation(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, 200, models.Location{ID: id, Name: in.Name, ParentID: in.ParentID, Notes: in.Notes})
+	writeJSON(w, 200, models.Location{ID: id, Name: in.Name, ParentID: in.ParentID, Notes: in.Notes, Visibility: vis, OwnerID: owner})
 }
 
 func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
@@ -2030,6 +2285,13 @@ func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	if visible, err := locationVisibleTo(r.Context(), tx, principalFrom(r.Context()), id); err != nil {
+		s.fail(w, err)
+		return
+	} else if !visible {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
 	var items, children int
 	if err := tx.QueryRowContext(r.Context(), `SELECT (SELECT COUNT(*) FROM items WHERE location_id=?),
 		(SELECT COUNT(*) FROM locations WHERE parent_id=?)`, id, id).Scan(&items, &children); err != nil {
@@ -2038,6 +2300,12 @@ func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 	}
 	if (items > 0 || children > 0) && !force {
 		writeErr(w, 409, "conflict", fmt.Sprintf("location is used by %d item(s) and %d child location(s); retry with ?force=true to clear it", items, children))
+		return
+	}
+	if force && !principalFrom(r.Context()).Admin && (items > 0 || children > 0) {
+		// Force-clearing would touch items/children this member may
+		// not be able to see; only admin may force a used location.
+		writeErr(w, 403, "forbidden", "only the admin may force-delete a location that is in use")
 		return
 	}
 	if err := touchItemsWhere(r.Context(), tx, touchByLocation, id); err != nil {
@@ -2071,7 +2339,14 @@ func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 // --- tags ---
 
 func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.DB.QueryContext(r.Context(), `SELECT t.id,t.name,COUNT(it.item_id) FROM tags t LEFT JOIN item_tags it ON it.tag_id=t.id GROUP BY t.id ORDER BY t.name_fold LIMIT 100000`)
+	p := principalFrom(r.Context())
+	// Predicate references items.id; join items so it can filter counts.
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT t.id,t.name,COUNT(items.id) FROM tags t
+		LEFT JOIN item_tags it ON it.tag_id=t.id
+		LEFT JOIN items ON items.id=it.item_id AND (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
+		WHERE v.item_id=items.id AND v.visibility='private'
+		AND (v.owner_id IS NULL OR v.owner_id<>?)))
+		GROUP BY t.id ORDER BY t.name_fold LIMIT 100000`, p.visibleArgs()...)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -2117,9 +2392,13 @@ func (s *Server) createTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var t models.Tag
-	if err := tx.QueryRowContext(r.Context(), `SELECT t.id,t.name,COUNT(it.item_id) FROM tags t
-		LEFT JOIN item_tags it ON it.tag_id=t.id WHERE t.name_fold=? GROUP BY t.id`,
-		db.FoldName(in.Name)).Scan(&t.ID, &t.Name, &t.Count); err != nil {
+	if err := tx.QueryRowContext(r.Context(), `SELECT t.id,t.name,COUNT(items.id) FROM tags t
+		LEFT JOIN item_tags it ON it.tag_id=t.id
+		LEFT JOIN items ON items.id=it.item_id AND (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
+		WHERE v.item_id=items.id AND v.visibility='private'
+		AND (v.owner_id IS NULL OR v.owner_id<>?)))
+		WHERE t.name_fold=? GROUP BY t.id`,
+		append(principalFrom(r.Context()).visibleArgs(), db.FoldName(in.Name))...).Scan(&t.ID, &t.Name, &t.Count); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -2135,6 +2414,9 @@ func (s *Server) createTag(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteTag(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
 	id, ok := pathID(r)
 	if !ok {
 		writeErr(w, 404, "not_found", "resource not found")
@@ -2927,6 +3209,13 @@ func (s *Server) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if visible, err := itemVisibleTo(ctx, s.DB, principalFrom(ctx), itemID); err != nil {
+		s.fail(w, err)
+		return
+	} else if !visible {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxPhotoBytes+(1<<20))
 	file, _, err := r.FormFile("file")
 	if err != nil {
@@ -3078,14 +3367,21 @@ func (s *Server) servePhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var filename, mime string
-	var size int64
-	err := s.DB.QueryRowContext(r.Context(), `SELECT filename,mime,size FROM photos WHERE id=?`, id).Scan(&filename, &mime, &size)
+	var size, itemID int64
+	err := s.DB.QueryRowContext(r.Context(), `SELECT filename,mime,size,item_id FROM photos WHERE id=?`, id).Scan(&filename, &mime, &size, &itemID)
 	if err == sql.ErrNoRows {
 		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
 	if err != nil {
 		s.fail(w, err)
+		return
+	}
+	if visible, err := itemVisibleTo(r.Context(), s.DB, principalFrom(r.Context()), itemID); err != nil {
+		s.fail(w, err)
+		return
+	} else if !visible {
+		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
 	base := filepath.Base(filename)
@@ -3138,6 +3434,13 @@ func (s *Server) deletePhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		s.fail(w, err)
+		return
+	}
+	if visible, err := itemVisibleTo(ctx, tx, principalFrom(ctx), itemID); err != nil {
+		s.fail(w, err)
+		return
+	} else if !visible {
+		writeErr(w, 404, "not_found", "resource not found")
 		return
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM photos WHERE id=?`, id); err != nil {
@@ -3269,6 +3572,13 @@ func (s *Server) createLoan(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	if visible, err := itemVisibleTo(r.Context(), tx, principalFrom(r.Context()), itemID); err != nil {
+		s.fail(w, err)
+		return
+	} else if !visible {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
 	var activeBorrower string
 	err = tx.QueryRowContext(r.Context(), `SELECT borrower FROM loans WHERE item_id=? AND returned_at IS NULL
 		ORDER BY id DESC LIMIT 1`, itemID).Scan(&activeBorrower)
@@ -3335,6 +3645,13 @@ func (s *Server) returnLoan(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	if visible, err := itemVisibleTo(ctx, tx, principalFrom(ctx), itemID); err != nil {
+		s.fail(w, err)
+		return
+	} else if !visible {
+		writeErr(w, 404, "not_found", "resource not found")
+		return
+	}
 	if returnedAt.Valid {
 		writeErr(w, 409, "conflict", "loan has already been returned")
 		return
@@ -3382,27 +3699,12 @@ func (s *Server) fetchLoan(ctx context.Context, q querier, id int64) (*models.Lo
 }
 
 func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
-	// Full literal queries chosen by switch: no SQL text is ever
-	// assembled from parts.
-	query := `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
-		loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
-		ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`
-	switch r.URL.Query().Get("active") {
-	case "":
-	case "false":
-		query = `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
-			loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
-			WHERE loans.returned_at IS NOT NULL
-			ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`
-	case "true":
-		query = `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
-			loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
-			WHERE loans.returned_at IS NULL
-			ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`
-	default:
+	active := r.URL.Query().Get("active")
+	if active != "" && active != "true" && active != "false" {
 		writeErr(w, 400, "validation", "active must be true or false")
 		return
 	}
+	fragArgs := principalFrom(r.Context()).visibleArgs()
 	// Bounded by default so a huge loan history cannot produce an
 	// unbounded response; clients page with limit/offset.
 	limit, offset := 1000, 0
@@ -3422,7 +3724,14 @@ func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = n
 	}
-	rows, err := s.DB.QueryContext(r.Context(), query, limit, offset)
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
+		loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
+		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
+		WHERE v.item_id=items.id AND v.visibility='private'
+		AND (v.owner_id IS NULL OR v.owner_id<>?)))
+		AND (?='' OR (?='true' AND loans.returned_at IS NULL)
+			OR (?='false' AND loans.returned_at IS NOT NULL))
+		ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`, append(fragArgs, active, active, active, limit, offset)...)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -3449,78 +3758,6 @@ func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, out)
-}
-
-// --- stats ---
-
-func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	var result map[string]any
-	// One read snapshot so totals and breakdowns agree with each
-	// other even while writes happen. The price bound
-	// (db.MaxPriceCents, enforced by validation and a CHECK
-	// constraint) keeps SUM(purchase_price_cents) far from int64
-	// overflow for any realistic inventory size.
-	err := s.readSnapshot(ctx, func(q querier) error {
-		var total, activeLoans int
-		var totalValue sql.NullInt64
-		if err := q.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(purchase_price_cents),0) FROM items`).
-			Scan(&total, &totalValue); err != nil {
-			return err
-		}
-		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM loans WHERE returned_at IS NULL`).Scan(&activeLoans); err != nil {
-			return err
-		}
-		by := func(query string) ([]map[string]any, error) {
-			rows, err := q.QueryContext(ctx, query)
-			if err != nil {
-				return nil, err
-			}
-			defer rows.Close()
-			out := []map[string]any{}
-			for rows.Next() {
-				var id sql.NullInt64
-				var name string
-				var count int
-				if err := rows.Scan(&id, &name, &count); err != nil {
-					return nil, err
-				}
-				entry := map[string]any{"name": name, "count": count}
-				if id.Valid {
-					entry["id"] = id.Int64
-				} else {
-					entry["id"] = nil
-				}
-				out = append(out, entry)
-			}
-			return out, rows.Err()
-		}
-		byCategory, err := by(`SELECT c.id, COALESCE(c.name,'Uncategorised'), COUNT(items.id)
-			FROM items LEFT JOIN categories c ON c.id=items.category_id
-			GROUP BY c.id ORDER BY COUNT(items.id) DESC, COALESCE(c.name_fold,'')`)
-		if err != nil {
-			return err
-		}
-		byLocation, err := by(`SELECT l.id, COALESCE(l.name,'No location'), COUNT(items.id)
-			FROM items LEFT JOIN locations l ON l.id=items.location_id
-			GROUP BY l.id ORDER BY COUNT(items.id) DESC, COALESCE(l.name,'No location') COLLATE NOCASE`)
-		if err != nil {
-			return err
-		}
-		result = map[string]any{
-			"total_items":       total,
-			"by_category":       byCategory,
-			"by_location":       byLocation,
-			"total_value_cents": totalValue.Int64,
-			"active_loans":      activeLoans,
-		}
-		return nil
-	})
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	writeJSON(w, 200, result)
 }
 
 // --- export / import ---
@@ -3556,11 +3793,13 @@ const exportItemsQuery = `SELECT items.id, items.title, items.creator, items.cat
 	items.location_id, COALESCE(l.name,''), items.barcode, items.isbn,
 	items.purchase_price_cents, items.purchase_date, items.purchase_source,
 	items.notes, items.rating, items.created_at, items.updated_at,
+	COALESCE(iv.visibility,'shared'), iv.owner_id,
 	COALESCE(export_tags.tags_json, '[]'),
 	COALESCE(export_photos.photo_ids_json, '[]')
 	FROM items
 	LEFT JOIN categories c ON c.id = items.category_id
 	LEFT JOIN locations l ON l.id = items.location_id
+	LEFT JOIN item_visibility iv ON iv.item_id = items.id
 	LEFT JOIN (
 		SELECT item_id, json_group_array(name) AS tags_json FROM (
 			SELECT it.item_id AS item_id, t.name AS name
@@ -3577,11 +3816,12 @@ func scanExportItem(rows *sql.Rows) (*models.Item, error) {
 	var it models.Item
 	var catID, locID, price sql.NullInt64
 	var rating sql.NullInt64
+	var owner sql.NullInt64
 	var tagsJSON, photoIDsJSON string
 	err := rows.Scan(&it.ID, &it.Title, &it.Creator, &catID, &it.CategoryName,
 		&it.Format, &it.Platform, &it.Condition, &locID, &it.LocationName,
 		&it.Barcode, &it.ISBN, &price, &it.PurchaseDate, &it.PurchaseSource,
-		&it.Notes, &rating, &it.CreatedAt, &it.UpdatedAt, &tagsJSON, &photoIDsJSON)
+		&it.Notes, &rating, &it.CreatedAt, &it.UpdatedAt, &it.Visibility, &owner, &tagsJSON, &photoIDsJSON)
 	if err != nil {
 		return nil, err
 	}
@@ -3597,6 +3837,9 @@ func scanExportItem(rows *sql.Rows) (*models.Item, error) {
 	if rating.Valid {
 		v := int(rating.Int64)
 		it.Rating = &v
+	}
+	if owner.Valid {
+		it.OwnerID = &owner.Int64
 	}
 	it.Tags = []string{}
 	it.PhotoIDs = []int64{}
@@ -3632,6 +3875,9 @@ func csvCell(v string) string {
 }
 
 func (s *Server) export(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
 	release := s.acquireHeavy(r.Context(), w, "export")
 	if release == nil {
 		return
@@ -3656,6 +3902,11 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 		wrote, err = s.streamExport(r.Context(), q, w, format)
 		return err
 	})
+	if err == nil && wrote {
+		// Export-reminder bookkeeping (see backup-status). Best
+		// effort: a settings write must not fail a completed export.
+		_ = db.SetSettingContext(context.WithoutCancel(r.Context()), s.DB, "last_export_at", now())
+	}
 	if err != nil {
 		if wrote {
 			// Headers/body already sent; the client sees a
@@ -3823,13 +4074,18 @@ func (s *Server) streamExport(ctx context.Context, q querier, w http.ResponseWri
 		return true, err
 	}
 	if err := section("locations",
-		`SELECT id,name,parent_id,notes FROM locations ORDER BY id`,
+		`SELECT locations.id,locations.name,locations.parent_id,locations.notes,
+		 COALESCE(lv.visibility,'shared'),lv.owner_id FROM locations
+		 LEFT JOIN location_visibility lv ON lv.location_id=locations.id ORDER BY locations.id`,
 		func(rows *sql.Rows) (any, error) {
 			var loc models.Location
-			var parent sql.NullInt64
-			err := rows.Scan(&loc.ID, &loc.Name, &parent, &loc.Notes)
+			var parent, owner sql.NullInt64
+			err := rows.Scan(&loc.ID, &loc.Name, &parent, &loc.Notes, &loc.Visibility, &owner)
 			if parent.Valid {
 				loc.ParentID = &parent.Int64
+			}
+			if owner.Valid {
+				loc.OwnerID = &owner.Int64
 			}
 			return loc, err
 		}); err != nil {
@@ -3980,6 +4236,16 @@ func validateImport(doc *ExportDoc) string {
 			return fmt.Sprintf("location %d: %s", loc.ID, msg)
 		}
 		loc.Name, loc.Notes = in.Name, in.Notes
+		loc.Visibility = strings.ToLower(strings.TrimSpace(loc.Visibility))
+		if loc.Visibility == "" {
+			loc.Visibility = "shared" // pre-household export
+		}
+		if loc.Visibility != "shared" && loc.Visibility != "private" {
+			return fmt.Sprintf("location %d: visibility must be shared or private", loc.ID)
+		}
+		if loc.OwnerID != nil && *loc.OwnerID <= 0 {
+			return fmt.Sprintf("location %d: owner_id must be a positive integer", loc.ID)
+		}
 		if loc.ParentID != nil {
 			if *loc.ParentID <= 0 || !locationSet[*loc.ParentID] {
 				return fmt.Sprintf("location %d: parent_id %d is not in the import", loc.ID, *loc.ParentID)
@@ -4087,6 +4353,16 @@ func validateImport(doc *ExportDoc) string {
 		if it.LocationID != nil && !locationSet[*it.LocationID] {
 			return fmt.Sprintf("item %d: location_id %d is not in the import", it.ID, *it.LocationID)
 		}
+		it.Visibility = strings.ToLower(strings.TrimSpace(it.Visibility))
+		if it.Visibility == "" {
+			it.Visibility = "shared" // pre-household export
+		}
+		if it.Visibility != "shared" && it.Visibility != "private" {
+			return fmt.Sprintf("item %d: visibility must be shared or private", it.ID)
+		}
+		if it.OwnerID != nil && *it.OwnerID <= 0 {
+			return fmt.Sprintf("item %d: owner_id must be a positive integer", it.ID)
+		}
 		for _, f := range []struct{ name, v string }{
 			{"created_at", it.CreatedAt}, {"updated_at", it.UpdatedAt}} {
 			if f.v != "" && !validDate(f.v) {
@@ -4191,6 +4467,9 @@ func validateImport(doc *ExportDoc) string {
 }
 
 func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
 	release := s.acquireHeavy(r.Context(), w, "import")
 	if release == nil {
 		return
@@ -4261,11 +4540,19 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Full literal statements: no SQL text is assembled from parts.
-	for _, stmt := range []string{
+	dropStmts := []string{
 		`DROP TRIGGER IF EXISTS items_fts_ai`,
 		`DROP TRIGGER IF EXISTS items_fts_ad`,
 		`DROP TRIGGER IF EXISTS items_fts_au`,
-	} {
+	}
+	// Delta-sync triggers would record one change per imported row;
+	// drop them too and leave a single reset marker (below) so sync
+	// clients take a fresh snapshot instead of replaying the import.
+	for _, stmt := range db.SyncTriggerSQL {
+		name := strings.Fields(stmt)[2]
+		dropStmts = append(dropStmts, "DROP TRIGGER IF EXISTS "+name)
+	}
+	for _, stmt := range dropStmts {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			s.fail(w, err)
 			return
@@ -4322,6 +4609,15 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 			failImport("location", err)
 			return
 		}
+		owner, err := importOwner(ctx, tx, loc.OwnerID)
+		if err != nil {
+			failImport("location owner", err)
+			return
+		}
+		if err := setLocationVisibility(ctx, tx, loc.ID, loc.Visibility, owner); err != nil {
+			failImport("location visibility", err)
+			return
+		}
 	}
 	// Tags first (preserving IDs, including ones no item uses) so
 	// the tag writer below reuses them by folded name.
@@ -4371,6 +4667,15 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 			failImport("item", err)
 			return
 		}
+		owner, err := importOwner(ctx, tx, it.OwnerID)
+		if err != nil {
+			failImport("item owner", err)
+			return
+		}
+		if err := setItemVisibility(ctx, tx, it.ID, it.Visibility, owner); err != nil {
+			failImport("item visibility", err)
+			return
+		}
 		if err := tw.setNew(it.ID, it.Tags); err != nil {
 			failImport("item tags", err)
 			return
@@ -4411,6 +4716,21 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	for _, stmt := range db.SyncTriggerSQL {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			s.fail(w, err)
+			return
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_changes`); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('reset',0,'reset',?)`, ts); err != nil {
+		s.fail(w, err)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		failImport("import", err)
 		return
@@ -4430,6 +4750,24 @@ func (s *Server) importData(w http.ResponseWriter, r *http.Request) {
 		},
 		"note": "photo files are not part of JSON import; existing photo records and files were cleared",
 	})
+}
+
+// importOwner maps an exported owner_id to a household user on this
+// server. Household users are not part of export/import, so an owner
+// that does not exist here becomes null: a private item stays private
+// (admin-only) rather than becoming shared or failing the import.
+func importOwner(ctx context.Context, tx *sql.Tx, owner *int64) (*int64, error) {
+	if owner == nil {
+		return nil, nil
+	}
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM household_users WHERE id=?`, *owner).Scan(&n); err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	return owner, nil
 }
 
 // captureFTSTriggers returns the current FTS trigger definitions so

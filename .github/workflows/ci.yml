@@ -61,7 +61,7 @@ jobs:
               server/*) server=true; macos=true ;;
               android/*) android=true ;;
               Formula/*) macos=true ;;
-              .github/workflows/ci.yml|.github/actions/*) server=true; macos=true; android=true ;;
+              .github/workflows/ci.yml|.github/workflows/release.yml|.github/actions/*) server=true; macos=true; android=true ;;
               .github/go-tools/*) server=true ;;
             esac
           done < <(printf '%s\n' "$files")

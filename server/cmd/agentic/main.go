@@ -73,6 +73,10 @@ func main() {
 		err = restoreCmd(args)
 	case "doctor":
 		err = doctorCmd(args)
+	case "user":
+		err = userCmd(args)
+	case "verify-backup":
+		err = verifyBackupCmd(args)
 	case "version", "--version", "-version":
 		if len(args) > 0 {
 			fmt.Fprintf(os.Stderr, "unexpected arguments: %v\n", args)
@@ -100,6 +104,9 @@ const usage = `Usage:
   agentic backup <path.db|path.tar.gz> [--data-dir DIR]
   agentic restore <path.db|path.tar.gz> [--data-dir DIR] [--force]
   agentic doctor [--data-dir DIR]
+  agentic user add <name> [--role member|readonly] [--data-dir DIR]
+  agentic user list|rotate <name>|remove <name> [--data-dir DIR]
+  agentic verify-backup <path.db|path.tar.gz>
   agentic version
 
 Environment:
@@ -119,6 +126,19 @@ Environment:
                     it on, false forces it off (flag --mdns wins)
   AGENTIC_MDNS_NAME advertised discovery name (flag --mdns-name
                     wins); default "agentic on <hostname>"
+  AGENTIC_BACKUP_DIR automatic backup directory (flag --backup-dir
+                    wins); default <data-dir>/backups
+  AGENTIC_BACKUP_INTERVAL
+                    automatic backup interval as a duration
+                    (default 24h; "off" disables; flag
+                    --backup-interval wins). Each automatic backup
+                    is restore-tested after it is written.
+  AGENTIC_BACKUP_RETAIN
+                    automatic backups to keep (default 7; flag
+                    --backup-retain wins)
+  AGENTIC_EXPORT_REMINDER_DAYS
+                    days after which backup-status flags an export
+                    reminder (default 30)
 `
 
 func parseFlags(name string, args []string, withAddr bool) (config.Config, []string, error) {
@@ -132,6 +152,14 @@ func parseFlags(name string, args []string, withAddr bool) (config.Config, []str
 			"advertise _agentic._tcp over mDNS for local-network discovery (default: on only when bound non-loopback; --mdns=false disables)")
 		fs.StringVar(&cfg.MDNSName, "mdns-name", cfg.MDNSName,
 			"advertised discovery name (default \"agentic on <hostname>\")")
+		fs.StringVar(&cfg.BackupDir, "backup-dir", cfg.BackupDir,
+			"automatic backup directory (default <data-dir>/backups)")
+		fs.StringVar(&cfg.BackupInterval, "backup-interval", cfg.BackupInterval,
+			"automatic backup interval, e.g. 24h (off disables)")
+		fs.StringVar(&cfg.BackupRetain, "backup-retain", cfg.BackupRetain,
+			"automatic backups to keep")
+		fs.StringVar(&cfg.ExportReminderDays, "export-reminder-days", cfg.ExportReminderDays,
+			"days before an export reminder is due")
 	}
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "data directory")
 	if err := fs.Parse(args); err != nil {
@@ -266,6 +294,18 @@ func serve(args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	backupInterval, err := cfg.BackupIntervalDuration()
+	if err != nil {
+		return err
+	}
+	backupRetain, err := cfg.BackupRetainCount()
+	if err != nil {
+		return err
+	}
+	exportReminderDays, err := cfg.ExportReminderDayCount()
+	if err != nil {
+		return err
+	}
 	// Validate the mDNS setting now; whether auto advertising is
 	// on is decided after binding, from the bound address (a
 	// hostname can resolve to loopback).
@@ -347,7 +387,8 @@ func serve(args []string, log *slog.Logger) error {
 		}
 	}
 
-	srv := &api.Server{DB: conn, DataDir: cfg.DataDir, Version: Version, EnvToken: cfg.TokenEnv, Log: log, TrustedProxies: trustedProxies}
+	srv := &api.Server{DB: conn, DataDir: cfg.DataDir, Version: Version, EnvToken: cfg.TokenEnv, Log: log, TrustedProxies: trustedProxies,
+		BackupInterval: backupInterval, ExportReminderDays: exportReminderDays}
 	// Remove photo files orphaned by a crash before serving (the
 	// lock guarantees no other server is uploading), then hourly
 	// with an age guard that protects in-flight uploads.
@@ -370,6 +411,7 @@ func serve(args []string, log *slog.Logger) error {
 			}
 		}
 	}()
+	startBackupScheduler(gcCtx, conn, cfg, backupInterval, backupRetain, exportReminderDays, srv, log)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Handler(),
@@ -520,6 +562,9 @@ func tokenCmd(args []string) error {
 	if err := db.SetSetting(conn, db.TokenHashKey, auth.Hash(token)); err != nil {
 		return err
 	}
+	// Rotating the admin token also ends admin web-UI sessions
+	// (best effort: the table may not exist on a pre-web database).
+	_, _ = conn.Exec(`DELETE FROM web_sessions WHERE user_id=0`)
 	fmt.Println(token)
 	fmt.Fprintln(os.Stderr, "New API token generated (only its hash is stored). Any previous token no longer works.")
 	if cfg.TokenEnv != "" {
@@ -577,6 +622,10 @@ func isTarPath(path string) bool {
 // a photo uploaded mid-backup may be included without its row or
 // vice versa, which restore tolerates).
 func backup(conn *sql.DB, dataDir, dest string) error {
+	return backupInternal(conn, dataDir, dest, false)
+}
+
+func backupInternal(conn *sql.DB, dataDir, dest string, quiet bool) error {
 	if _, err := os.Stat(dest); err == nil {
 		return fmt.Errorf("refusing to overwrite existing file %s", dest)
 	}
@@ -610,7 +659,9 @@ func backup(conn *sql.DB, dataDir, dest string) error {
 	}
 	if !isTar {
 		syncDirPath(filepath.Dir(dest))
-		fmt.Println("Backup written to", dest, "(database only; use a .tar.gz path to include photos)")
+		if !quiet {
+			fmt.Println("Backup written to", dest, "(database only; use a .tar.gz path to include photos)")
+		}
 		return nil
 	}
 	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -700,7 +751,9 @@ func backup(conn *sql.DB, dataDir, dest string) error {
 	}
 	complete = true
 	syncDirPath(filepath.Dir(dest))
-	fmt.Println("Backup written to", dest, "(database + photos)")
+	if !quiet {
+		fmt.Println("Backup written to", dest, "(database + photos)")
+	}
 	return nil
 }
 
@@ -1071,13 +1124,26 @@ var expectedColumns = map[string][]string{
 	"items": {"id", "title", "creator", "category_id", "format", "platform", "condition",
 		"location_id", "barcode", "isbn", "purchase_price_cents", "purchase_date",
 		"purchase_source", "notes", "rating", "created_at", "updated_at"},
-	"tags":             {"id", "name"},
-	"item_tags":        {"item_id", "tag_id"},
-	"photos":           {"id", "item_id", "filename", "mime", "size", "created_at"},
-	"loans":            {"id", "item_id", "borrower", "loaned_at", "due_at", "returned_at", "notes"},
-	"settings":         {"key", "value"},
-	"idempotency_keys": {"key", "method", "path", "request_hash", "status", "content_type", "response_body", "created_at", "owner_token", "lease_expires_at"},
-	"crash_reports":    {"id", "client_report_id", "occurred_at", "created_at", "app_version", "android_version", "device_model", "exception_type", "stack_trace"},
+	"tags":                {"id", "name"},
+	"item_tags":           {"item_id", "tag_id"},
+	"photos":              {"id", "item_id", "filename", "mime", "size", "created_at"},
+	"loans":               {"id", "item_id", "borrower", "loaned_at", "due_at", "returned_at", "notes"},
+	"settings":            {"key", "value"},
+	"idempotency_keys":    {"key", "method", "path", "request_hash", "status", "content_type", "response_body", "created_at", "owner_token", "lease_expires_at"},
+	"crash_reports":       {"id", "client_report_id", "occurred_at", "created_at", "app_version", "android_version", "device_model", "exception_type", "stack_trace"},
+	"household_users":     {"id", "name", "name_fold", "token_hash", "role", "created_at", "revoked_at"},
+	"item_visibility":     {"item_id", "owner_id", "visibility"},
+	"location_visibility": {"location_id", "owner_id", "visibility"},
+	"sync_changes":        {"seq", "entity", "entity_id", "action", "changed_at"},
+	"web_sessions":        {"token_hash", "user_id", "token_fingerprint", "created_at", "expires_at"},
+}
+
+// optionalAuxTables may be absent in older backups and are recreated
+// on first serve (see db.ensureAuxTables).
+var optionalAuxTables = map[string]bool{
+	"idempotency_keys": true, "crash_reports": true, "household_users": true,
+	"item_visibility": true, "location_visibility": true,
+	"sync_changes": true, "web_sessions": true,
 }
 
 func validateRestoredDB(path string) error {
@@ -1112,7 +1178,7 @@ func validateRestoredDB(path string) error {
 			return err
 		}
 		if len(cols) == 0 {
-			if table == "idempotency_keys" || table == "crash_reports" {
+			if optionalAuxTables[table] {
 				continue
 			}
 			return fmt.Errorf("missing table %s", table)
@@ -1248,6 +1314,16 @@ func tableColumns(conn *sql.DB, table string) ([]string, error) {
 		query = `PRAGMA table_info(idempotency_keys)`
 	case "crash_reports":
 		query = `PRAGMA table_info(crash_reports)`
+	case "web_sessions":
+		query = `PRAGMA table_info(web_sessions)`
+	case "sync_changes":
+		query = `PRAGMA table_info(sync_changes)`
+	case "location_visibility":
+		query = `PRAGMA table_info(location_visibility)`
+	case "item_visibility":
+		query = `PRAGMA table_info(item_visibility)`
+	case "household_users":
+		query = `PRAGMA table_info(household_users)`
 	default:
 		return nil, fmt.Errorf("unknown table %q", table)
 	}
@@ -1426,6 +1502,21 @@ var expectedSchema = map[string]map[string]colSpec{
 		"created_at": col("TEXT", true), "app_version": col("TEXT", true),
 		"android_version": col("TEXT", true), "device_model": col("TEXT", true),
 		"exception_type": col("TEXT", true), "stack_trace": col("TEXT", true)},
+	"household_users": {"id": pkCol("INTEGER", 1), "name": col("TEXT", true),
+		"name_fold": col("TEXT", true), "token_hash": col("TEXT", true),
+		"role": col("TEXT", true), "created_at": col("TEXT", true),
+		"revoked_at": col("TEXT", true)},
+	"item_visibility": {"item_id": pkCol("INTEGER", 1),
+		"owner_id": col("INTEGER", false), "visibility": col("TEXT", true)},
+	"location_visibility": {"location_id": pkCol("INTEGER", 1),
+		"owner_id": col("INTEGER", false), "visibility": col("TEXT", true)},
+	"sync_changes": {"seq": pkCol("INTEGER", 1), "entity": col("TEXT", true),
+		"entity_id": col("INTEGER", true), "action": col("TEXT", true),
+		"changed_at": col("TEXT", true)},
+	"web_sessions": {"token_hash": pkCol("TEXT", 1),
+		"user_id": col("INTEGER", true), "token_fingerprint": col("TEXT", true),
+		"created_at": col("TEXT", true),
+		"expires_at": col("TEXT", true)},
 }
 
 // optionalColumns may be absent in older backups (added later with
@@ -1436,9 +1527,7 @@ var optionalColumns = map[string]map[string]bool{
 	"idempotency_keys": {"owner_token": true, "lease_expires_at": true},
 }
 
-var optionalTables = map[string]bool{
-	"idempotency_keys": true, "crash_reports": true,
-}
+var optionalTables = optionalAuxTables
 
 // expectedFKs: "from->table.to:ON DELETE action" per table.
 var expectedFKs = map[string][]string{
@@ -1448,6 +1537,10 @@ var expectedFKs = map[string][]string{
 	"item_tags": {"item_id->items.id:CASCADE", "tag_id->tags.id:CASCADE"},
 	"photos":    {"item_id->items.id:CASCADE"},
 	"loans":     {"item_id->items.id:CASCADE"},
+	"item_visibility": {"item_id->items.id:CASCADE",
+		"owner_id->household_users.id:SET NULL"},
+	"location_visibility": {"location_id->locations.id:CASCADE",
+		"owner_id->household_users.id:SET NULL"},
 }
 
 // expectedChecks: substrings (normalised) that must appear, and the
@@ -1456,13 +1549,17 @@ var expectedChecks = map[string]struct {
 	count     int
 	fragments []string
 }{
-	"categories":    {1, []string{"check(length(name)>0)"}},
-	"locations":     {1, []string{"check(length(name)>0)"}},
-	"tags":          {1, []string{"check(length(name)>0)"}},
-	"items":         {3, []string{"check(length(title)>0)", "purchase_price_cents>=0", "rating>=0"}},
-	"photos":        {2, []string{"check(length(filename)>0)", "check(size>0)"}},
-	"loans":         {1, []string{"check(length(borrower)>0)"}},
-	"crash_reports": {1, []string{"check(length(stack_trace)>0)"}},
+	"categories":          {1, []string{"check(length(name)>0)"}},
+	"locations":           {1, []string{"check(length(name)>0)"}},
+	"tags":                {1, []string{"check(length(name)>0)"}},
+	"items":               {3, []string{"check(length(title)>0)", "purchase_price_cents>=0", "rating>=0"}},
+	"photos":              {2, []string{"check(length(filename)>0)", "check(size>0)"}},
+	"loans":               {1, []string{"check(length(borrower)>0)"}},
+	"crash_reports":       {1, []string{"check(length(stack_trace)>0)"}},
+	"household_users":     {3, []string{"check(length(name)>0)", "check(length(token_hash)>0)", "role in('member','readonly')"}},
+	"item_visibility":     {1, []string{"visibility in('shared','private')"}},
+	"location_visibility": {1, []string{"visibility in('shared','private')"}},
+	"sync_changes":        {2, []string{"check(length(entity)>0)", "action in('upsert','delete','reset')"}},
 }
 
 type indexSpec struct {
@@ -1473,23 +1570,29 @@ type indexSpec struct {
 }
 
 var expectedIndexes = map[string]indexSpec{
-	"idx_items_category":          {"items", "category_id", false, ""},
-	"idx_items_location":          {"items", "location_id", false, ""},
-	"idx_items_barcode":           {"items", "barcode", false, ""},
-	"idx_items_title":             {"items", "title,id", false, ""},
-	"idx_items_created":           {"items", "created_at,id", false, ""},
-	"idx_items_updated":           {"items", "updated_at,id", false, ""},
-	"idx_item_tags_tag":           {"item_tags", "tag_id,item_id", false, ""},
-	"idx_photos_item":             {"photos", "item_id,id", false, ""},
-	"idx_locations_parent":        {"locations", "parent_id", false, ""},
-	"idx_loans_item_active":       {"loans", "item_id,returned_at", false, ""},
-	"idx_loans_active":            {"loans", "returned_at,loaned_at,id", false, ""},
-	"idx_categories_name_fold":    {"categories", "name_fold", true, ""},
-	"idx_tags_name_fold":          {"tags", "name_fold", true, ""},
-	"idx_loans_one_active":        {"loans", "item_id", true, "where returned_at is null"},
-	"idx_idempotency_created":     {"idempotency_keys", "created_at", false, ""},
-	"idx_crash_reports_client_id": {"crash_reports", "client_report_id", true, "where client_report_id<>''"},
-	"idx_crash_reports_created":   {"crash_reports", "created_at,id", false, ""},
+	"idx_items_category":             {"items", "category_id", false, ""},
+	"idx_items_location":             {"items", "location_id", false, ""},
+	"idx_items_barcode":              {"items", "barcode", false, ""},
+	"idx_items_title":                {"items", "title,id", false, ""},
+	"idx_items_created":              {"items", "created_at,id", false, ""},
+	"idx_items_updated":              {"items", "updated_at,id", false, ""},
+	"idx_item_tags_tag":              {"item_tags", "tag_id,item_id", false, ""},
+	"idx_photos_item":                {"photos", "item_id,id", false, ""},
+	"idx_locations_parent":           {"locations", "parent_id", false, ""},
+	"idx_loans_item_active":          {"loans", "item_id,returned_at", false, ""},
+	"idx_loans_active":               {"loans", "returned_at,loaned_at,id", false, ""},
+	"idx_categories_name_fold":       {"categories", "name_fold", true, ""},
+	"idx_tags_name_fold":             {"tags", "name_fold", true, ""},
+	"idx_loans_one_active":           {"loans", "item_id", true, "where returned_at is null"},
+	"idx_idempotency_created":        {"idempotency_keys", "created_at", false, ""},
+	"idx_crash_reports_client_id":    {"crash_reports", "client_report_id", true, "where client_report_id<>''"},
+	"idx_crash_reports_created":      {"crash_reports", "created_at,id", false, ""},
+	"idx_household_users_name_fold":  {"household_users", "name_fold", true, ""},
+	"idx_household_users_token_hash": {"household_users", "token_hash", true, ""},
+	"idx_item_visibility_owner":      {"item_visibility", "owner_id,visibility", false, ""},
+	"idx_location_visibility_owner":  {"location_visibility", "owner_id,visibility", false, ""},
+	"idx_sync_changes_entity":        {"sync_changes", "entity,entity_id,seq", false, ""},
+	"idx_web_sessions_expires":       {"web_sessions", "expires_at", false, ""},
 }
 
 // normalizeSQL lowercases and removes whitespace around punctuation
@@ -1582,25 +1685,34 @@ func validateSchemaDefinitions(conn *sql.DB, version int) error {
 			return fmt.Errorf("unexpected %s %s in backup", o.typ, o.name)
 		}
 	}
-	// Triggers: exactly the three FTS triggers, bodies canonical.
+	// Triggers: the three FTS triggers plus either none (older
+	// backup) or the complete canonical delta-sync trigger set.
 	if version >= 1 {
-		if len(triggers) != 3 {
-			return fmt.Errorf("backup has %d triggers, want exactly the 3 FTS triggers", len(triggers))
+		if len(triggers) != 3 && len(triggers) != 3+len(db.SyncTriggerSQL) {
+			return fmt.Errorf("backup has %d triggers, want the 3 FTS triggers plus optionally the %d sync triggers", len(triggers), len(db.SyncTriggerSQL))
 		}
 		canonical := map[string]string{}
-		for _, stmt := range db.FTSTriggerSQL {
+		canonicalTable := map[string]string{}
+		for _, stmt := range append(append([]string{}, db.FTSTriggerSQL...), db.SyncTriggerSQL...) {
 			norm := normalizeSQL(stmt)
 			// "create trigger <name> ..."
 			parts := strings.SplitN(norm, " ", 4)
 			canonical[parts[2]] = norm
+			// "... on <table> begin ..." — record the table too.
+			if i := strings.Index(norm, " on "); i >= 0 {
+				rest := norm[i+4:]
+				if j := strings.Index(rest, " "); j >= 0 {
+					canonicalTable[parts[2]] = rest[:j]
+				}
+			}
 		}
 		for name, o := range triggers {
 			want, ok := canonical[name]
 			if !ok {
 				return fmt.Errorf("unexpected trigger %s in backup", name)
 			}
-			if o.tbl != "items" {
-				return fmt.Errorf("trigger %s is on %s, want items", name, o.tbl)
+			if wantTbl := canonicalTable[name]; wantTbl != "" && o.tbl != wantTbl {
+				return fmt.Errorf("trigger %s is on %s, want %s", name, o.tbl, wantTbl)
 			}
 			got := normalizeSQL(o.sql)
 			if got == want {
@@ -1614,7 +1726,7 @@ func validateSchemaDefinitions(conn *sql.DB, version int) error {
 					"after update on items", 1) {
 				continue
 			}
-			return fmt.Errorf("trigger %s definition does not match the expected FTS trigger", name)
+			return fmt.Errorf("trigger %s definition does not match the expected trigger", name)
 		}
 	} else if len(triggers) > 0 {
 		return fmt.Errorf("unexpected triggers in backup")
@@ -1738,7 +1850,7 @@ func validateTableDefinition(conn *sql.DB, table string, wantCols map[string]col
 			idxRows.Close()
 			return fmt.Errorf("table %s has an unexpected UNIQUE constraint (%s)", table, name)
 		}
-		if origin == "pk" && table != "settings" && table != "item_tags" && table != "idempotency_keys" {
+		if origin == "pk" && table != "settings" && table != "item_tags" && table != "idempotency_keys" && table != "web_sessions" {
 			idxRows.Close()
 			return fmt.Errorf("table %s has an unexpected primary-key index %s", table, name)
 		}

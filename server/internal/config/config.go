@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // DefaultAddr binds loopback only; LAN access is an explicit opt-in
@@ -31,6 +33,15 @@ type Config struct {
 	// (AGENTIC_MDNS_NAME / --mdns-name); empty means
 	// "agentic on <hostname>".
 	MDNSName string
+	// Automatic backups (serve only). BackupDir empty means
+	// <data-dir>/backups. BackupInterval is a Go duration ("24h");
+	// "0"/"off" disables automatic backups. BackupRetain is how many
+	// automatic backups to keep. ExportReminderDays is the age after
+	// which backup-status flags an export reminder.
+	BackupDir          string
+	BackupInterval     string
+	BackupRetain       string
+	ExportReminderDays string
 }
 
 // DefaultDataDir returns the per-OS data directory.
@@ -73,6 +84,19 @@ func FromEnv() Config {
 	cfg.TrustedProxies = strings.TrimSpace(os.Getenv("AGENTIC_TRUSTED_PROXIES"))
 	cfg.MDNS = strings.TrimSpace(os.Getenv("AGENTIC_MDNS"))
 	cfg.MDNSName = strings.TrimSpace(os.Getenv("AGENTIC_MDNS_NAME"))
+	cfg.BackupDir = strings.TrimSpace(os.Getenv("AGENTIC_BACKUP_DIR"))
+	cfg.BackupInterval = strings.TrimSpace(os.Getenv("AGENTIC_BACKUP_INTERVAL"))
+	if cfg.BackupInterval == "" {
+		cfg.BackupInterval = "24h"
+	}
+	cfg.BackupRetain = strings.TrimSpace(os.Getenv("AGENTIC_BACKUP_RETAIN"))
+	if cfg.BackupRetain == "" {
+		cfg.BackupRetain = "7"
+	}
+	cfg.ExportReminderDays = strings.TrimSpace(os.Getenv("AGENTIC_EXPORT_REMINDER_DAYS"))
+	if cfg.ExportReminderDays == "" {
+		cfg.ExportReminderDays = "30"
+	}
 	return cfg
 }
 
@@ -156,4 +180,48 @@ func ParseTrustedProxies(s string) ([]netip.Prefix, error) {
 		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
 	}
 	return out, nil
+}
+
+// BackupIntervalDuration parses BackupInterval. Zero means automatic
+// backups are disabled. A positive interval below a minute is
+// rejected: it would churn the disk for no benefit.
+func (c Config) BackupIntervalDuration() (time.Duration, error) {
+	switch strings.ToLower(strings.TrimSpace(c.BackupInterval)) {
+	case "", "0", "off", "false", "no":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(c.BackupInterval))
+	if err != nil {
+		return 0, fmt.Errorf("invalid backup interval %q (want a duration like 24h, or off): %w", c.BackupInterval, err)
+	}
+	if d < time.Minute {
+		return 0, fmt.Errorf("backup interval %q is too short (minimum 1m, or off)", c.BackupInterval)
+	}
+	return d, nil
+}
+
+// BackupRetainCount parses BackupRetain (1..365).
+func (c Config) BackupRetainCount() (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(c.BackupRetain))
+	if err != nil || n < 1 || n > 365 {
+		return 0, fmt.Errorf("invalid backup retain count %q (want 1-365)", c.BackupRetain)
+	}
+	return n, nil
+}
+
+// ExportReminderDayCount parses ExportReminderDays (1..3650).
+func (c Config) ExportReminderDayCount() (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(c.ExportReminderDays))
+	if err != nil || n < 1 || n > 3650 {
+		return 0, fmt.Errorf("invalid export reminder days %q (want 1-3650)", c.ExportReminderDays)
+	}
+	return n, nil
+}
+
+// ResolvedBackupDir is BackupDir, or <data-dir>/backups.
+func (c Config) ResolvedBackupDir() string {
+	if strings.TrimSpace(c.BackupDir) != "" {
+		return c.BackupDir
+	}
+	return filepath.Join(c.DataDir, "backups")
 }

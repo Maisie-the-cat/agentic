@@ -14,8 +14,11 @@ android {
         applicationId = "com.agentic.inventory"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        // Release pipeline overrides these from the git tag
+        // (AGENTIC_VERSION_NAME / AGENTIC_VERSION_CODE); local and
+        // CI builds keep the defaults.
+        versionCode = System.getenv("AGENTIC_VERSION_CODE")?.toIntOrNull() ?: 1
+        versionName = System.getenv("AGENTIC_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.1.0"
         vectorDrawables { useSupportLibrary = true }
         // Bundled ML Kit ships a native barcode model per ABI; x86/x86_64
         // (emulator-only) copies add ~12 MB to a sideloaded APK. ARM only:
