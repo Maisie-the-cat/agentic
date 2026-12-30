@@ -210,6 +210,53 @@ class WearLogicTest {
     }
 
     @Test
+    fun `glance display never shows previous identity or unknown counts`() {
+        val stored = snapshotFrom(
+            StatsDto(totalItems = 10, activeLoans = 3),
+            listOf(loan(1, "2026-12-28", title = "Dune")),
+            today, nowMillis = 99,
+        )
+        // Configured with its own snapshot: shown as-is.
+        assertEquals(stored, displaySnapshot(stored, settingsConfigured = true))
+        // Unconfigured (incl. corruption / key loss emptying the
+        // settings): set-up, never the stored numbers/title.
+        val unconfigured = displaySnapshot(stored, settingsConfigured = false)
+        assertFalse(unconfigured.configured)
+        assertEquals("Set up", unconfigured.complicationShortText())
+        assertEquals("", unconfigured.nextDueTitle)
+        // Configured but no snapshot for this identity yet:
+        // awaiting refresh, not "Set up" and not "Nothing out".
+        val awaiting = displaySnapshot(
+            GlanceSnapshot(), settingsConfigured = true,
+        )
+        assertTrue(awaiting.awaitingRefresh)
+        assertEquals("Refresh", awaiting.complicationShortText())
+        assertTrue(
+            awaiting.complicationLongText(today).contains("refresh")
+        )
+    }
+
+    @Test
+    fun `snapshot identity matching is strict`() {
+        assertTrue(snapshotIdentityMatches("abc", "abc"))
+        assertTrue(snapshotIdentityMatches("", null))
+        assertFalse(snapshotIdentityMatches("abc", "def"))
+        assertFalse(snapshotIdentityMatches("abc", null))
+        assertFalse(snapshotIdentityMatches("", "abc"))
+        // Pre-identity snapshot: owner unknown, matches nothing.
+        assertFalse(snapshotIdentityMatches(null, "abc"))
+        assertFalse(snapshotIdentityMatches(null, null))
+        // Saving: fresh fetch may adopt a missing pin; an
+        // unconfigured or previous-server fetch never stores.
+        assertTrue(canSaveSnapshot(null, "abc"))
+        assertTrue(canSaveSnapshot("abc", "abc"))
+        assertFalse(canSaveSnapshot("abc", "def"))
+        assertFalse(canSaveSnapshot("", "abc"))
+        assertFalse(canSaveSnapshot(null, null))
+        assertFalse(canSaveSnapshot("abc", null))
+    }
+
+    @Test
     fun `phone settings must be fresh and not a replay`() {
         val now = 1_000_000_000L
         assertTrue(isFreshPhoneSettings(now - 60_000, now, 0))

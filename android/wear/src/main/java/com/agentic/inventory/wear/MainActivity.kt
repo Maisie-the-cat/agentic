@@ -287,13 +287,20 @@ private fun WearApp() {
                         } else {
                             val snapshot = stats?.let {
                                 snapshotFrom(it, loans, today, 0)
-                            } ?: SnapshotStore.loadFor(
-                                    context, settings.identityHash(),
+                            } ?: displaySnapshot(
+                                    SnapshotStore.loadFor(
+                                        context, settings.identityHash(),
+                                    ),
+                                    settings.isConfigured,
                                 )
                             item {
                                 Body(
-                                    "${snapshot.totalItems} items · " +
-                                        snapshot.complicationShortText()
+                                    if (snapshot.awaitingRefresh) {
+                                        "Tap Refresh to load loans"
+                                    } else {
+                                        "${snapshot.totalItems} items · " +
+                                            snapshot.complicationShortText()
+                                    }
                                 )
                             }
                             if (snapshot.nextDueTitle.isNotBlank()) {
@@ -474,6 +481,15 @@ private fun WearApp() {
                                             candidate.health()
                                             candidate.stats()
                                             store.save(server, token)
+                                            // Identity may have changed:
+                                            // the tile/complication must
+                                            // stop showing the previous
+                                            // server at once, not at the
+                                            // hourly refresh (the fetch
+                                            // below may also fail).
+                                            requestGlanceUpdate(
+                                                context.applicationContext,
+                                            )
                                             LoanReminderWorker.schedule(context)
                                             message = "Connected and saved."
                                             stats = null
@@ -505,6 +521,12 @@ private fun WearApp() {
                                 onClear = {
                                     scope.launch {
                                         store.clear()
+                                        // As save: drop the previous
+                                        // server from tile/complication
+                                        // now, not at the hourly refresh.
+                                        requestGlanceUpdate(
+                                            context.applicationContext,
+                                        )
                                         stats = null
                                         loans = emptyList()
                                         items = emptyList()

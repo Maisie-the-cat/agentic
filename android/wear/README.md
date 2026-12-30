@@ -61,10 +61,22 @@ render the last snapshot written by the app or the reminder
 worker (counts and next-due title/borrower only, never the
 token), refreshed hourly by the system and immediately after
 every successful fetch. The snapshot is pinned to the server it
-came from: changing server/token clears it at once rather than
-showing the previous server's numbers, and the reminder worker
-retries only transient failures (network/429/5xx), not a rejected
-token or other permanent errors.
+came from, and every tile/complication request re-checks it
+against the settings as they are at that moment: changing
+server/token (on the watch or sent from the phone) or forgetting
+the server clears it and requests an immediate re-render rather
+than showing the previous server's numbers until the hourly
+refresh, and settings emptied without a save/clear (DataStore
+corruption, Keystore key loss) or a pre-identity snapshot from an
+old install likewise read as set-up. A configured server with no
+snapshot fetched for it yet reads as "Refresh", not as an empty
+library. One honest bound: Wear OS may keep showing its last
+rendered tile until it chooses to re-render despite the refresh
+request — that window is the platform's, and every identity-change
+path requests the refresh immediately to keep it as short as
+possible. The reminder worker retries only transient failures
+(network/429/5xx), not a rejected token or other permanent
+errors.
 
 ## Networking / security notes
 

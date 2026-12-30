@@ -91,8 +91,17 @@ the watch also works. Full detail and the unverified-on-hardware list:
   no sync, screen refresh, image loading or data collection runs
   behind the lock screen (navigation and half-typed edits survive
   via saved state; transient screen state may reset) — and while
-  the setting is on the window is flagged secure, so screenshots
-  and the recents thumbnail are blocked.
+  the setting is on the window is flagged secure (`FLAG_SECURE`,
+  set from the first frame), so screenshots and the recents
+  thumbnail are blocked. Split-screen is deliberately not disabled
+  (that would break foldable/tablet use): entering it while you are
+  actively using the app does not lock, but time spent with this
+  app's pane visible yet unfocused counts against the same timeout
+  and the lock then engages on its own — the inventory does not sit
+  readable in an unfocused pane indefinitely. With "Immediately"
+  that means losing focus in split-screen locks at once; the
+  biometric prompt is not thrown over the other app — it appears
+  when you tap this pane again.
 - **Offline** — items, categories and locations are cached in Room. The
   library stays browsable and searchable offline with a visible banner;
   stats fall back to cache-computed numbers, labelled as such. Sync
@@ -160,9 +169,12 @@ the watch also works. Full detail and the unverified-on-hardware list:
   fingerprint. The "Immediately" timeout also re-locks when returning
   from system screens the app itself opened (photo picker, share
   sheet) — that is what immediate means; pick 1 or 5 minutes if that
-  annoys. The inventory UI, its sync/refresh effects and
-  background connectivity-recovery sync do not run while locked;
-  sync happens when you unlock.
+  annoys (in split-screen, "Immediately" likewise locks when this
+  app's pane loses focus). The inventory UI, its sync/refresh
+  effects and background connectivity-recovery sync do not run
+  while locked; sync happens when you unlock. Split-screen focus/
+  multi-resume behaviour varies by device and is unverified on
+  hardware, like the rest of the prompt behaviour above.
 - **Currency** is not in the API contract, so prices render in the device
   locale's currency.
 - Clearing a field in edit sends it as *absent* (nulls are omitted). The

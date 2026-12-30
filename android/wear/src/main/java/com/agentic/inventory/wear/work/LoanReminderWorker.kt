@@ -54,7 +54,15 @@ class LoanReminderWorker(
 
     override suspend fun doWork(): Result {
         val settings = WearSettingsStore(applicationContext).current()
-        if (!settings.isConfigured) return Result.success()
+        if (!settings.isConfigured) {
+            // Settings may have been emptied without a save/clear
+            // (corruption, Keystore key loss): ask the tile/
+            // complication to re-render identity-gated (set-up)
+            // instead of keeping the previous server's rendering
+            // until the hourly refresh.
+            requestGlanceUpdate(applicationContext)
+            return Result.success()
+        }
 
         val api = WearApi(settings.baseUrl, settings.token)
         val today = LocalDate.now()
@@ -71,6 +79,7 @@ class LoanReminderWorker(
             // notify from the old server's loans.
             val current = WearSettingsStore(applicationContext).current()
             if (current.identityHash() != settings.identityHash()) {
+                requestGlanceUpdate(applicationContext)
                 return Result.success()
             }
             SnapshotStore.save(
