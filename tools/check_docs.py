@@ -54,8 +54,17 @@ def link_targets(text):
     return targets
 
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$", re.M)
-USES = re.compile(r"^\s*-?\s*uses:\s*(\S+)", re.M)
-RUNS_ON = re.compile(r"^\s*runs-on:\s*(\S+)", re.M)
+def yaml_values(text, key):
+    """Values of simple `key: value` lines (linear, no regex)."""
+    values = []
+    for line in text.splitlines():
+        stripped = line.strip().lstrip("-").strip()
+        if stripped.startswith(key + ":"):
+            rest = stripped[len(key) + 1:].strip()
+            if rest:
+                values.append(rest.split()[0])
+    return values
+
 
 
 def slug(heading):
@@ -120,13 +129,13 @@ def check_ci_pinning(root=ROOT):
     files += sorted((root / ".github" / "actions").rglob("*.yml"))
     for workflow in files:
         text = workflow.read_text(encoding="utf-8", errors="replace")
-        for uses in USES.findall(text):
+        for uses in yaml_values(text, "uses"):
             if uses.startswith("./"):
                 continue
             if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", uses):
                 problems.append(
                     f"{workflow.relative_to(root)}: unpinned uses: {uses}")
-        for runner in RUNS_ON.findall(text):
+        for runner in yaml_values(text, "runs-on"):
             if runner.endswith("-latest"):
                 problems.append(
                     f"{workflow.relative_to(root)}: floating runner "
