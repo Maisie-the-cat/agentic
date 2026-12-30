@@ -229,7 +229,7 @@ struct SettingsView: View {
     }
 
     private func addUser() async {
-        guard let client = state.client else { return }
+        guard !householdBusy, let client = state.client else { return }
         householdBusy = true
         defer { householdBusy = false }
         let session = state.currentSession
@@ -250,7 +250,7 @@ struct SettingsView: View {
     }
 
     private func rotate(_ user: HouseholdUser) async {
-        guard let client = state.client else { return }
+        guard !householdBusy, let client = state.client else { return }
         householdBusy = true
         defer { householdBusy = false }
         let session = state.currentSession
@@ -266,7 +266,7 @@ struct SettingsView: View {
 
     private func update(_ user: HouseholdUser, role: String? = nil,
                         revoked: Bool? = nil) async {
-        guard let client = state.client else { return }
+        guard !householdBusy, let client = state.client else { return }
         householdBusy = true
         defer { householdBusy = false }
         let session = state.currentSession
@@ -279,7 +279,7 @@ struct SettingsView: View {
     }
 
     private func deleteUser(_ user: HouseholdUser) async {
-        guard let client = state.client else { return }
+        guard !householdBusy, let client = state.client else { return }
         householdBusy = true
         defer { householdBusy = false }
         let session = state.currentSession

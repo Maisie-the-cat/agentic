@@ -57,8 +57,8 @@ public struct Me: Codable, Equatable, Identifiable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(Int64.self, forKey: .id) ?? 0
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        role = try c.decodeIfPresent(String.self, forKey: .role) ?? ""
+        name = boundedString(try c.decodeIfPresent(String.self, forKey: .name), cap: 500)
+        role = boundedString(try c.decodeIfPresent(String.self, forKey: .role), cap: 50)
         isAdmin = try c.decodeIfPresent(Bool.self, forKey: .isAdmin) ?? false
     }
 
@@ -89,10 +89,10 @@ public struct ItemCategory: Codable, Equatable, Identifiable, Hashable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int64.self, forKey: .id)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        icon = try c.decodeIfPresent(String.self, forKey: .icon) ?? ""
-        color = try c.decodeIfPresent(String.self, forKey: .color) ?? ""
-        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        name = boundedString(try c.decodeIfPresent(String.self, forKey: .name), cap: 1000)
+        icon = boundedString(try c.decodeIfPresent(String.self, forKey: .icon), cap: 500)
+        color = boundedString(try c.decodeIfPresent(String.self, forKey: .color), cap: 100)
+        createdAt = boundedString(try c.decodeIfPresent(String.self, forKey: .createdAt), cap: 100)
     }
 }
 
@@ -134,10 +134,11 @@ public struct Location: Codable, Equatable, Identifiable, Hashable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int64.self, forKey: .id)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        name = boundedString(try c.decodeIfPresent(String.self, forKey: .name), cap: 1000)
         parentID = try c.decodeIfPresent(Int64.self, forKey: .parentID)
         notes = boundedString(try c.decodeIfPresent(String.self, forKey: .notes))
-        visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? "shared"
+        visibility = boundedString(try c.decodeIfPresent(String.self, forKey: .visibility), cap: 50)
+        if visibility.isEmpty { visibility = "shared" }
         ownerID = try c.decodeIfPresent(Int64.self, forKey: .ownerID)
     }
 
@@ -186,7 +187,7 @@ public struct Tag: Codable, Equatable, Identifiable, Hashable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int64.self, forKey: .id)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        name = boundedString(try c.decodeIfPresent(String.self, forKey: .name), cap: 500)
         count = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .count) ?? 0)
     }
     enum CodingKeys: String, CodingKey { case id, name, count }
@@ -227,11 +228,13 @@ public struct Loan: Codable, Equatable, Identifiable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int64.self, forKey: .id)
         itemID = try c.decodeIfPresent(Int64.self, forKey: .itemID) ?? 0
-        itemTitle = try c.decodeIfPresent(String.self, forKey: .itemTitle) ?? ""
-        borrower = try c.decodeIfPresent(String.self, forKey: .borrower) ?? ""
-        loanedAt = try c.decodeIfPresent(String.self, forKey: .loanedAt) ?? ""
+        itemTitle = boundedString(try c.decodeIfPresent(String.self, forKey: .itemTitle), cap: 1000)
+        borrower = boundedString(try c.decodeIfPresent(String.self, forKey: .borrower), cap: 1000)
+        loanedAt = boundedString(try c.decodeIfPresent(String.self, forKey: .loanedAt), cap: 100)
         dueAt = try c.decodeIfPresent(String.self, forKey: .dueAt)
+            .map { boundedString($0, cap: 100) }
         returnedAt = try c.decodeIfPresent(String.self, forKey: .returnedAt)
+            .map { boundedString($0, cap: 100) }
         notes = boundedString(try c.decodeIfPresent(String.self, forKey: .notes))
     }
 
@@ -314,22 +317,22 @@ public struct Item: Codable, Equatable, Identifiable, Hashable {
         title = boundedString(try c.decodeIfPresent(String.self, forKey: .title))
         creator = boundedString(try c.decodeIfPresent(String.self, forKey: .creator))
         categoryID = try c.decodeIfPresent(Int64.self, forKey: .categoryID)
-        categoryName = try c.decodeIfPresent(String.self, forKey: .categoryName) ?? ""
-        format = try c.decodeIfPresent(String.self, forKey: .format) ?? ""
-        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? ""
-        condition = try c.decodeIfPresent(String.self, forKey: .condition) ?? ""
+        categoryName = boundedString(try c.decodeIfPresent(String.self, forKey: .categoryName), cap: 1000)
+        format = boundedString(try c.decodeIfPresent(String.self, forKey: .format), cap: 1000)
+        platform = boundedString(try c.decodeIfPresent(String.self, forKey: .platform), cap: 1000)
+        condition = boundedString(try c.decodeIfPresent(String.self, forKey: .condition), cap: 1000)
         locationID = try c.decodeIfPresent(Int64.self, forKey: .locationID)
-        locationName = try c.decodeIfPresent(String.self, forKey: .locationName) ?? ""
-        barcode = try c.decodeIfPresent(String.self, forKey: .barcode) ?? ""
-        isbn = try c.decodeIfPresent(String.self, forKey: .isbn) ?? ""
+        locationName = boundedString(try c.decodeIfPresent(String.self, forKey: .locationName), cap: 1000)
+        barcode = boundedString(try c.decodeIfPresent(String.self, forKey: .barcode), cap: 500)
+        isbn = boundedString(try c.decodeIfPresent(String.self, forKey: .isbn), cap: 500)
         // Negative prices are malformed (server range is
         // 0...100_000_000_000); keep the value out of money
         // formatting/editing rather than showing a negative price.
         // Int64.min in particular must never reach abs().
         purchasePriceCents = try c.decodeIfPresent(Int64.self, forKey: .purchasePriceCents)
             .flatMap { (0...100_000_000_000).contains($0) ? $0 : nil }
-        purchaseDate = try c.decodeIfPresent(String.self, forKey: .purchaseDate) ?? ""
-        purchaseSource = try c.decodeIfPresent(String.self, forKey: .purchaseSource) ?? ""
+        purchaseDate = boundedString(try c.decodeIfPresent(String.self, forKey: .purchaseDate), cap: 100)
+        purchaseSource = boundedString(try c.decodeIfPresent(String.self, forKey: .purchaseSource), cap: 1000)
         notes = boundedString(try c.decodeIfPresent(String.self, forKey: .notes))
         rating = try c.decodeIfPresent(Int.self, forKey: .rating)
             .flatMap { (1...5).contains($0) ? $0 : nil }
@@ -344,13 +347,16 @@ public struct Item: Codable, Equatable, Identifiable, Hashable {
                 forKey: .tags, in: c,
                 debugDescription: "item exceeds server tag/photo maxima")
         }
-        tags = deduplicated(rawTags.map { boundedString($0, cap: 100) })
+        // Cap above the editor's 100-char tag limit, so an
+        // over-long stored tag is refused there, not truncated.
+        tags = deduplicated(rawTags.map { boundedString($0, cap: 500) })
         photoIDs = deduplicated(rawPhotoIDs.filter { $0 > 0 })
         activeLoan = try c.decodeIfPresent(Loan.self, forKey: .activeLoan)
-        visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? "shared"
+        visibility = boundedString(try c.decodeIfPresent(String.self, forKey: .visibility), cap: 50)
+        if visibility.isEmpty { visibility = "shared" }
         ownerID = try c.decodeIfPresent(Int64.self, forKey: .ownerID)
-        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
-        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+        createdAt = boundedString(try c.decodeIfPresent(String.self, forKey: .createdAt), cap: 100)
+        updatedAt = boundedString(try c.decodeIfPresent(String.self, forKey: .updatedAt), cap: 100)
     }
 
     // Memberwise init for previews/tests (decoding is the real path).
@@ -467,15 +473,38 @@ public struct ItemInput: Codable, Equatable {
 public struct ItemPage: Codable, Equatable {
     public var items: [Item]
     public var total: Int64
-    public init(items: [Item], total: Int64) {
+    /// Raw rows the server sent, before duplicate-ID removal.
+    /// Pagination advances its offset by this, not by `items.count`,
+    /// or a page containing duplicates is re-requested and paging
+    /// stalls short of the total. Not a wire field.
+    public var receivedCount: Int
+    public init(items: [Item], total: Int64, receivedCount: Int? = nil) {
         self.items = items
         self.total = clampedCount(total)
+        self.receivedCount = max(receivedCount ?? items.count, items.count)
     }
     enum CodingKeys: String, CodingKey { case items, total }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         items = try c.decodeIfPresent([Item].self, forKey: .items) ?? []
         total = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .total) ?? 0)
+        receivedCount = items.count
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(items, forKey: .items)
+        try c.encode(total, forKey: .total)
+    }
+}
+
+/// One page of loans (the endpoint has no total) plus the raw row
+/// count, for the same pagination reason as `ItemPage`.
+public struct LoanPage: Equatable {
+    public var loans: [Loan]
+    public var receivedCount: Int
+    public init(loans: [Loan], receivedCount: Int? = nil) {
+        self.loans = loans
+        self.receivedCount = max(receivedCount ?? loans.count, loans.count)
     }
 }
 
@@ -500,8 +529,8 @@ public struct Photo: Codable, Equatable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int64.self, forKey: .id)
         itemID = try c.decodeIfPresent(Int64.self, forKey: .itemID) ?? 0
-        filename = try c.decodeIfPresent(String.self, forKey: .filename) ?? ""
-        mime = try c.decodeIfPresent(String.self, forKey: .mime) ?? ""
+        filename = boundedString(try c.decodeIfPresent(String.self, forKey: .filename), cap: 500)
+        mime = boundedString(try c.decodeIfPresent(String.self, forKey: .mime), cap: 127)
         size = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .size) ?? 0)
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
     }
@@ -529,12 +558,16 @@ public struct HouseholdUser: Codable, Equatable, Identifiable, Hashable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int64.self, forKey: .id)
-        name = boundedString(try c.decodeIfPresent(String.self, forKey: .name), cap: 200)
+        name = boundedString(try c.decodeIfPresent(String.self, forKey: .name), cap: 1000)
         role = boundedString(try c.decodeIfPresent(String.self, forKey: .role), cap: 50)
         createdAt = boundedString(try c.decodeIfPresent(String.self, forKey: .createdAt), cap: 100)
         revoked = try c.decodeIfPresent(Bool.self, forKey: .revoked) ?? false
         token = try c.decodeIfPresent(String.self, forKey: .token)
-            .map { boundedString($0, cap: 512) }
+        if let token, token.count > 512 {
+            throw DecodingError.dataCorruptedError(
+                forKey: .token, in: c,
+                debugDescription: "household token implausibly long")
+        }
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -570,7 +603,12 @@ public struct HouseholdTokenResponse: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(Int64.self, forKey: .id) ?? 0
-        token = boundedString(try c.decodeIfPresent(String.self, forKey: .token), cap: 512)
+        token = try c.decodeIfPresent(String.self, forKey: .token) ?? ""
+        if token.count > 512 {
+            throw DecodingError.dataCorruptedError(
+                forKey: .token, in: c,
+                debugDescription: "household token implausibly long")
+        }
     }
 }
 
@@ -614,8 +652,11 @@ public struct BackupStatus: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         lastBackupAt = try c.decodeIfPresent(String.self, forKey: .lastBackupAt)
+            .map { boundedString($0, cap: 100) }
         lastRestoreTestAt = try c.decodeIfPresent(String.self, forKey: .lastRestoreTestAt)
+            .map { boundedString($0, cap: 100) }
         lastExportAt = try c.decodeIfPresent(String.self, forKey: .lastExportAt)
+            .map { boundedString($0, cap: 100) }
         backupDue = try c.decodeIfPresent(Bool.self, forKey: .backupDue) ?? false
         restoreTestDue = try c.decodeIfPresent(Bool.self, forKey: .restoreTestDue) ?? false
         exportReminderDue = try c.decodeIfPresent(Bool.self, forKey: .exportReminderDue) ?? false
@@ -644,7 +685,7 @@ public struct StatsBucket: Codable, Equatable, Hashable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(Int64.self, forKey: .id)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        name = boundedString(try c.decodeIfPresent(String.self, forKey: .name), cap: 500)
         count = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .count) ?? 0)
         valueCents = clampedCount(try c.decodeIfPresent(Int64.self, forKey: .valueCents) ?? 0)
     }

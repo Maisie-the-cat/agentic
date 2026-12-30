@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timezone
 
 # Server caps (docs/API.md): price 0..100,000,000,000 cents,
 # rating 0..5, at most 50 tags of 1..100 chars.
@@ -65,7 +65,10 @@ def parse_money(text):
     text = (text or "").strip() if isinstance(text, str) else ""
     if not text:
         return None
-    if not _MONEY_RE.fullmatch(text):
+    # Bound the work first: a pasted megabyte of digits is not a
+    # price, and int() on thousands of digits raises its own
+    # confusing limit error instead of this message.
+    if len(text) > 64 or not _MONEY_RE.fullmatch(text):
         raise ValueError("Price must be a number like 12.50")
     cleaned = text.replace("£", "").replace(",", "").strip()
     pounds, _, pence = cleaned.partition(".")
@@ -76,6 +79,8 @@ def parse_money(text):
 
 
 def parse_tags(text):
+    if isinstance(text, str) and len(text) > 100_000:
+        raise ValueError("Tags field is too long")
     seen, out = set(), []
     for part in (text or "").split(",") if isinstance(text, str) else []:
         tag = part.strip()
@@ -84,6 +89,8 @@ def parse_tags(text):
                 raise ValueError(f"Tags can be at most {MAX_TAG_CHARS} characters")
             seen.add(tag.lower())
             out.append(tag)
+            if len(out) > MAX_TAGS:
+                raise ValueError(f"At most {MAX_TAGS} tags per item")
     if len(out) > MAX_TAGS:
         raise ValueError(f"At most {MAX_TAGS} tags per item")
     return out
@@ -182,13 +189,20 @@ def is_overdue(loan, now=None):
     due = _parse_datetime(due_raw)
     if due is None:
         return False
-    if is_date_only(due_raw):
-        # Due *on* that day: overdue only once the day has ended.
-        due = due + timedelta(days=1) - timedelta(seconds=1)
     if now is None:
         now = datetime.now(timezone.utc)
     elif now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
+    if is_date_only(due_raw):
+        # Due *on* that calendar day (local): overdue only from
+        # the next local day, matching the Mac client. Comparing
+        # against UTC midnight made it overdue on the due evening
+        # west of UTC and an hour late in BST.
+        try:
+            due_day = date.fromisoformat(due_raw.strip())
+        except ValueError:
+            return False
+        return due_day < now.astimezone().date()
     return due < now
 
 

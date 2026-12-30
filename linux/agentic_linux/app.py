@@ -84,6 +84,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._filling_filters = False
         self._filter_entries = {}
         self._items_loading = False
+        self._items_next_offset = 0
         self._loans_truncated = False
         self._inflight = set()
         self.backup_status = None
@@ -237,6 +238,16 @@ class MainWindow(Adw.ApplicationWindow):
         token_box["token"] = token
         return token is not None
 
+    def _busy_toast(self):
+        self.show_toast("Busy — wait for the current work to "
+                        "finish, then try again.")
+
+    def _run_or_busy(self, work, on_done=None, key=None):
+        """Queue a mutation, or say plainly that it was dropped
+        because the bounded queue is full (never silently)."""
+        if not self.run_async(work, on_done=on_done, key=key):
+            self._busy_toast()
+
     def require_client(self):
         if self.client is None:
             self.show_toast("Connect to a server first (Settings).")
@@ -320,6 +331,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.items_total = 0; self.selected_item = None
         self.photo_cache.clear()
         self._items_loading = False
+        self._items_next_offset = 0
         self._loans_truncated = False
         if hasattr(self, "_inflight"):
             self._inflight.clear()
@@ -634,7 +646,10 @@ class MainWindow(Adw.ApplicationWindow):
             return
         if not reset and self._items_loading:
             return  # double-clicked Load more: one page at a time
-        offset = 0 if reset else len(self.items)
+        # Advance by rows the server sent ("received"), not rows
+        # kept after de-duplication, or paging re-requests the
+        # same window and stalls short of the total.
+        offset = 0 if reset else self._items_next_offset
         sort = ["title", "created", "updated"][
             min(self.sort_drop.get_selected(), 2)]
         loaned = [None, True, False][min(self.loaned_drop.get_selected(), 2)]
@@ -676,6 +691,11 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _items_loaded(self, page, reset):
         incoming = page.get("items", []) if isinstance(page, dict) else []
+        received = page.get("received") if isinstance(page, dict) else None
+        if not isinstance(received, int) or received < len(incoming):
+            received = len(incoming)
+        self._items_next_offset = received if reset else \
+            self._items_next_offset + received
         if reset:
             self.items = incoming
             child = self.item_list.get_first_child()
@@ -903,7 +923,8 @@ class MainWindow(Adw.ApplicationWindow):
                 return client.upload_photo(
                     item["id"], data, os.path.basename(path),
                     idempotency_key=key)
-            self.run_async(work, on_done=lambda _p: self._reload_item(item["id"]))
+            self._run_or_busy(
+                work, on_done=lambda _p: self._reload_item(item["id"]))
         chooser.connect("response", responded)
         self._present_dialog(chooser)
 
@@ -917,7 +938,8 @@ class MainWindow(Adw.ApplicationWindow):
             self.photo_cache.pop(cache_key, None)
             if item:
                 self._reload_item(item["id"])
-        self.run_async(lambda: client.delete_photo(photo_id), on_done=done)
+        self._run_or_busy(lambda: client.delete_photo(photo_id),
+                          on_done=done)
 
     def _reload_item(self, item_id, refresh_list=False):
         client = self.client
@@ -1077,7 +1099,11 @@ class MainWindow(Adw.ApplicationWindow):
                 # empty/clamped in the editor; saving an unrelated
                 # edit must not silently clear/clamp it.
                 orig_price = item.get("purchase_price_cents")
-                if orig_price is not None and price is None:
+                if orig_price is not None and price is None \
+                        and not util.format_money_input(orig_price):
+                    # Only an unrenderable stored price blocks
+                    # saving; clearing a shown price is a deliberate
+                    # edit and must be allowed.
                     raise ValueError(
                         "The stored price could not be shown; enter a "
                         "price explicitly before saving.")
@@ -1320,9 +1346,11 @@ class MainWindow(Adw.ApplicationWindow):
             return
         client = self.client
         def attempt(force):
-            self.run_async(lambda: delete(client, force),
-                           on_done=lambda _r: self.refresh_all(),
-                           on_error=lambda exc: on_error(exc, force))
+            if not self.run_async(
+                    lambda: delete(client, force),
+                    on_done=lambda _r: self.refresh_all(),
+                    on_error=lambda exc: on_error(exc, force)):
+                self._busy_toast()
         def on_error(exc, force):
             if getattr(exc, "status", None) == 409 and not force:
                 self._confirm(f"Force-delete this {kind}?",
@@ -1649,7 +1677,7 @@ class MainWindow(Adw.ApplicationWindow):
                     except OSError:
                         pass
                 return path
-            self.run_async(
+            self._run_or_busy(
                 work, key="export",
                 on_done=lambda p: (self.show_toast(f"Saved to {p}"),
                                    self.refresh_all()))
@@ -1771,7 +1799,7 @@ class MainWindow(Adw.ApplicationWindow):
                 self._show_household_token(user.get("name", name),
                                            user["token"])
             self.refresh_all()
-        self.run_async(
+        self._run_or_busy(
             lambda: client.create_household_user(
                 name, role, idempotency_key=key),
             on_done=done, key="household-create")
@@ -1783,7 +1811,7 @@ class MainWindow(Adw.ApplicationWindow):
             f"The current token for {user.get('name', '')} stops "
             "working immediately and its sessions are dropped.",
             "Rotate",
-            lambda: self.run_async(
+            lambda: self._run_or_busy(
                 lambda: client.rotate_household_token(user["id"]),
                 on_done=lambda result: (
                     self._show_household_token(user.get("name", ""),
@@ -1793,7 +1821,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _toggle_revoke_household_user(self, user):
         client = self.client
-        self.run_async(
+        self._run_or_busy(
             lambda: client.update_household_user(
                 user["id"], user.get("name", ""), user.get("role", "member"),
                 revoked=not user.get("revoked")),
@@ -1803,7 +1831,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _toggle_role_household_user(self, user):
         client = self.client
         role = "readonly" if user.get("role") == "member" else "member"
-        self.run_async(
+        self._run_or_busy(
             lambda: client.update_household_user(
                 user["id"], user.get("name", ""), role,
                 revoked=bool(user.get("revoked"))),
@@ -1818,7 +1846,7 @@ class MainWindow(Adw.ApplicationWindow):
             "private items become admin-only private (never silently "
             "shared); shared items stay shared.",
             "Delete",
-            lambda: self.run_async(
+            lambda: self._run_or_busy(
                 lambda: client.delete_household_user(user["id"]),
                 on_done=lambda _r: self.refresh_all(),
                 key=f"household-delete:{user.get('id')}"))
@@ -1983,13 +2011,18 @@ class MainWindow(Adw.ApplicationWindow):
         # clear_token (not save): only an explicit forget clears the
         # keyring, and a keyring failure must surface instead of
         # toasting "forgotten" while the token resurrects next launch.
-        self.run_async(
-            self.config.clear_token,
-            on_done=lambda _r: (self._update_storage_label(),
-                                self.show_toast("Token forgotten.")),
-            on_error=lambda exc: self.show_toast(
-                f"Could not forget the token: {exc}"),
-            session_bound=False)
+        if not self.run_async(
+                self.config.clear_token,
+                on_done=lambda _r: (self._update_storage_label(),
+                                    self.show_toast("Token forgotten.")),
+                on_error=lambda exc: self.show_toast(
+                    f"Could not forget the token: {exc}"),
+                session_bound=False):
+            # Not queued: the stored token is still there and
+            # would resurrect next launch. Say so; retrying Forget
+            # token once the queue drains clears it.
+            self.show_toast("Busy — the token has not been forgotten "
+                            "yet; try Forget token again in a moment.")
 
 
 class AgenticApp(Adw.Application):

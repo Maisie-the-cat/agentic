@@ -18,6 +18,7 @@ import ipaddress
 import json
 import mimetypes
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -84,10 +85,17 @@ def _is_local_host(host):
     resolver suffixes and .ts.net is Tailscale MagicDNS (encrypted
     tailnet), matching the Mac client.
     """
-    host = (host or "").lower().rstrip(".")
-    if host == "localhost" or host.endswith(
-            (".local", ".lan", ".home.arpa", ".ts.net")):
+    host = (host or "").lower()
+    if host.endswith("."):
+        host = host[:-1]  # one FQDN root dot only
+    if host == "localhost":
         return True
+    for suffix in (".local", ".lan", ".home.arpa", ".ts.net"):
+        if host.endswith(suffix):
+            # A bare suffix (".local") or an empty label
+            # ("pi..local") is not a hostname at all.
+            labels = host[: -len(suffix)].split(".")
+            return all(labels)
     # Leading-zero dotted quads can be read as octal by some
     # resolvers; the address seen may not be the one contacted.
     parts = host.split(".")
@@ -129,11 +137,22 @@ def normalise_server_url(raw):
         port = parts.port  # raises ValueError for junk/out-of-range ports
     except ValueError:
         raise APIError("That server address does not look valid. Use e.g. your-server.local:8471") from None
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
         raise APIError("That server address does not look valid. Use e.g. your-server.local:8471")
     if port is not None and not 1 <= port <= 65535:
         raise APIError("That server address does not look valid. Use e.g. your-server.local:8471")
-    if parts.scheme == "http" and not _is_local_host(parts.hostname):
+    # Canonical host: lowercase, one FQDN root dot stripped, no
+    # empty labels. The canonical form is what the token is bound
+    # to, so equivalent spellings of one server (case, root dot,
+    # explicit default port) must not look like different servers.
+    host = parts.hostname.lower()
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or host.startswith(".") or host.endswith(".") \
+            or ".." in host:
+        raise APIError("That server address does not look valid. Use e.g. your-server.local:8471")
+    if scheme == "http" and not _is_local_host(host):
         raise APIError("Plain HTTP is only allowed for local/LAN servers; "
                        "use HTTPS for a public address so the token stays private.")
     if parts.username or parts.password:
@@ -141,7 +160,10 @@ def normalise_server_url(raw):
     path = parts.path.rstrip("/")
     if path.endswith("/api/v1"):
         path = path[: -len("/api/v1")]
-    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and port != (443 if scheme == "https" else 80):
+        netloc = f"{netloc}:{port}"
+    return urllib.parse.urlunsplit((scheme, netloc, path, "", ""))
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -160,16 +182,30 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         dest = urllib.parse.urlsplit(new.full_url)
         if old.scheme == "https" and dest.scheme != "https":
             raise APIError("Refused insecure redirect from HTTPS server.")
-        if (old.scheme, old.netloc) != (dest.scheme, dest.netloc):
+        def origin(parts):
+            try:
+                port = parts.port
+            except ValueError:
+                return None
+            return (parts.scheme.lower(),
+                    (parts.hostname or "").lower().rstrip("."),
+                    port or (443 if parts.scheme == "https" else 80),
+                    parts.username, parts.password)
+        if origin(old) != origin(dest) or dest.username or dest.password:
             raise APIError("Refused redirect to a different server origin.")
         return new
 
 
-def _read_capped(stream, max_bytes):
+def _read_capped(stream, max_bytes, deadline=None):
     """Read at most max_bytes+1; raise APIError past the cap without
-    ever holding an unbounded body in memory."""
+    ever holding an unbounded body in memory. ``deadline`` (a
+    monotonic timestamp) bounds the whole body: the socket timeout
+    alone is per-read, so a server dripping a byte just inside it
+    could hold a worker thread indefinitely under the byte cap."""
     chunks, total = [], 0
     while True:
+        if deadline is not None and time.monotonic() > deadline:
+            raise APIError("timed out", code="timeout")
         chunk = stream.read(min(65536, max_bytes + 1 - total))
         if not chunk:
             break
@@ -183,12 +219,15 @@ def _read_capped(stream, max_bytes):
 
 def _default_transport(request, timeout, max_bytes=MAX_JSON_BYTES):
     opener = urllib.request.build_opener(_SafeRedirectHandler())
+    deadline = time.monotonic() + max(1, timeout)
     try:
         with opener.open(request, timeout=timeout) as response:
-            return response.status, _read_capped(response, max_bytes)
+            return response.status, _read_capped(
+                response, max_bytes, deadline=deadline)
     except urllib.error.HTTPError as exc:  # 4xx/5xx still carry a body
         try:
-            return exc.code, _read_capped(exc, MAX_ERROR_BYTES)
+            return exc.code, _read_capped(
+                exc, MAX_ERROR_BYTES, deadline=deadline)
         except APIError:
             return exc.code, b""
 
@@ -246,6 +285,23 @@ def _rows(value, what):
     return [row for row in value if isinstance(row, dict)]
 
 
+def _dedupe_by_id(rows):
+    """First occurrence wins for a repeated positive id, matching
+    the Mac client: duplicate identities must not reach list
+    widgets or editor dropdowns. Rows without a valid id are kept
+    (malformed-field tolerance); they carry no identity to clash."""
+    seen, out = set(), []
+    for row in rows:
+        ident = row.get("id") if isinstance(row, dict) else None
+        if isinstance(ident, int) and not isinstance(ident, bool) \
+                and ident > 0:
+            if ident in seen:
+                continue
+            seen.add(ident)
+        out.append(row)
+    return out
+
+
 def _clean_loan(loan):
     if not isinstance(loan, dict):
         return None
@@ -264,6 +320,17 @@ def _clean_item(item):
     item = _dict(item, "item")
     tags = item.get("tags")
     photo_ids = item.get("photo_ids")
+    # Server maxima: 50 tags, 100 photos. More is malformed: refuse
+    # rather than silently truncating, because an editor save would
+    # then drop the unseen extras (matching the Mac client).
+    if isinstance(tags, list) and len(tags) > 50:
+        raise APIError("The server sent an item with more than 50 "
+                       "tags, so editing it here could drop some. "
+                       "Nothing was loaded from it.", code="too_large")
+    if isinstance(photo_ids, list) and len(photo_ids) > 100:
+        raise APIError("The server sent an item with more than 100 "
+                       "photos, so it cannot be shown completely. "
+                       "Nothing was loaded from it.", code="too_large")
     return {
         "id": _int(item.get("id")), "title": _str(item.get("title")),
         "creator": _str(item.get("creator")),
@@ -280,9 +347,14 @@ def _clean_item(item):
         "purchase_source": _str(item.get("purchase_source")),
         "notes": _str(item.get("notes")),
         "rating": _int(item.get("rating")),
-        "tags": [t[:100] for t in tags if isinstance(t, str)][:50]
+        # Tag cap above the editor's 100: an over-long stored tag
+        # is refused there, not silently truncated on save.
+        "tags": list(dict.fromkeys(
+            t[:500] for t in tags if isinstance(t, str)))
         if isinstance(tags, list) else [],
-        "photo_ids": [p for p in (_int(x) for x in photo_ids) if p is not None and p > 0][:100]
+        "photo_ids": list(dict.fromkeys(
+            p for p in (_int(x) for x in photo_ids)
+            if p is not None and p > 0))
         if isinstance(photo_ids, list) else [],
         "active_loan": _clean_loan(item.get("active_loan")),
         "visibility": _str(item.get("visibility")) or "shared",
@@ -327,15 +399,25 @@ def _clean_stats(stats):
 
     ratings, completeness = nested("ratings"), nested("completeness")
     added, loans = nested("added"), nested("loans")
+    def count(value):
+        # Counts are never negative; a malformed server must not
+        # put "-5 items" on the dashboard (Mac clamps the same way).
+        return max(0, _int(value) or 0)
+
+    average = _num(ratings.get("average"))
+    total_value = _int(stats.get("total_value_cents"))
     return {
-        "total_items": _int(stats.get("total_items")) or 0,
-        "total_value_cents": _int(stats.get("total_value_cents")),
-        "active_loans": _int(stats.get("active_loans")) or 0,
-        "completeness": {"photos": _int(completeness.get("photos")) or 0,
-                         "without_photo": _int(completeness.get("without_photo")) or 0},
-        "added": {"last_30_days": _int(added.get("last_30_days")) or 0},
-        "ratings": {"average": _num(ratings.get("average"))},
-        "loans": {"overdue": _int(loans.get("overdue")) or 0},
+        "total_items": count(stats.get("total_items")),
+        "total_value_cents": total_value if total_value is not None
+        and total_value >= 0 else None,
+        "active_loans": count(stats.get("active_loans")),
+        "completeness": {"photos": count(completeness.get("photos")),
+                         "without_photo": count(
+                             completeness.get("without_photo"))},
+        "added": {"last_30_days": count(added.get("last_30_days"))},
+        "ratings": {"average": min(max(average, 0), 5)
+                    if average is not None else None},
+        "loans": {"overdue": count(loans.get("overdue"))},
         "by_category": buckets("by_category"),
         "by_location": buckets("by_location"),
         "by_format": buckets("by_format"),
@@ -348,12 +430,17 @@ def _clean_stats(stats):
 
 def _clean_household_user(row):
     row = _dict(row, "household user")
-    user = {"id": _int(row.get("id")), "name": _str(row.get("name"), 200),
+    user = {"id": _int(row.get("id")), "name": _str(row.get("name"), 1000),
             "role": _str(row.get("role"), 50),
             "created_at": _str(row.get("created_at"), 100),
             "revoked": row.get("revoked") is True}
     if isinstance(row.get("token"), str) and row["token"]:
-        user["token"] = row["token"][:512]
+        if len(row["token"]) > 512:
+            # Never truncate a shown-once token: the copy the user
+            # saves would simply not work.
+            raise APIError("The server returned an implausibly "
+                           "long household token.")
+        user["token"] = row["token"]
     return user
 
 
@@ -449,9 +536,9 @@ class APIClient:
             envelope = json.loads(bytes(data[:MAX_ERROR_BYTES]).decode("utf-8"))
             error = envelope["error"]
             if isinstance(error.get("code"), str):
-                code = error["code"]
+                code = error["code"][:100]
             if isinstance(error.get("message"), str):
-                message = error["message"]
+                message = error["message"][:500]
         except (ValueError, KeyError, TypeError, AttributeError,
                 UnicodeDecodeError):
             pass
@@ -490,8 +577,9 @@ class APIClient:
 
     def household_users(self):
         data = _dict(self._get("household/users"), "household")
-        return [_clean_household_user(r)
-                for r in _rows(data.get("users"), "household")]
+        return _dedupe_by_id([_clean_household_user(r)
+                              for r in _rows(data.get("users"),
+                                             "household")])
 
     @staticmethod
     def _household_payload(name, role):
@@ -522,9 +610,10 @@ class APIClient:
             f"household/users/{_valid_id(user_id, 'household user')}/token",
             "POST"), "household token")
         token = result.get("token")
-        if not isinstance(token, str) or not token:
-            raise APIError("The server did not return a new token.")
-        return {"id": _int(result.get("id")), "token": token[:512]}
+        if not isinstance(token, str) or not token or len(token) > 512:
+            raise APIError("The server did not return a usable "
+                           "new token.")
+        return {"id": _int(result.get("id")), "token": token}
 
     def delete_household_user(self, user_id):
         self._send(
@@ -538,7 +627,7 @@ class APIClient:
                  "category_id": category_id, "location_id": location_id,
                  "tag": tag, "sort": sort,
                  "limit": max(1, min(500, _int(limit) or 100)),
-                 "offset": max(0, _int(offset) or 0)}
+                 "offset": min(1_000_000, max(0, _int(offset) or 0))}
         if loaned is not None:
             query["loaned"] = "true" if loaned else "false"
         page = _dict(self._get("items", query), "items")
@@ -548,12 +637,16 @@ class APIClient:
                 "The server sent more items than the page size "
                 "requested, so paging would be unreliable.",
                 code="too_large")
-        items = [_clean_item(row) for row in rows]
+        items = _dedupe_by_id([_clean_item(row) for row in rows])
         total = _int(page.get("total"))
         if total is not None and total > 10_000_000:
             raise APIError("The server sent an implausible item "
                            "total.", code="too_large")
-        return {"items": items,
+        # "received" is the raw row count before de-duplication:
+        # pagination must advance the server offset by rows sent,
+        # not rows kept, or a page containing duplicates is
+        # re-requested and paging stalls short of the total.
+        return {"items": items, "received": len(rows),
                 "total": total if total is not None and total >= len(items)
                 else len(items)}
 
@@ -601,8 +694,9 @@ class APIClient:
 
     # -- categories / locations / tags --------------------------------
     def categories(self):
-        return [_clean_category(r) for r in _rows(self._get("categories"),
-                                                  "categories")]
+        return _dedupe_by_id(
+            [_clean_category(r)
+             for r in _rows(self._get("categories"), "categories")])
 
     def create_category(self, payload, idempotency_key=None):
         return _clean_category(self._send(
@@ -619,8 +713,9 @@ class APIClient:
                       method="DELETE", query=query)
 
     def locations(self):
-        return [_clean_location(r) for r in _rows(self._get("locations"),
-                                                  "locations")]
+        return _dedupe_by_id(
+            [_clean_location(r)
+             for r in _rows(self._get("locations"), "locations")])
 
     def create_location(self, payload, idempotency_key=None):
         return _clean_location(self._send("locations", "POST", payload,
@@ -636,17 +731,25 @@ class APIClient:
                       method="DELETE", query=query)
 
     def tags(self):
-        return [{"id": _int(r.get("id")), "name": _str(r.get("name")),
-                 "count": _int(r.get("count")) or 0}
-                for r in _rows(self._get("tags"), "tags")]
+        return _dedupe_by_id(
+            [{"id": _int(r.get("id")), "name": _str(r.get("name")),
+              "count": max(0, _int(r.get("count")) or 0)}
+             for r in _rows(self._get("tags"), "tags")])
 
     def delete_tag(self, tag_id):
         self._send(f"tags/{_valid_id(tag_id, 'tag')}", "DELETE")
 
     # -- loans --------------------------------------------------------
     def loans(self, active=None, limit=200, offset=0):
+        rows, _received = self._loans_page(active=active, limit=limit,
+                                           offset=offset)
+        return rows
+
+    def _loans_page(self, active=None, limit=200, offset=0):
+        """(de-duplicated rows, raw rows received). Pagination
+        advances by the raw count; see items()."""
         query = {"limit": max(1, min(1000, _int(limit) or 200)),
-                 "offset": max(0, _int(offset) or 0)}
+                 "offset": min(1_000_000, max(0, _int(offset) or 0))}
         if active is not None:
             query["active"] = "true" if active else "false"
         rows = _rows(self._get("loans", query), "loans")
@@ -655,8 +758,9 @@ class APIClient:
                 "The server sent more loans than the page size "
                 "requested, so paging would be unreliable.",
                 code="too_large")
-        return [loan for loan in (_clean_loan(r) for r in rows)
-                if loan is not None]
+        cleaned = [loan for loan in (_clean_loan(r) for r in rows)
+                   if loan is not None]
+        return _dedupe_by_id(cleaned), len(rows)
 
     def loans_all(self, active=None, page_size=200, max_items=2000):
         """Every loan, paging until a short page. Returns
@@ -668,13 +772,14 @@ class APIClient:
         max_items = max(1, min(20000, _int(max_items) or 2000))
         while len(rows) < max_items:
             want = min(page_size, max_items - len(rows))
-            page = self.loans(active=active, limit=want, offset=offset)
-            offset += len(page)
+            page, received = self._loans_page(
+                active=active, limit=want, offset=offset)
+            offset += received
             fresh = [loan for loan in page
                      if loan.get("id") not in seen]
             seen.update(loan.get("id") for loan in fresh)
             rows.extend(fresh)
-            if len(page) < want:
+            if received < want:
                 return rows, False
             if not fresh:
                 # A server repeating the same page forever must not

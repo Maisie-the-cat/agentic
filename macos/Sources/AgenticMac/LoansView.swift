@@ -154,9 +154,9 @@ struct LoansView: View {
         _ = await perform($errorMessage) {
             let page = try await client.loans(active: active, limit: pageSize)
             guard generation == loadGeneration else { return }
-            loans = page
-            nextOffset = page.count
-            hasMore = page.count == pageSize
+            loans = page.loans
+            nextOffset = page.receivedCount
+            hasMore = page.receivedCount == pageSize
         }
     }
 
@@ -172,12 +172,12 @@ struct LoansView: View {
                                               offset: offset)
             guard generation == loadGeneration else { return }
             let known = Set(loans.map(\.id))
-            let fresh = page.filter { !known.contains($0.id) }
+            let fresh = page.loans.filter { !known.contains($0.id) }
             loans.append(contentsOf: fresh)
-            nextOffset = offset + page.count
+            nextOffset = offset + page.receivedCount
             // Stop on a duplicate-only page, at the server offset
             // clamp, and at a bounded in-memory row count.
-            hasMore = page.count == pageSize && !fresh.isEmpty
+            hasMore = page.receivedCount == pageSize && !fresh.isEmpty
                 && nextOffset < 1_000_000 && loans.count < 5000
         }
     }
