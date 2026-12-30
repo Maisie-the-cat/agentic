@@ -74,6 +74,25 @@ review the generated checksums (every artifact's checksum is being
 trusted from that moment), and commit the result. Until then this
 is a known gap, recorded here rather than papered over.
 
+## Pinning: what is pinned and what still floats
+
+Pinned: every GitHub Action to a full commit SHA (enforced by
+`tools/check_docs.py`), runner images (`ubuntu-24.04`, `macos-15`,
+`ubuntu-24.04-arm` — never `*-latest`), Go from `server/go.mod`,
+Gradle wrapper distribution checksum, Android SDK platform/
+build-tools versions, Go CI tools, and the Linux setuptools build
+backend range (Dependabot pip).
+
+Still floating, deliberately or as known gaps: apt package versions
+in the Linux jobs (pinning apt versions breaks when the archive
+drops them; `--no-install-recommends` limits the surface), the
+Homebrew `go` dependency in the formula (no minimum-version pin is
+supported there, so the formula checks the version at install), the
+Temurin JDK 17 patch level from setup-java, and Gradle transitive
+artifacts (verification metadata missing, above). The release SBOM
+(`tools/generate_sbom.py`) lists declared dependencies only and
+states these limits in the file.
+
 ## Go
 
 - `server/go.mod` declares Go 1.26.12; CI and CodeQL read the

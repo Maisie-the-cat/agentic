@@ -60,7 +60,9 @@ your data stays on hardware you own, and can be exported at any time.
   duplicate barcodes), growth and loan detail — always scoped to
   what the requesting user may see.
 - Household users: per-person tokens (member or read-only) alongside
-  the original admin token. Items and locations are shared by
+  the original admin token, manageable from the Mac/Linux Settings
+  screens (add, rotate, revoke, change role, delete; tokens shown
+  once) or the server CLI. Items and locations are shared by
   default or private to their owner; private data is invisible to
   other members everywhere (lists, search, stats, sync, web UI).
 - Delta sync API (`GET /api/v1/sync`): snapshot or cursor-based
@@ -110,9 +112,11 @@ your data stays on hardware you own, and can be exported at any time.
 > see [Status and honesty](#status-and-honesty). The Go code itself is
 > tested; the packaging is the unproven part.
 
-The formula is **HEAD-only** for now (a v0.1.0 release exists, but
-the formula has no stable `url`/`sha256` stanza yet, so there is no
-placeholder checksum to trip over).
+The formula has a stable stanza for **v0.1.0** (real archive
+SHA-256), but v0.1.0 predates household users, delta sync and
+automatic backups — **HEAD is current and recommended** until a new
+tag is cut from current `main`, at which point `url`/`sha256` bump
+together.
 This repository is not named `homebrew-*`, so the short
 `brew tap Maisie-the-cat/agentic` form cannot work (it would look for a
 `homebrew-agentic` repo). Use the two-argument tap form with the explicit
@@ -121,7 +125,8 @@ No GitHub account or credentials are needed — the repository is public:
 
 ```sh
 brew tap Maisie-the-cat/agentic https://github.com/Maisie-the-cat/agentic.git
-brew install --HEAD Maisie-the-cat/agentic/agentic
+brew install --HEAD Maisie-the-cat/agentic/agentic   # current main
+# brew install Maisie-the-cat/agentic/agentic        # stable v0.1.0 (old)
 ```
 
 (`brew install ./Formula/agentic.rb` is not used: current Homebrew loads
@@ -194,8 +199,9 @@ On first launch enter the server address (e.g.
 `http://192.168.1.10:8471`) and the token from `agentic token`; the
 token is verified, then stored in the system keyring when available
 (otherwise a mode-0600 config file — the Settings screen says which).
-Dashboard, items, categories, locations, loans, export and settings
-(including dark mode) mirror the server API; library importers remain
+Dashboard (including the export reminder), items, categories,
+locations, loans, export and settings (including dark mode and
+admin household management) mirror the server API; library importers remain
 Android-only for now. **Not yet run on real Raspberry Pi hardware** —
 full detail and the unverified list are in
 [`linux/README.md`](linux/README.md).
@@ -216,7 +222,8 @@ On first launch enter the server address (e.g. `http://127.0.0.1:8471`
 if the server runs on the same Mac, or its LAN address) and the token
 from `agentic token`; the token is verified, then stored in the macOS
 Keychain. Dashboard, items, categories, locations, loans, import/export
-and settings (including dark mode) mirror the server API. Library
+and settings (including dark mode and admin household management)
+mirror the server API. Library
 importers remain Android-only for now. Full detail, security notes and
 the unverified list are in [`macos/README.md`](macos/README.md).
 
@@ -299,7 +306,8 @@ agentic user rotate Ada              # new token; old one dies
 agentic user remove Ada              # private data becomes admin-only
 ```
 
-(Or use the admin-only `/api/v1/household/users` endpoints.)
+(Or use the admin-only `/api/v1/household/users` endpoints, or the
+Household section in the Mac/Linux Settings screens.)
 Members read/write **shared** items and locations plus their own
 **private** ones (`"visibility": "private"` on create/update;
 shared is the default, and all pre-household data is shared).
@@ -392,7 +400,9 @@ differs. `agentic backup` refuses to overwrite an existing file.
 cd server && go vet ./... && go test ./...
 ```
 
-CI (`.github/workflows/ci.yml`) runs gofmt, `go vet`, staticcheck,
+CI (`.github/workflows/ci.yml`, pinned runner images —
+`ubuntu-24.04`/`macos-15`, never floating `*-latest` labels) runs
+gofmt, `go vet`, staticcheck,
 govulncheck and `go test -race` for the server; Android unit tests +
 lint + `assembleDebug` and instrumented-test compilation
 (`compileDebugAndroidTestKotlin`; no `androidTest` sources exist yet,
@@ -411,9 +421,14 @@ unreviewed PR code. On those trusted events the release APK is
 signed (when the secrets are configured), verified with `apksigner`
 and uploaded as a workflow artifact (30-day retention — an artifact,
 not a release channel). CodeQL (`.github/workflows/codeql.yml`,
-Go + Kotlin, weekly too) and Dependabot (`.github/dependabot.yml`:
+Go + Kotlin + Python + Actions + Swift, weekly too; the Swift job
+needs a macOS runner and is excluded from the release gate like the
+other macOS jobs) and Dependabot (`.github/dependabot.yml`:
 gomod for the server and for the CI Go tools in `.github/go-tools/`,
-Gradle, GitHub Actions) cover security/dependency updates. Gradle
+Gradle, GitHub Actions, pip for the Linux build backend) cover
+security/dependency updates. The docs job also checks Markdown
+anchors and that every workflow action/runner stays pinned
+(`tools/check_docs.py`); external-link liveness is not checked. Gradle
 8.9 / JDK 17, matching `android/gradle/libs.versions.toml`, with the
 wrapper distribution checksum pinned in
 `gradle-wrapper.properties`; Go version read from `server/go.mod`
@@ -439,8 +454,10 @@ where applicable, version stamped via `-ldflags`), packages the
 Linux arm64 `.deb` and the macOS `Agentic.app` zip (ad-hoc signed,
 not notarised; if the macOS runner is cancelled before assignment
 the release still publishes without the Mac zip and the release
-notes say so — a real Mac build failure still blocks it), writes
-`SHA256SUMS`, and creates or updates the
+notes say so — a real Mac build failure still blocks it), writes a CycloneDX
+SBOM and a plain provenance record (declared dependencies and asset
+hashes; limits stated in the files, neither is a cryptographic
+attestation), `SHA256SUMS`, and creates or updates the
 GitHub Release for the tag. Only the highest stable tag is marked
 `--latest`, so re-running an old tag cannot move that pointer
 backwards; releases are serialised across tags. Re-running the
@@ -483,8 +500,8 @@ CI last reported, not this section)
 - **Homebrew formula on a Mac.** Written to Homebrew conventions but
   unproven on real hardware. CI now has a macOS job that installs the
   formula `--HEAD` and smoke-tests `brew services`; until that job has
-  run green, treat the formula as untested. It is HEAD-only until a
-  release is tagged with a real sha256.
+  run green, treat the formula as untested. The stable stanza is
+  v0.1.0 (real archive SHA-256) and is old; HEAD is current.
 - **CI on GitHub.** CI, CodeQL and SonarCloud run green on `main`
   (2026-12-30); the recurring gap is GitHub macOS runners being
   cancelled before assignment for this account, which leaves the
@@ -495,8 +512,9 @@ CI last reported, not this section)
 ## Roadmap
 
 - Device screenshots and on-device testing (server sync, Mac, Pi,
-  watch); verify the brew formula on a real Mac and give it a stable
-  `url`/`sha256` stanza.
+  watch); verify the brew formula on a real Mac and cut a release
+  tag from current `main` so the formula's stable stanza stops
+  being the old v0.1.0.
 - Offline write queue.
 - Opt-in local crash reporting is built (Android queue + scrubbing,
   server `/api/v1/crash-reports`, reports section in the app;
@@ -515,8 +533,13 @@ CI last reported, not this section)
 This project is licensed under the GNU General Public License v3.0
 (GPL-3.0) — see the [LICENSE](LICENSE) file for the full text.
 
-**Unresolved:** the Homebrew formula declares `GPL-3.0-only`, but
-whether the project is GPL-3.0-only or GPL-3.0-or-later has not been
-decided. The LICENSE file is the plain GPLv3 text, which does not by
-itself settle that question. Samuel to decide; until then the formula's
-`GPL-3.0-only` is a placeholder for that decision, not a settled fact.
+**Unresolved:** the implemented licence metadata says
+`GPL-3.0-only` — the Homebrew formula, `linux/pyproject.toml`, the
+Linux package copyright file, SPDX headers in newer server files,
+and the release SBOM all record it that way — but whether the
+project is GPL-3.0-only or GPL-3.0-or-later has not been decided.
+The LICENSE file is the plain GPLv3 text, which does not by itself
+settle that question. Samuel to decide; until then `GPL-3.0-only`
+in the metadata is the implemented placeholder for that decision,
+not a settled fact, and no document here should be read as deciding
+it.

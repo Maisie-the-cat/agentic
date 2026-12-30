@@ -34,7 +34,7 @@ concurrency:
 jobs:
   meta:
     name: Release metadata
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -132,11 +132,15 @@ jobs:
     uses: ./.github/workflows/codeql.yml
     with:
       ref: ${{ needs.meta.outputs.tag }}
+      # Swift CodeQL needs a macOS runner; like macOS CI it is
+      # excluded from the gate so a cancelled runner cannot block
+      # the release. Swift analysis is then unverified for the tag.
+      skip_macos: true
 
   server:
     name: Server tarballs
     needs: [meta, gate-ci, gate-codeql]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -204,7 +208,7 @@ jobs:
   android:
     name: Signed Android APKs (phone + wear)
     needs: [meta, gate-ci, gate-codeql]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
@@ -270,7 +274,7 @@ jobs:
       - name: Toolchain + GTK stack
         run: |
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-secret-1 xvfb
       - name: Unit tests + smoke test
         run: |
@@ -303,7 +307,7 @@ jobs:
   macos-app:
     name: macOS app (arm64, ad-hoc signed)
     needs: [meta, gate-ci, gate-codeql]
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     defaults:
       run:
@@ -354,7 +358,7 @@ jobs:
       && needs.linux.result == 'success'
       && (needs.macos-app.result == 'success'
       || needs.macos-app.result == 'cancelled') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -385,6 +389,22 @@ jobs:
           else
             echo "::warning::macOS zip absent (runner cancelled); releasing without it"
           fi
+      - name: SBOM + provenance record
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # CycloneDX SBOM (declared Go/Android dependencies; limits
+          # stated inside the file) and a plain provenance record
+          # with asset hashes. Neither is a cryptographic
+          # attestation -- no signing identity is configured.
+          python3 tools/generate_sbom.py --version "$TAG" \
+            --commit "$GITHUB_SHA" \
+            --output "dist/agentic-${TAG}-sbom.cdx.json" \
+            --provenance-output "dist/agentic-${TAG}-provenance.json" \
+            --builder "github-actions:${GITHUB_WORKFLOW}:${GITHUB_RUN_ID}" \
+            $(for f in dist/agentic-*; do printf -- '--asset %s ' "$f"; done)
+          ls -l dist
       - name: Checksums
         working-directory: dist
         run: |
@@ -414,6 +434,7 @@ jobs:
               echo "- **macOS client**: not included in this release -- the macOS CI runner was cancelled before assignment, so no Agentic.app zip was built. The other assets are unaffected."
             fi
             echo "- **Checksums**: verify downloads with \`sha256sum -c SHA256SUMS\`."
+            echo "- **SBOM/provenance**: \`agentic-${TAG}-sbom.cdx.json\` (CycloneDX, declared dependencies; limits stated in the file) and \`agentic-${TAG}-provenance.json\` (plain build record with asset hashes, not a cryptographic attestation)."
             echo
             echo "Back up your data directory before upgrading; the server migrates its database on first start."
           } > "$notes"
@@ -421,7 +442,13 @@ jobs:
           # an old tag (or publishing a prerelease) must not move the
           # "latest" pointer backwards.
           git fetch --tags --quiet
-          highest_stable="$(git tag -l 'v*.*.*' | grep -Ev -- '-' | sort -V | tail -1)"
+          # Only tags the meta job would accept as a stable release
+          # count: a stray v01.2.3 / v1.200.0 / prerelease tag must
+          # not steal (or block) the --latest pointer.
+          highest_stable="$(git tag -l 'v*.*.*' \
+            | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
+            | awk -F. '{ minor=$2; patch=$3; if (minor < 100 && patch < 100) print }' \
+            | sort -V | tail -1)"
           echo "highest stable tag: $highest_stable"
           latest_args=(--latest=false)
           if [ "$PRERELEASE" != "true" ] && [ "$TAG" = "$highest_stable" ]; then

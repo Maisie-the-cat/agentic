@@ -48,7 +48,7 @@ jobs:
   # success, so this is safe with required status checks.
   changes:
     name: Changed paths
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       server: ${{ steps.filter.outputs.server }}
@@ -97,7 +97,7 @@ jobs:
               assets/*|tools/*) server=true; android=true; macapp=true; linux=true; docs=true ;;
               docs/*|*.md|LICENSE) docs=true ;;
               .github/workflows/ci.yml|.github/workflows/release.yml|.github/actions/*) server=true; macos=true; android=true; macapp=true; linux=true; docs=true ;;
-              .github/workflows/codeql.yml) server=true; android=true ;;
+              .github/workflows/codeql.yml) server=true; android=true; macapp=true; docs=true ;;
               .github/go-tools/*) server=true ;;
               .github/dependabot.yml) docs=true ;;
               # Unknown paths fail closed: run everything rather
@@ -116,7 +116,7 @@ jobs:
     name: Server (Go)
     needs: changes
     if: needs.changes.outputs.server == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
       run:
@@ -162,7 +162,7 @@ jobs:
           test -n "$v"
           echo "govulncheck $v"
           go run "golang.org/x/vuln/cmd/govulncheck@$v" ./...
-      # -race needs cgo/gcc, present on ubuntu-latest. -count=1 defeats
+      # -race needs cgo/gcc, present on the pinned Ubuntu runner. -count=1 defeats
       # the test-result cache so CI always really runs the suite.
       - run: go test -race -count=1 ./...
 
@@ -176,7 +176,7 @@ jobs:
     name: macOS + Homebrew formula
     needs: changes
     if: needs.changes.outputs.macos == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -262,7 +262,7 @@ jobs:
     name: macOS app (SwiftUI, arm64)
     needs: changes
     if: needs.changes.outputs.macapp == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     defaults:
       run:
@@ -330,7 +330,7 @@ jobs:
           uname -m
           python3 --version
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-secret-1 xvfb
           python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1'); from gi.repository import Gtk, Adw; print('GTK', Gtk.get_major_version(), Gtk.get_minor_version(), 'libadwaita', Adw.get_major_version(), Adw.get_minor_version())"
       - name: Unit tests (core, no display)
@@ -361,7 +361,7 @@ jobs:
     name: Android
     needs: changes
     if: needs.changes.outputs.android == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
@@ -491,12 +491,17 @@ jobs:
     name: Docs links
     needs: changes
     if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - name: Relative Markdown links resolve
-        run: python3 tools/check_docs.py
+      - name: Relative Markdown links/anchors resolve, CI pinned
+        run: |
+          python3 -m unittest discover -s tools -p 'test_*.py'
+          python3 tools/check_docs.py
+          python3 tools/generate_sbom.py --version ci-smoke \
+            --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/sbom.json"
+          python3 -m json.tool "$RUNNER_TEMP/sbom.json" > /dev/null

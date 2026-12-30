@@ -6,14 +6,13 @@
 # macOS runners are also frequently cancelled before assignment for
 # this account. Treat the first real install as a test.
 #
-# This is currently a HEAD-only formula: v0.1.0 is tagged, but there
-# is deliberately no stable `url`/`sha256` stanza yet. (An earlier draft carried
-# a placeholder v0.1.0 URL with an all-zero sha256; that could only fail
-# with a confusing checksum/download error, so it was removed.) When a
-# stable stanza is added, use e.g.
-#   url "https://github.com/Maisie-the-cat/agentic/archive/refs/tags/v0.1.0.tar.gz"
-#   sha256 "<real SHA-256 of that archive>"
-# and drop the --HEAD requirement below. Never ship a placeholder sha256.
+# Stable stanza: v0.1.0, with the real SHA-256 of the GitHub tag
+# archive (verified by downloading it; never ship a placeholder).
+# WARNING: v0.1.0 predates household users, delta sync, automatic
+# backups and much else on main -- stable is the old release, HEAD
+# is current. Until a new tag is cut from current main, --HEAD is
+# the recommended install (below); bump url/sha256 together at the
+# next release.
 #
 # Install (the repository is public but is NOT named homebrew-*, so the
 # one-argument `brew tap Maisie-the-cat/agentic` form cannot work — it
@@ -23,7 +22,8 @@
 # No GitHub account or credentials are needed):
 #
 #   brew tap Maisie-the-cat/agentic https://github.com/Maisie-the-cat/agentic.git
-#   brew install --HEAD Maisie-the-cat/agentic/agentic
+#   brew install --HEAD Maisie-the-cat/agentic/agentic   # current main
+#   brew install Maisie-the-cat/agentic/agentic          # stable v0.1.0 (old)
 #
 # Note: `brew install ./Formula/agentic.rb` is NOT documented here because
 # current Homebrew loads formulae from taps, not arbitrary file paths.
@@ -31,8 +31,19 @@
 class Agentic < Formula
   desc "Self-hosted personal inventory server (books, DVDs, games, music)"
   homepage "https://github.com/Maisie-the-cat/agentic"
+  # Implemented licence metadata is GPL-3.0-only; whether the
+  # project is GPL-3.0-only or GPL-3.0-or-later is Samuel's open
+  # decision (see README "Licence") -- this stanza records the
+  # implemented metadata, it does not settle the question.
   license "GPL-3.0-only"
+  url "https://github.com/Maisie-the-cat/agentic/archive/refs/tags/v0.1.0.tar.gz"
+  sha256 "487e03c4a5d16b68f7c0cf6b1073ebdb5969e0f21a0d2957bdb710c7fbb7c1de"
   head "https://github.com/Maisie-the-cat/agentic.git", branch: "main"
+
+  livecheck do
+    url :stable
+    strategy :github_latest
+  end
 
   # server/go.mod requires Go 1.26.12 (keep this comment in step with
   # it; CI reads the version from go.mod, this formula cannot).
@@ -55,6 +66,8 @@ class Agentic < Formula
       system "go", "build", *std_go_args(ldflags: "-s -w -X main.Version=#{version}"),
              "./cmd/agentic"
     end
+    # Licence notice travels with the installed package.
+    doc.install "LICENSE", "README.md"
   end
 
   service do
