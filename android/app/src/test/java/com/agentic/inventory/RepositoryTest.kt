@@ -165,6 +165,8 @@ private class FakeApi(
     var createLocationCalls = 0
     var loanCalls = 0
     var lastUpdateBody: ItemUpsertDto? = null
+    var deleteItemCalls = 0
+    var onUpdateItem: (() -> Unit)? = null
     var failNextCreate = false
     override suspend fun createItem(body: ItemUpsertDto, idempotencyKey: String?): ItemDto {
         createItemCalls++
@@ -186,9 +188,10 @@ private class FakeApi(
     }
     override suspend fun updateItem(id: Long, body: ItemUpsertDto): ItemDto {
         lastUpdateBody = body
+        onUpdateItem?.invoke()
         return ItemDto(id = id, title = body.title)
     }
-    override suspend fun deleteItem(id: Long) { maybeFail() }
+    override suspend fun deleteItem(id: Long) { deleteItemCalls++; maybeFail() }
     override suspend fun uploadPhoto(id: Long, file: MultipartBody.Part, idempotencyKey: String?) =
         PhotoDto(5, id)
     override suspend fun deletePhoto(id: Long) { maybeFail() }
@@ -732,6 +735,31 @@ class DedupAndScopeTest {
         assertEquals("Paperback", api.lastUpdateBody?.format)
         assertEquals(listOf(1L), itemDao.state.value.map { it.id })
     }
+    @Test
+    fun `merge aborts before delete if server identity changes mid-merge`() = runTest {
+        // Chunk G critical: switching server between the merged
+        // update and the duplicate deletes must not send the old
+        // server's numeric IDs to the new server.
+        val keeper = sampleItem(1, "Dune")
+        val dupe = sampleItem(2, "Dune")
+        val api = FakeApi(itemsPages = listOf(ItemListDto(listOf(keeper, dupe), 2)))
+        var identity: String? = "server-a"
+        api.onUpdateItem = { identity = "server-b" }
+        val repo = InventoryRepository(
+            itemDao = FakeItemDao(),
+            categoryDao = FakeCategoryDao(),
+            locationDao = FakeLocationDao(),
+            apiProvider = ApiProvider { ServerSettings("http://localhost:8471", "t") },
+            apiOverride = api,
+            cacheIdentity = { identity },
+            storedCacheIdentity = { "server-a" },
+            storeCacheIdentity = { },
+        )
+        val result = repo.mergeDuplicates(1, listOf(2))
+        assertTrue(result is Outcome.Err)
+        assertEquals(0, api.deleteItemCalls)
+    }
+
     @Test
     fun `merge is blocked by a photo only the server knows about`() = runTest {
         // Cache copy has no photo; the server copy gained one since
