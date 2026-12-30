@@ -62,6 +62,11 @@ import com.agentic.inventory.security.AppLockAuth
 import com.agentic.inventory.security.AppLockAvailability
 import com.agentic.inventory.security.AppLockSession
 import com.agentic.inventory.security.AppLockTimeout
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.net.Uri
+import com.agentic.inventory.data.importers.ImportParsers
+import com.agentic.inventory.data.repository.ImporterSettings
 import com.agentic.inventory.viewmodels.SettingsViewModel
 import java.io.File
 
@@ -434,6 +439,9 @@ fun SettingsScreen(
                 Text("Crash reports")
             }
 
+            SectionTitle("Import")
+            ImportSection(viewModel, busy)
+
             SectionTitle("Export")
             Text(
                 "Download the whole inventory from the server and share or save it.",
@@ -467,6 +475,183 @@ fun SettingsScreen(
             Spacer(Modifier.height(Spacing.xxl))
         }
     }
+}
+
+/**
+ * Library importers. Credentials are entered here, stored
+ * Keystore-encrypted on this device, and sent only to their own
+ * service — never to the agentic server. Steam sign-in is OpenID
+ * in the browser; the app never sees the Steam password.
+ */
+@Composable
+private fun ImportSection(viewModel: SettingsViewModel, busy: Boolean) {
+    val saved by viewModel.importerSettings.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    // Secrets are not rememberSaveable: saved instance state hits disk.
+    var steamKey by remember(saved.steamApiKey) { mutableStateOf(saved.steamApiKey) }
+    var steamId by remember(saved.steamId) { mutableStateOf(saved.steamId) }
+    var discogsUser by remember(saved.discogsUsername) { mutableStateOf(saved.discogsUsername) }
+    var discogsToken by remember(saved.discogsToken) { mutableStateOf(saved.discogsToken) }
+    var traktUser by remember(saved.traktUsername) { mutableStateOf(saved.traktUsername) }
+    var traktClient by remember(saved.traktClientId) { mutableStateOf(saved.traktClientId) }
+
+    fun current() = ImporterSettings(
+        steamApiKey = steamKey, steamId = steamId,
+        discogsToken = discogsToken, discogsUsername = discogsUser,
+        traktClientId = traktClient, traktUsername = traktUser,
+    )
+
+    fun readCsv(uri: Uri?, goodreads: Boolean) {
+        if (uri == null) return
+        val text = runCatching {
+            context.contentResolver.openInputStream(uri)?.use {
+                it.readBytes().toString(Charsets.UTF_8)
+            }
+        }.getOrNull()
+        if (text.isNullOrBlank()) return
+        viewModel.importCsv(text, goodreads)
+    }
+    val goodreadsPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { readCsv(it, goodreads = true) }
+    val csvPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { readCsv(it, goodreads = false) }
+
+    Text(
+        "Import games, books, music and films you already own. " +
+            "Re-running an import skips items already present. " +
+            "Keys stay encrypted on this device and go only to " +
+            "their own service, never to your agentic server.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(Spacing.md))
+
+    Text("Steam games", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Sign in on Steam's own page (the app never sees your " +
+            "password), then import with your Steam Web API key " +
+            "from steamcommunity.com/dev/apikey. Your profile and " +
+            "game details must be visible to the API.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(Spacing.sm))
+    OutlinedButton(
+        onClick = {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(ImportParsers.steamOpenIdUrl()))
+            )
+        },
+        enabled = !busy,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().height(52.dp),
+    ) { Text(if (steamId.isBlank()) "Sign in with Steam" else "Steam connected — sign in again") }
+    Spacer(Modifier.height(Spacing.sm))
+    ImportField(steamId, { steamId = it }, "SteamID64", secret = false)
+    ImportField(steamKey, { steamKey = it }, "Steam Web API key", secret = true)
+    Button(
+        onClick = { viewModel.importSteam(current()) },
+        enabled = !busy,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().height(52.dp),
+    ) { Text("Import Steam games") }
+    Spacer(Modifier.height(Spacing.lg))
+
+    Text("Goodreads books", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Goodreads retired its API for new developers, so this " +
+            "reads the official export: on goodreads.com, My Books " +
+            "→ Import and export → Export Library, then pick the CSV.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(Spacing.sm))
+    OutlinedButton(
+        onClick = { goodreadsPicker.launch(arrayOf("text/*", "application/octet-stream")) },
+        enabled = !busy,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().height(52.dp),
+    ) { Text("Import Goodreads CSV") }
+    Spacer(Modifier.height(Spacing.lg))
+
+    Text("Discogs music", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Personal access token from discogs.com/settings/developers.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(Spacing.sm))
+    ImportField(discogsUser, { discogsUser = it }, "Discogs username", secret = false)
+    ImportField(discogsToken, { discogsToken = it }, "Discogs token", secret = true)
+    Button(
+        onClick = { viewModel.importDiscogs(current()) },
+        enabled = !busy,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().height(52.dp),
+    ) { Text("Import Discogs collection") }
+    Spacer(Modifier.height(Spacing.lg))
+
+    Text("Trakt films & TV", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Client ID from a free Trakt API app at " +
+            "trakt.tv/oauth/applications. Imports a public " +
+            "collection; private collections are not supported.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(Spacing.sm))
+    ImportField(traktUser, { traktUser = it }, "Trakt username", secret = false)
+    ImportField(traktClient, { traktClient = it }, "Trakt client ID", secret = true)
+    Button(
+        onClick = { viewModel.importTrakt(current()) },
+        enabled = !busy,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().height(52.dp),
+    ) { Text("Import Trakt collection") }
+    Spacer(Modifier.height(Spacing.lg))
+
+    Text("Generic CSV", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Any CSV with a title column; creator, category, format, " +
+            "platform, notes, rating, isbn, barcode and tags " +
+            "columns are recognised when present.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(Spacing.sm))
+    OutlinedButton(
+        onClick = { csvPicker.launch(arrayOf("text/*", "application/octet-stream")) },
+        enabled = !busy,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().height(52.dp),
+    ) { Text("Import CSV file") }
+}
+
+@Composable
+private fun ImportField(
+    value: String,
+    onChange: (String) -> Unit,
+    label: String,
+    secret: Boolean,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = true,
+        visualTransformation = if (secret) {
+            PasswordVisualTransformation()
+        } else {
+            VisualTransformation.None
+        },
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().padding(bottom = Spacing.sm),
+    )
 }
 
 /** Unwrap Compose's context to the hosting FragmentActivity, if any. */

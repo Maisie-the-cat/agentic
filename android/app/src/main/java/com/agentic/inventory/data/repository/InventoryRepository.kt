@@ -23,6 +23,9 @@ import com.agentic.inventory.data.dto.LocationUpsertDto
 import com.agentic.inventory.data.dto.StatsDto
 import com.agentic.inventory.data.dto.TagCreateDto
 import com.agentic.inventory.data.dto.TagDto
+import com.agentic.inventory.data.importers.ImportCandidate
+import com.agentic.inventory.data.importers.ImportResult
+import com.agentic.inventory.data.importers.ImporterHttp
 import com.agentic.inventory.util.Barcode
 import java.io.File
 import java.security.MessageDigest
@@ -30,6 +33,7 @@ import java.util.UUID
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -584,6 +588,84 @@ class InventoryRepository(
         api.deleteCategory(id, force = if (force) true else null)
         categoryDao.delete(id)
         if (force) itemDao.clearCategory(id)
+    }
+
+    /**
+     * Import external candidates (Steam/Goodreads/Discogs/Trakt/CSV).
+     * De-duplication is by the stable source tag stored on each
+     * imported item (e.g. "steam:730"), so re-running an import
+     * skips what is already there instead of duplicating it; an
+     * ISBN/barcode match also skips. Categories are created when
+     * missing. Covers are downloaded from the source CDN and
+     * uploaded as the item's photo; a failed cover never fails the
+     * item. Caller syncs first so the cache reflects the server.
+     */
+    suspend fun importCandidates(
+        candidates: List<ImportCandidate>,
+        importerHttp: ImporterHttp = ImporterHttp(),
+    ): Outcome<ImportResult> {
+        val existing = items.first()
+        val seenTags = existing.flatMap { it.tags }.map { it.lowercase() }.toMutableSet()
+        val seenIsbn = existing.mapNotNull { it.isbn }.toMutableSet()
+        val categoryIds = categories.first()
+            .associate { it.name.lowercase() to it.id }.toMutableMap()
+        var created = 0
+        var skipped = 0
+        var failed = 0
+        var covers = 0
+        for (candidate in candidates) {
+            if (candidate.dedupeTag.lowercase() in seenTags ||
+                (candidate.isbn != null && candidate.isbn in seenIsbn)
+            ) {
+                skipped++
+                continue
+            }
+            val categoryId = categoryIds[candidate.category.lowercase()] ?: run {
+                when (val r = createCategory(CategoryUpsertDto(candidate.category))) {
+                    is Outcome.Ok -> r.value.id.also {
+                        categoryIds[candidate.category.lowercase()] = it
+                    }
+                    is Outcome.Err -> null
+                }
+            }
+            val body = ItemUpsertDto(
+                title = candidate.title,
+                creator = candidate.creator,
+                categoryId = categoryId,
+                format = candidate.format,
+                platform = candidate.platform,
+                barcode = candidate.barcode,
+                isbn = candidate.isbn,
+                notes = candidate.notes,
+                rating = candidate.rating,
+                tags = (candidate.tags + candidate.dedupeTag).distinct(),
+            )
+            when (val r = createItem(body)) {
+                is Outcome.Err -> failed++
+                is Outcome.Ok -> {
+                    created++
+                    seenTags += candidate.dedupeTag.lowercase()
+                    candidate.isbn?.let { seenIsbn += it }
+                    val cover = candidate.coverUrl?.let { importerHttp.downloadCover(it) }
+                    if (cover != null) {
+                        val ext = when (cover.second) {
+                            "image/png" -> "png"
+                            "image/webp" -> "webp"
+                            "image/gif" -> "gif"
+                            else -> "jpg"
+                        }
+                        if (uploadPhoto(
+                                r.value.id, cover.first,
+                                "${candidate.source}-cover.$ext", cover.second,
+                            ) is Outcome.Ok
+                        ) {
+                            covers++
+                        }
+                    }
+                }
+            }
+        }
+        return Outcome.Ok(ImportResult(created, skipped, failed, covers))
     }
 
     suspend fun createLocation(body: LocationUpsertDto): Outcome<LocationDto> = writeCall { api ->

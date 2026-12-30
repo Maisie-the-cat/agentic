@@ -12,6 +12,10 @@ import com.agentic.inventory.data.dto.LoanDto
 import com.agentic.inventory.data.dto.LocationDto
 import com.agentic.inventory.data.dto.LocationUpsertDto
 import com.agentic.inventory.data.dto.StatsDto
+import com.agentic.inventory.data.importers.ImportCandidate
+import com.agentic.inventory.data.importers.ImportParsers
+import com.agentic.inventory.data.importers.ImporterHttp
+import com.agentic.inventory.data.repository.ImporterSettings
 import com.agentic.inventory.data.repository.InventoryRepository
 import com.agentic.inventory.data.repository.Outcome
 import com.agentic.inventory.data.repository.SettingsRepository
@@ -524,6 +528,101 @@ class SettingsViewModel(
 
     fun setAppLockTimeout(timeout: AppLockTimeout) {
         viewModelScope.launch { settingsRepo.saveAppLockTimeout(timeout) }
+    }
+
+    val importerSettings: StateFlow<ImporterSettings> =
+        settingsRepo.importerSettings.stateIn(
+            viewModelScope, SharingStarted.WhileSubscribed(5_000), ImporterSettings(),
+        )
+
+    private suspend fun runImport(
+        label: String,
+        fetch: suspend (ImporterSettings) -> List<ImportCandidate>,
+    ) {
+        try {
+            val saved = settingsRepo.importerSettingsNow()
+            val candidates = fetch(saved)
+            if (candidates.isEmpty()) {
+                _message.value = "$label returned no items to import."
+                return
+            }
+            // Sync first so de-duplication sees the server's library,
+            // not a stale cache.
+            when (val sync = repo.sync()) {
+                is Outcome.Err -> {
+                    _message.value = "Sync before import failed: ${sync.message}"
+                    return
+                }
+                is Outcome.Ok -> Unit
+            }
+            when (val r = repo.importCandidates(candidates)) {
+                is Outcome.Ok -> _message.value =
+                    "$label import: ${r.value.created} added, " +
+                        "${r.value.skipped} already present, " +
+                        "${r.value.failed} failed, ${r.value.covers} covers."
+                is Outcome.Err -> _message.value = r.message
+            }
+        } catch (t: kotlinx.coroutines.CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            _message.value = t.message ?: "$label import failed."
+        }
+    }
+
+    fun saveImporterSettings(settings: ImporterSettings) {
+        queue.enqueue {
+            settingsRepo.saveImporterSettings(settings)
+            _message.value = "Importer settings saved on this device."
+        }
+    }
+
+    fun importSteam(settings: ImporterSettings) {
+        queue.enqueue {
+            settingsRepo.saveImporterSettings(settings)
+            runImport("Steam") { saved ->
+                require(saved.steamApiKey.isNotBlank()) {
+                    "Enter your Steam Web API key first."
+                }
+                require(saved.steamId.isNotBlank()) {
+                    "Sign in with Steam first (or enter your SteamID64)."
+                }
+                ImporterHttp().steamOwnedGames(saved.steamApiKey, saved.steamId)
+            }
+        }
+    }
+
+    fun importDiscogs(settings: ImporterSettings) {
+        queue.enqueue {
+            settingsRepo.saveImporterSettings(settings)
+            runImport("Discogs") { saved ->
+                require(saved.discogsUsername.isNotBlank() && saved.discogsToken.isNotBlank()) {
+                    "Enter your Discogs username and personal access token first."
+                }
+                ImporterHttp().discogsCollection(saved.discogsToken, saved.discogsUsername)
+            }
+        }
+    }
+
+    fun importTrakt(settings: ImporterSettings) {
+        queue.enqueue {
+            settingsRepo.saveImporterSettings(settings)
+            runImport("Trakt") { saved ->
+                require(saved.traktUsername.isNotBlank() && saved.traktClientId.isNotBlank()) {
+                    "Enter your Trakt username and API client ID first."
+                }
+                ImporterHttp().traktCollection(saved.traktClientId, saved.traktUsername)
+            }
+        }
+    }
+
+    /** CSV file contents read by the screen (Goodreads or generic). */
+    fun importCsv(text: String, goodreads: Boolean) {
+        queue.enqueue {
+            runImport(if (goodreads) "Goodreads" else "CSV") {
+                if (goodreads) ImportParsers.parseGoodreadsCsv(text)
+                else ImportParsers.parseGenericCsv(text)
+            }
+        }
     }
 
     fun export(format: String, onFile: (File) -> Unit) {
