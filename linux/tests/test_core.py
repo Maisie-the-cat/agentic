@@ -96,6 +96,16 @@ class ClientTests(unittest.TestCase):
         self.assertIn("multipart/form-data; boundary=",
                       transport.requests[0].get_header("Content-type"))
 
+    def test_delete_defaults_to_non_force(self):
+        client, transport = self.client([(204, b""), (204, b""), (204, b"")])
+        client.delete_category(3)
+        client.delete_location(4)
+        client.delete_category(3, force=True)
+        urls = [r.full_url for r in transport.requests]
+        self.assertNotIn("force", urls[0])
+        self.assertNotIn("force", urls[1])
+        self.assertIn("force=true", urls[2])
+
     def test_export_format_guard(self):
         client, _ = self.client([])
         with self.assertRaises(api.APIError):

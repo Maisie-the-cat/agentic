@@ -663,7 +663,9 @@ class MainWindow(Adw.ApplicationWindow):
             if not payload["title"]:
                 self.show_toast("A title is required.")
                 return
-            payload["visibility"] = ["shared", "private"][visibility.get_selected()]
+            chosen = ["shared", "private"][visibility.get_selected()]
+            if not item.get("id") or chosen != (item.get("visibility") or "shared"):
+                payload["visibility"] = chosen
             if item.get("updated_at"):
                 payload["expected_updated_at"] = item["updated_at"]
             client = self.client
@@ -805,15 +807,31 @@ class MainWindow(Adw.ApplicationWindow):
         self.run_async(work, on_done=lambda _r: self.refresh_all())
 
     def _delete_category(self, category):
+        self._delete_simple(
+            "category", category,
+            lambda client, force: client.delete_category(category["id"], force=force),
+            "Items in it keep existing but lose the category.")
+
+    def _delete_simple(self, kind, entry, delete, force_note):
         if not self.guard_write():
             return
         client = self.client
-        self._confirm("Delete this category?",
-                      "Items in it keep existing but lose the category if "
-                      "you force the delete.", "Delete",
-                      lambda: self.run_async(
-                          lambda: client.delete_category(category["id"], force=True),
-                          on_done=lambda _r: self.refresh_all()))
+        def attempt(force):
+            self.run_async(lambda: delete(client, force),
+                           on_done=lambda _r: self.refresh_all(),
+                           on_error=lambda exc: on_error(exc, force))
+        def on_error(exc, force):
+            if getattr(exc, "status", None) == 409 and not force:
+                self._confirm(f"Force-delete this {kind}?",
+                              f"It is still in use. {force_note} "
+                              "This can affect other household members' items.",
+                              "Force delete", lambda: attempt(True))
+            else:
+                self.show_error(exc)
+        self._confirm(f"Delete this {kind}?",
+                      "If it is still in use you will be asked before "
+                      "anything is unassigned.", "Delete",
+                      lambda: attempt(False))
 
     def _build_locations(self):
         outer = box(spacing=10, margin=16)
@@ -879,8 +897,10 @@ class MainWindow(Adw.ApplicationWindow):
                 return
             payload = {"name": name.get_text().strip(),
                        "parent_id": self._drop_id(parent_drop, parents),
-                       "notes": notes.get_text().strip(),
-                       "visibility": ["shared", "private"][visibility.get_selected()]}
+                       "notes": notes.get_text().strip()}
+            chosen = ["shared", "private"][visibility.get_selected()]
+            if not location.get("id") or chosen != (location.get("visibility") or "shared"):
+                payload["visibility"] = chosen
             client = self.client
             work = (lambda: client.update_location(location["id"], payload)) \
                 if location.get("id") else (lambda: client.create_location(payload))
@@ -890,15 +910,10 @@ class MainWindow(Adw.ApplicationWindow):
         dialog.present()
 
     def _delete_location(self, location):
-        if not self.guard_write():
-            return
-        client = self.client
-        self._confirm("Delete this location?",
-                      "Forcing the delete unassigns its items and child "
-                      "locations.", "Delete",
-                      lambda: self.run_async(
-                          lambda: client.delete_location(location["id"], force=True),
-                          on_done=lambda _r: self.refresh_all()))
+        self._delete_simple(
+            "location", location,
+            lambda client, force: client.delete_location(location["id"], force=force),
+            "Forcing unassigns its items and child locations.")
 
     def _fill_simple_list(self, listbox, entries, describe, on_edit, on_delete):
         child = listbox.get_first_child()

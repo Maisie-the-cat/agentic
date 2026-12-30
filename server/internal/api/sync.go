@@ -27,6 +27,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -98,6 +99,15 @@ func (s *Server) syncHead(ctx context.Context, q querier) (maxSeq, floor int64, 
 }
 
 func (s *Server) syncChanges(w http.ResponseWriter, r *http.Request) {
+	// Admission: a snapshot materialises the whole visible
+	// inventory in memory, so bound concurrent syncs (503 +
+	// Retry-After beyond that) instead of letting a few clients
+	// exhaust memory/connections.
+	release := s.acquireHeavy(r.Context(), w, "sync")
+	if release == nil {
+		return
+	}
+	defer release()
 	ctx := r.Context()
 	p := principalFrom(ctx)
 	limit := 500
@@ -159,16 +169,9 @@ func (s *Server) syncChanges(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		type rawChange struct {
-			seq       int64
-			entity    string
-			id        int64
-			action    string
-			changedAt string
-		}
-		var raw []rawChange
+		var raw []syncRawChange
 		for rows.Next() {
-			var c rawChange
+			var c syncRawChange
 			if err := rows.Scan(&c.seq, &c.entity, &c.id, &c.action, &c.changedAt); err != nil {
 				rows.Close()
 				return err
@@ -192,6 +195,12 @@ func (s *Server) syncChanges(w http.ResponseWriter, r *http.Request) {
 		for i, c := range raw {
 			latest[c.entity+"/"+strconv.FormatInt(c.id, 10)] = i
 		}
+		// Batch-load current entity snapshots (one query per entity
+		// type, not ~5 per change).
+		batched, err := s.syncEntityDataBatch(ctx, q, p, raw, latest)
+		if err != nil {
+			return err
+		}
 		changes := []syncChange{}
 		tombstones := []syncTombstone{}
 		for i, c := range raw {
@@ -200,11 +209,9 @@ func (s *Server) syncChanges(w http.ResponseWriter, r *http.Request) {
 			}
 			ch := syncChange{Seq: c.seq, Entity: c.entity, ID: c.id, Action: c.action, ChangedAt: c.changedAt}
 			if c.action == "upsert" {
-				data, visible, err := s.syncEntityData(ctx, q, p, c.entity, c.id)
-				if err != nil {
-					return err
-				}
-				if visible {
+				entry := batched[c.entity+"/"+strconv.FormatInt(c.id, 10)]
+				if entry.visible {
+					data := entry.data
 					ch.Data = data
 				} else {
 					// Deleted since, or became private to someone
@@ -241,101 +248,6 @@ func (s *Server) syncChanges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, resp)
-}
-
-// syncEntityData returns the current visible snapshot of one entity.
-func (s *Server) syncEntityData(ctx context.Context, q querier, p principal, entity string, id int64) (any, bool, error) {
-	switch entity {
-	case "item":
-		it, err := s.fetchItem(ctx, q, id)
-		if err == errNotFound {
-			return nil, false, nil
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		if !canSee(p, it.Visibility, it.OwnerID) {
-			return nil, false, nil
-		}
-		return it, true, nil
-	case "category":
-		var c models.Category
-		err := q.QueryRowContext(ctx, `SELECT id,name,icon,color,created_at FROM categories WHERE id=?`, id).
-			Scan(&c.ID, &c.Name, &c.Icon, &c.Color, &c.CreatedAt)
-		if err == sql.ErrNoRows {
-			return nil, false, nil
-		}
-		return c, err == nil, err
-	case "location":
-		loc, visible, err := fetchLocation(ctx, q, p, id)
-		return loc, visible, err
-	case "tag":
-		frag, fragArgs := p.visibleItemSQL()
-		var t models.Tag
-		err := q.QueryRowContext(ctx, `SELECT t.id,t.name,COUNT(items.id) FROM tags t
-			LEFT JOIN item_tags it ON it.tag_id=t.id
-			LEFT JOIN items ON items.id=it.item_id AND `+frag+`
-			WHERE t.id=? GROUP BY t.id`, append(fragArgs, id)...).Scan(&t.ID, &t.Name, &t.Count)
-		if err == sql.ErrNoRows {
-			return nil, false, nil
-		}
-		return t, err == nil, err
-	case "loan":
-		ln, err := s.fetchLoan(ctx, q, id)
-		if err == errNotFound {
-			return nil, false, nil
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		visible, err := itemVisibleTo(ctx, q, p, ln.ItemID)
-		return ln, visible, err
-	case "photo":
-		var ph models.Photo
-		err := q.QueryRowContext(ctx, `SELECT id,item_id,filename,mime,size,created_at FROM photos WHERE id=?`, id).
-			Scan(&ph.ID, &ph.ItemID, &ph.Filename, &ph.Mime, &ph.Size, &ph.CreatedAt)
-		if err == sql.ErrNoRows {
-			return nil, false, nil
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		visible, err := itemVisibleTo(ctx, q, p, ph.ItemID)
-		return ph, visible, err
-	}
-	return nil, false, nil
-}
-
-func fetchLocation(ctx context.Context, q querier, p principal, id int64) (models.Location, bool, error) {
-	var loc models.Location
-	var parent, owner sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT locations.id,locations.name,locations.parent_id,locations.notes,
-		COALESCE(lv.visibility,'shared'),lv.owner_id FROM locations
-		LEFT JOIN location_visibility lv ON lv.location_id=locations.id
-		WHERE locations.id=?`, id).Scan(&loc.ID, &loc.Name, &parent, &loc.Notes, &loc.Visibility, &owner)
-	if err == sql.ErrNoRows {
-		return loc, false, nil
-	}
-	if err != nil {
-		return loc, false, err
-	}
-	if parent.Valid {
-		loc.ParentID = &parent.Int64
-	}
-	if owner.Valid {
-		loc.OwnerID = &owner.Int64
-	}
-	if !canSee(p, loc.Visibility, loc.OwnerID) {
-		return loc, false, nil
-	}
-	if loc.ParentID != nil && !p.Admin {
-		if visible, err := locationVisibleTo(ctx, q, p, *loc.ParentID); err != nil {
-			return loc, false, err
-		} else if !visible {
-			loc.ParentID = nil
-		}
-	}
-	return loc, true, nil
 }
 
 func (s *Server) syncSnapshot(ctx context.Context, q querier, p principal) (map[string]any, error) {
@@ -530,4 +442,301 @@ func (s *Server) PruneSyncChanges(ctx context.Context, keepFor time.Duration, ma
 		return 0, err
 	}
 	return deleted, tx.Commit()
+}
+
+type syncRawChange struct {
+	seq       int64
+	entity    string
+	id        int64
+	action    string
+	changedAt string
+}
+
+type syncBatchEntry struct {
+	data    any
+	visible bool
+}
+
+// syncEntityDataBatch loads current snapshots for the coalesced
+// upserts in a delta page with one query per entity type (items
+// additionally use enrichBatch's three queries), replacing the
+// per-change fetchItem/fetchLoan/visibility queries that made a
+// 1,000-change page cost ~5,000 queries. Visibility rules match
+// syncEntityData exactly; absent/invisible entities are simply not
+// marked visible, so the caller emits a tombstone.
+func (s *Server) syncEntityDataBatch(ctx context.Context, q querier, p principal, raw []syncRawChange, latest map[string]int) (map[string]syncBatchEntry, error) {
+	idsByEntity := map[string][]int64{}
+	for i, c := range raw {
+		if c.action != "upsert" || latest[c.entity+"/"+strconv.FormatInt(c.id, 10)] != i {
+			continue
+		}
+		idsByEntity[c.entity] = append(idsByEntity[c.entity], c.id)
+	}
+	out := map[string]syncBatchEntry{}
+	idsJSON := func(ids []int64) (string, error) {
+		b, err := json.Marshal(ids)
+		return string(b), err
+	}
+	put := func(entity string, id int64, data any, visible bool) {
+		out[entity+"/"+strconv.FormatInt(id, 10)] = syncBatchEntry{data: data, visible: visible}
+	}
+
+	if ids := idsByEntity["item"]; len(ids) > 0 {
+		js, err := idsJSON(ids)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := q.QueryContext(ctx, `SELECT `+itemCols+itemFrom+` WHERE items.id IN (SELECT value FROM json_each(?))`, js)
+		if err != nil {
+			return nil, err
+		}
+		var items []*models.Item
+		for rows.Next() {
+			it, err := scanItem(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			items = append(items, it)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if err := s.enrichBatch(ctx, q, items); err != nil {
+			return nil, err
+		}
+		for _, it := range items {
+			put("item", it.ID, it, canSee(p, it.Visibility, it.OwnerID))
+		}
+	}
+	if ids := idsByEntity["category"]; len(ids) > 0 {
+		js, err := idsJSON(ids)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := q.QueryContext(ctx, `SELECT id,name,icon,color,created_at FROM categories WHERE id IN (SELECT value FROM json_each(?))`, js)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var c models.Category
+			if err := rows.Scan(&c.ID, &c.Name, &c.Icon, &c.Color, &c.CreatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			put("category", c.ID, c, true)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if ids := idsByEntity["location"]; len(ids) > 0 {
+		js, err := idsJSON(ids)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := q.QueryContext(ctx, `SELECT locations.id,locations.name,locations.parent_id,locations.notes,
+			COALESCE(lv.visibility,'shared'),lv.owner_id FROM locations
+			LEFT JOIN location_visibility lv ON lv.location_id=locations.id
+			WHERE locations.id IN (SELECT value FROM json_each(?))`, js)
+		if err != nil {
+			return nil, err
+		}
+		var locs []models.Location
+		for rows.Next() {
+			var loc models.Location
+			var parent, owner sql.NullInt64
+			if err := rows.Scan(&loc.ID, &loc.Name, &parent, &loc.Notes, &loc.Visibility, &owner); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if parent.Valid {
+				loc.ParentID = &parent.Int64
+			}
+			if owner.Valid {
+				loc.OwnerID = &owner.Int64
+			}
+			locs = append(locs, loc)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		// Redact parent ids the principal cannot see (one query).
+		if !p.Admin {
+			var parentIDs []int64
+			seen := map[int64]bool{}
+			for _, loc := range locs {
+				if loc.ParentID != nil && !seen[*loc.ParentID] {
+					seen[*loc.ParentID] = true
+					parentIDs = append(parentIDs, *loc.ParentID)
+				}
+			}
+			hidden := map[int64]bool{}
+			if len(parentIDs) > 0 {
+				pjs, err := idsJSON(parentIDs)
+				if err != nil {
+					return nil, err
+				}
+				vrows, err := q.QueryContext(ctx, `SELECT location_id,visibility,owner_id
+					FROM location_visibility WHERE location_id IN (SELECT value FROM json_each(?))`, pjs)
+				if err != nil {
+					return nil, err
+				}
+				for vrows.Next() {
+					var locID int64
+					var vis string
+					var owner sql.NullInt64
+					if err := vrows.Scan(&locID, &vis, &owner); err != nil {
+						vrows.Close()
+						return nil, err
+					}
+					var ownerPtr *int64
+					if owner.Valid {
+						ownerPtr = &owner.Int64
+					}
+					if !canSee(p, vis, ownerPtr) {
+						hidden[locID] = true
+					}
+				}
+				vrows.Close()
+				if err := vrows.Err(); err != nil {
+					return nil, err
+				}
+				// A parent that no longer exists is also hidden.
+				erows, err := q.QueryContext(ctx, `SELECT id FROM locations WHERE id IN (SELECT value FROM json_each(?))`, pjs)
+				if err != nil {
+					return nil, err
+				}
+				exists := map[int64]bool{}
+				for erows.Next() {
+					var id int64
+					if err := erows.Scan(&id); err != nil {
+						erows.Close()
+						return nil, err
+					}
+					exists[id] = true
+				}
+				erows.Close()
+				if err := erows.Err(); err != nil {
+					return nil, err
+				}
+				for _, id := range parentIDs {
+					if !exists[id] {
+						hidden[id] = true
+					}
+				}
+			}
+			for i := range locs {
+				if locs[i].ParentID != nil && hidden[*locs[i].ParentID] {
+					locs[i].ParentID = nil
+				}
+			}
+		}
+		for _, loc := range locs {
+			put("location", loc.ID, loc, canSee(p, loc.Visibility, loc.OwnerID))
+		}
+	}
+	if ids := idsByEntity["tag"]; len(ids) > 0 {
+		js, err := idsJSON(ids)
+		if err != nil {
+			return nil, err
+		}
+		frag, fragArgs := p.visibleItemSQL()
+		rows, err := q.QueryContext(ctx, `SELECT t.id,t.name,COUNT(items.id) FROM tags t
+			LEFT JOIN item_tags it ON it.tag_id=t.id
+			LEFT JOIN items ON items.id=it.item_id AND `+frag+`
+			WHERE t.id IN (SELECT value FROM json_each(?)) GROUP BY t.id`,
+			append(fragArgs, js)...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var tg models.Tag
+			if err := rows.Scan(&tg.ID, &tg.Name, &tg.Count); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			put("tag", tg.ID, tg, true)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if ids := idsByEntity["loan"]; len(ids) > 0 {
+		js, err := idsJSON(ids)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := q.QueryContext(ctx, `SELECT loans.id,loans.item_id,items.title,loans.borrower,
+			loans.loaned_at,loans.due_at,loans.returned_at,loans.notes,
+			COALESCE(iv.visibility,'shared'),iv.owner_id
+			FROM loans JOIN items ON items.id=loans.item_id
+			LEFT JOIN item_visibility iv ON iv.item_id=items.id
+			WHERE loans.id IN (SELECT value FROM json_each(?))`, js)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var ln models.Loan
+			var due, ret sql.NullString
+			var vis string
+			var owner sql.NullInt64
+			if err := rows.Scan(&ln.ID, &ln.ItemID, &ln.ItemTitle, &ln.Borrower, &ln.LoanedAt, &due, &ret, &ln.Notes, &vis, &owner); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if due.Valid {
+				ln.DueAt = &due.String
+			}
+			if ret.Valid {
+				ln.ReturnedAt = &ret.String
+			}
+			var ownerPtr *int64
+			if owner.Valid {
+				ownerPtr = &owner.Int64
+			}
+			put("loan", ln.ID, ln, canSee(p, vis, ownerPtr))
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if ids := idsByEntity["photo"]; len(ids) > 0 {
+		js, err := idsJSON(ids)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := q.QueryContext(ctx, `SELECT photos.id,photos.item_id,photos.filename,photos.mime,photos.size,photos.created_at,
+			COALESCE(iv.visibility,'shared'),iv.owner_id
+			FROM photos JOIN items ON items.id=photos.item_id
+			LEFT JOIN item_visibility iv ON iv.item_id=items.id
+			WHERE photos.id IN (SELECT value FROM json_each(?))`, js)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var ph models.Photo
+			var vis string
+			var owner sql.NullInt64
+			if err := rows.Scan(&ph.ID, &ph.ItemID, &ph.Filename, &ph.Mime, &ph.Size, &ph.CreatedAt, &vis, &owner); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			var ownerPtr *int64
+			if owner.Valid {
+				ownerPtr = &owner.Int64
+			}
+			put("photo", ph.ID, ph, canSee(p, vis, ownerPtr))
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
