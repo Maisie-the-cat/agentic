@@ -385,7 +385,8 @@ class MainWindow(Adw.ApplicationWindow):
             setter(12)
         self.search = Gtk.SearchEntry(placeholder_text="Search title, creator, barcode…",
                                       hexpand=True)
-        self.search.set_max_length(500)  # server query cap
+        # Gtk.SearchEntry has no max-length (that is Gtk.Entry);
+        # the 500-char server query cap is applied in load_items.
         self.search.connect("search-changed", self._search_changed)
         toolbar.append(self.search)
         self.sort_drop = dropdown(["Title", "Recently added", "Recently updated"])
@@ -478,7 +479,7 @@ class MainWindow(Adw.ApplicationWindow):
         sort = ["title", "created", "updated"][
             min(self.sort_drop.get_selected(), 2)]
         loaned = [None, True, False][min(self.loaned_drop.get_selected(), 2)]
-        kwargs = dict(search=self.search.get_text(),
+        kwargs = dict(search=self.search.get_text()[:500],
                       category_id=self._selected_id(self.category_drop, self.categories),
                       location_id=self._selected_id(self.location_drop, self.locations),
                       loaned=loaned, sort=sort, limit=PAGE_SIZE, offset=offset)
@@ -1608,12 +1609,38 @@ class AgenticApp(Adw.Application):
         super().__init__(application_id=APP_ID,
                          flags=Gio.ApplicationFlags.FLAGS_NONE)
         self.smoke = smoke
+        self.smoke_failed = False
 
     def do_activate(self):
         window = self.props.active_window
-        if window is None:
-            window = MainWindow(self, Config(), smoke=self.smoke)
+        if window is not None:
+            window.present()
+            return
+        if self.smoke:
+            # Fail fast, never hang CI: an exception while building
+            # the window happens before the window's own smoke-quit
+            # timer is armed, and Gtk.Application would otherwise
+            # sit in its main loop with no window until the job
+            # timeout kills it. The watchdog covers a construction
+            # hang the same way.
+            GLib.timeout_add_seconds(15, self._smoke_watchdog)
+            try:
+                window = MainWindow(self, Config(), smoke=True)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                self.smoke_failed = True
+                self.quit()
+                return
+        else:
+            window = MainWindow(self, Config(), smoke=False)
         window.present()
+
+    def _smoke_watchdog(self):
+        print("agentic-linux smoke test: timed out", flush=True)
+        self.smoke_failed = True
+        self.quit()
+        return False
 
 
 def main(argv=None):
@@ -1622,7 +1649,8 @@ def main(argv=None):
         print(f"agentic-linux {__version__}")
         return 0
     app = AgenticApp(smoke="--smoke-test" in argv)
-    return app.run([sys.argv[0]])
+    status = app.run([sys.argv[0]])
+    return 1 if app.smoke_failed else status
 
 
 if __name__ == "__main__":
