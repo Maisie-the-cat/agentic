@@ -35,3 +35,9 @@ agentic-items*.csv
 .*.agentic.lock
 .agentic-restore-*/
 *.db-journal
+
+# macOS / SwiftPM
+macos/.build/
+macos/Agentic.app/
+*.xcuserdata
+DerivedData/

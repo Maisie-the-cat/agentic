@@ -1,0 +1,195 @@
+import AgenticCore
+import SwiftUI
+
+/// Add / edit item. PUT is a full replacement server-side, so every
+/// field is sent; visibility is only sent when it changed (or on
+/// create), because only the owner/admin may change it and sending
+/// it unchanged as another member would 403 an otherwise fine edit.
+/// `expected_updated_at` guards against overwriting a concurrent edit.
+struct ItemEditorView: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    let existing: Item?
+    var onSaved: (Item) -> Void
+
+    @State private var title = ""
+    @State private var creator = ""
+    @State private var categoryID: Int64?
+    @State private var format = ""
+    @State private var platform = ""
+    @State private var condition = ""
+    @State private var locationID: Int64?
+    @State private var barcode = ""
+    @State private var isbn = ""
+    @State private var priceText = ""
+    @State private var purchaseDate = ""
+    @State private var purchaseSource = ""
+    @State private var notes = ""
+    @State private var rating = 0 // 0 = unrated in the editor
+    @State private var tagsText = ""
+    @State private var visibility = "shared"
+    @State private var errorMessage: String?
+    @State private var isSaving = false
+    @State private var didLoad = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(existing == nil ? "Add Item" : "Edit Item")
+                    .font(.headline)
+                Spacer()
+            }
+            .padding([.top, .horizontal], 20)
+            .padding(.bottom, 8)
+
+            if let errorMessage {
+                ErrorBanner(message: errorMessage)
+                    .padding(.horizontal, 20)
+            }
+
+            Form {
+                Section("Item") {
+                    TextField("Title (required)", text: $title)
+                    TextField("Creator", text: $creator)
+                    Picker("Category", selection: $categoryID) {
+                        Text("None").tag(Int64?.none)
+                        ForEach(state.categories) { category in
+                            Text(category.name).tag(Int64?.some(category.id))
+                        }
+                    }
+                    TextField("Format", text: $format, prompt: Text("Paperback, Blu-ray, …"))
+                    TextField("Platform", text: $platform, prompt: Text("PS5, Switch, …"))
+                    TextField("Condition", text: $condition, prompt: Text("Good, Mint, …"))
+                    Picker("Location", selection: $locationID) {
+                        Text("None").tag(Int64?.none)
+                        ForEach(state.locations) { location in
+                            Text(locationPath(for: location, in: state.locations)
+                                 + (location.isPrivate ? " (private)" : ""))
+                                .tag(Int64?.some(location.id))
+                        }
+                    }
+                    Picker("Rating", selection: $rating) {
+                        Text("Unrated").tag(0)
+                        ForEach(1...5, id: \.self) { value in
+                            Text(String(repeating: "★", count: value)).tag(value)
+                        }
+                    }
+                    Picker("Visibility", selection: $visibility) {
+                        Text("Shared with household").tag("shared")
+                        Text("Private (only me / admin)").tag("private")
+                    }
+                }
+                Section("Identifiers & purchase") {
+                    TextField("Barcode", text: $barcode)
+                    TextField("ISBN", text: $isbn)
+                    TextField("Purchase price", text: $priceText, prompt: Text("12.99"))
+                    TextField("Purchase date", text: $purchaseDate, prompt: Text("YYYY-MM-DD"))
+                    TextField("Purchase source", text: $purchaseSource)
+                }
+                Section("Tags & notes") {
+                    TextField("Tags (comma-separated)", text: $tagsText,
+                              prompt: Text("sci-fi, classic"))
+                    TextField("Notes", text: $notes, axis: .vertical)
+                        .lineLimit(3...8)
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(existing == nil ? "Add" : "Save") {
+                    Task { await save() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || isSaving)
+            }
+            .padding(20)
+        }
+        .frame(width: 560, height: 640)
+        .onAppear { loadOnce() }
+    }
+
+    private func loadOnce() {
+        guard !didLoad else { return }
+        didLoad = true
+        guard let existing else { return }
+        title = existing.title
+        creator = existing.creator
+        categoryID = existing.categoryID
+        format = existing.format
+        platform = existing.platform
+        condition = existing.condition
+        locationID = existing.locationID
+        barcode = existing.barcode
+        isbn = existing.isbn
+        priceText = Money.editableText(cents: existing.purchasePriceCents)
+        // Server may return RFC 3339; the editor works in plain dates.
+        purchaseDate = String(existing.purchaseDate.prefix(10))
+        purchaseSource = existing.purchaseSource
+        notes = existing.notes
+        rating = existing.rating ?? 0
+        tagsText = existing.tags.joined(separator: ", ")
+        visibility = existing.visibility
+    }
+
+    private func save() async {
+        guard let client = state.client else {
+            errorMessage = APIError.notConnected.userMessage
+            return
+        }
+        let price: Int64?
+        switch Money.parseCents(priceText) {
+        case .success(let cents):
+            price = cents
+        case .failure(let error):
+            errorMessage = error.message
+            return
+        }
+        let trimmedDate = purchaseDate.trimmingCharacters(in: .whitespaces)
+        if !trimmedDate.isEmpty, AgenticDate.parse(trimmedDate) == nil || trimmedDate.count != 10 {
+            errorMessage = "Purchase date must be YYYY-MM-DD, or empty."
+            return
+        }
+
+        let visibilityChanged = existing == nil || visibility != existing?.visibility
+        let input = ItemInput(
+            title: title.trimmingCharacters(in: .whitespaces),
+            creator: creator.trimmingCharacters(in: .whitespaces),
+            categoryID: categoryID,
+            format: format.trimmingCharacters(in: .whitespaces),
+            platform: platform.trimmingCharacters(in: .whitespaces),
+            condition: condition.trimmingCharacters(in: .whitespaces),
+            locationID: locationID,
+            barcode: barcode.trimmingCharacters(in: .whitespaces),
+            isbn: isbn.trimmingCharacters(in: .whitespaces),
+            purchasePriceCents: price,
+            purchaseDate: trimmedDate,
+            purchaseSource: purchaseSource.trimmingCharacters(in: .whitespaces),
+            notes: notes,
+            rating: rating == 0 ? nil : rating,
+            tags: parseTags(tagsText),
+            expectedUpdatedAt: existing.flatMap { $0.updatedAt.isEmpty ? nil : $0.updatedAt },
+            visibility: visibilityChanged ? visibility : nil,
+            ownerID: nil
+        )
+
+        isSaving = true
+        defer { isSaving = false }
+        var saved: Item?
+        let ok = await perform($errorMessage) {
+            if let existing {
+                saved = try await client.updateItem(id: existing.id, input)
+            } else {
+                saved = try await client.createItem(input)
+            }
+        }
+        if ok, let saved {
+            state.markDataChanged()
+            onSaved(saved)
+            dismiss()
+        }
+    }
+}

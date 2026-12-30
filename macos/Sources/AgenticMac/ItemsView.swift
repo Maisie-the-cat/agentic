@@ -1,0 +1,263 @@
+import AgenticCore
+import SwiftUI
+
+struct ItemsView: View {
+    @EnvironmentObject private var state: AppState
+
+    @State private var items: [Item] = []
+    @State private var total: Int64 = 0
+    @State private var selection: Int64?
+    @State private var searchText = ""
+    @State private var categoryFilter: Int64?
+    @State private var locationFilter: Int64?
+    @State private var loanedFilter: Bool?
+    @State private var sort = "title"
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var showingEditor = false
+    @State private var searchTask: Task<Void, Never>?
+
+    private let pageSize = 100
+
+    var body: some View {
+        HSplitView {
+            listPane
+                .frame(minWidth: 320, idealWidth: 400, maxWidth: 520)
+            detailPane
+                .frame(minWidth: 380, maxWidth: .infinity)
+        }
+        .navigationTitle("Items")
+        .searchable(text: $searchText, prompt: "Search title, creator, notes, barcode…")
+        .toolbar { toolbarContent }
+        .sheet(isPresented: $showingEditor) {
+            ItemEditorView(existing: nil) { created in
+                selection = created.id
+            }
+            .environmentObject(state)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .newItemRequested)) { _ in
+            if state.canWrite { showingEditor = true }
+        }
+        .task(id: state.dataVersion) {
+            await reload()
+        }
+        .onChange(of: searchText) { _, _ in
+            // Debounce full-text search so typing does not hammer the server.
+            searchTask?.cancel()
+            searchTask = Task {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                if !Task.isCancelled { await reload() }
+            }
+        }
+        .onChange(of: categoryFilter) { _, _ in Task { await reload() } }
+        .onChange(of: locationFilter) { _, _ in Task { await reload() } }
+        .onChange(of: loanedFilter) { _, _ in Task { await reload() } }
+        .onChange(of: sort) { _, _ in Task { await reload() } }
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItemGroup {
+            Menu {
+                Picker("Category", selection: $categoryFilter) {
+                    Text("All categories").tag(Int64?.none)
+                    ForEach(state.categories) { category in
+                        Text(category.name).tag(Int64?.some(category.id))
+                    }
+                }
+                Picker("Location", selection: $locationFilter) {
+                    Text("All locations").tag(Int64?.none)
+                    ForEach(state.locations) { location in
+                        Text(locationPath(for: location, in: state.locations))
+                            .tag(Int64?.some(location.id))
+                    }
+                }
+                Picker("Loan status", selection: $loanedFilter) {
+                    Text("Any").tag(Bool?.none)
+                    Text("On loan").tag(Bool?.some(true))
+                    Text("Not on loan").tag(Bool?.some(false))
+                }
+                Divider()
+                Picker("Sort", selection: $sort) {
+                    Text("Title").tag("title")
+                    Text("Recently added").tag("created")
+                    Text("Recently updated").tag("updated")
+                }
+            } label: {
+                Label("Filter", systemImage: hasFilters
+                      ? "line.3.horizontal.decrease.circle.fill"
+                      : "line.3.horizontal.decrease.circle")
+            }
+            Button {
+                Task { await reload() }
+            } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+            if state.canWrite {
+                Button {
+                    showingEditor = true
+                } label: {
+                    Label("Add Item", systemImage: "plus")
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
+        }
+    }
+
+    private var hasFilters: Bool {
+        categoryFilter != nil || locationFilter != nil || loanedFilter != nil
+    }
+
+    private var listPane: some View {
+        VStack(spacing: 0) {
+            if let errorMessage {
+                ErrorBanner(message: errorMessage).padding(10)
+            }
+            if items.isEmpty, !isLoading {
+                EmptyStateView(
+                    title: searchText.isEmpty && !hasFilters ? "No items yet" : "No matches",
+                    systemImage: "books.vertical",
+                    message: searchText.isEmpty && !hasFilters
+                        ? (state.canWrite ? "Use + to add your first item." : "Nothing here yet.")
+                        : "Try a different search or clear the filters.")
+            } else {
+                List(items, selection: $selection) { item in
+                    ItemRow(item: item)
+                        .tag(item.id)
+                        .onAppear {
+                            if item.id == items.last?.id, items.count < total {
+                                Task { await loadMore() }
+                            }
+                        }
+                }
+                .listStyle(.inset)
+            }
+            Divider()
+            HStack {
+                Text(total == 1 ? "1 item" : "\(total) items")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if items.count < total {
+                    Text("· showing \(items.count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if isLoading { ProgressView().controlSize(.small) }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+    }
+
+    @ViewBuilder
+    private var detailPane: some View {
+        if let selection {
+            ItemDetailView(itemID: selection) {
+                // Deleted: clear selection; list reloads via dataVersion.
+                self.selection = nil
+            }
+            .id(selection)
+        } else {
+            EmptyStateView(title: "Select an item", systemImage: "sidebar.right",
+                           message: "Choose an item from the list to see its details and photos.")
+        }
+    }
+
+    private func makeQuery(offset: Int) -> APIClient.ItemQuery {
+        var query = APIClient.ItemQuery()
+        query.search = searchText
+        query.categoryID = categoryFilter
+        query.locationID = locationFilter
+        query.loaned = loanedFilter
+        query.sort = sort
+        query.limit = pageSize
+        query.offset = offset
+        return query
+    }
+
+    private func reload() async {
+        guard let client = state.client else { return }
+        isLoading = true
+        defer { isLoading = false }
+        _ = await perform($errorMessage) {
+            let page = try await client.items(query: makeQuery(offset: 0))
+            items = page.items
+            total = page.total
+            // Selection is kept even if filtered out of this page:
+            // the detail pane reloads by ID and shows its own
+            // unavailable state if the item is gone.
+        }
+    }
+
+    private func loadMore() async {
+        guard let client = state.client, !isLoading, items.count < total else { return }
+        isLoading = true
+        defer { isLoading = false }
+        _ = await perform($errorMessage) {
+            let page = try await client.items(query: makeQuery(offset: items.count))
+            let known = Set(items.map(\.id))
+            items.append(contentsOf: page.items.filter { !known.contains($0.id) })
+            total = page.total
+        }
+    }
+}
+
+struct ItemRow: View {
+    let item: Item
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Group {
+                if let photoID = item.photoIDs.first {
+                    PhotoImage(photoID: photoID)
+                } else {
+                    ZStack {
+                        Rectangle().fill(Color.secondary.opacity(0.1))
+                        Image(systemName: "book.closed")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(width: 44, height: 56)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.body.weight(.medium))
+                    .lineLimit(2)
+                if !item.creator.isEmpty {
+                    Text(item.creator)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                HStack(spacing: 6) {
+                    if !item.categoryName.isEmpty {
+                        Text(item.categoryName)
+                    }
+                    if !item.locationName.isEmpty {
+                        Text("· \(item.locationName)")
+                    }
+                    if item.isPrivate {
+                        Label("Private", systemImage: "lock.fill")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 4) {
+                RatingStars(rating: item.rating)
+                if let loan = item.activeLoan {
+                    Label(loan.isOverdue ? "Overdue" : "On loan",
+                          systemImage: "arrow.left.arrow.right")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(loan.isOverdue ? Color.red : Color.orange)
+                }
+            }
+        }
+        .padding(.vertical, 3)
+    }
+}

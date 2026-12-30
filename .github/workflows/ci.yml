@@ -36,6 +36,7 @@ jobs:
       server: ${{ steps.filter.outputs.server }}
       macos: ${{ steps.filter.outputs.macos }}
       android: ${{ steps.filter.outputs.android }}
+      macapp: ${{ steps.filter.outputs.macapp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,23 +52,26 @@ jobs:
             echo "server=true" >> "$GITHUB_OUTPUT"
             echo "macos=true" >> "$GITHUB_OUTPUT"
             echo "android=true" >> "$GITHUB_OUTPUT"
+            echo "macapp=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
           echo "Changed files:"; echo "$files"
-          server=false; macos=false; android=false
+          server=false; macos=false; android=false; macapp=false
           while IFS= read -r f; do
             case "$f" in
               server/*) server=true; macos=true ;;
               android/*) android=true ;;
+              macos/*) macapp=true ;;
               Formula/*) macos=true ;;
-              .github/workflows/ci.yml|.github/workflows/release.yml|.github/actions/*) server=true; macos=true; android=true ;;
+              .github/workflows/ci.yml|.github/workflows/release.yml|.github/actions/*) server=true; macos=true; android=true; macapp=true ;;
               .github/go-tools/*) server=true ;;
             esac
           done < <(printf '%s\n' "$files")
           echo "server=$server" >> "$GITHUB_OUTPUT"
           echo "macos=$macos" >> "$GITHUB_OUTPUT"
           echo "android=$android" >> "$GITHUB_OUTPUT"
+          echo "macapp=$macapp" >> "$GITHUB_OUTPUT"
 
   server:
     name: Server (Go)
@@ -203,6 +207,62 @@ jobs:
           tail -n 50 "$(brew --prefix)/var/log/agentic.log" \
                      "$(brew --prefix)/var/log/agentic-error.log" || true
           exit 1
+
+  # Native macOS SwiftUI app (macos/, Apple silicon). Separate from
+  # the macos/Homebrew job above so an app compile failure is not
+  # tangled up with formula/service smoke results, and vice versa.
+  # Same caveat as that job: macOS runners have been cancelled for
+  # this account before, so this is deliberately NOT
+  # continue-on-error and should not be a required check until it
+  # has a track record. A green run proves the app compiles, its
+  # core tests pass and an arm64 bundle assembles — not that it has
+  # been run against a real server on a real Mac.
+  macos-app:
+    name: macOS app (SwiftUI, arm64)
+    needs: changes
+    if: needs.changes.outputs.macapp == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          uname -m
+          swift --version
+          xcodebuild -version || true
+      # Unit tests for AgenticCore (models/client/formatting).
+      - name: swift test
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee /tmp/swift-test.log || {
+            grep -E 'error:|XCTAssert.*failed|Test Case.*failed' /tmp/swift-test.log | head -20 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -30 /tmp/swift-test.log
+            exit 1
+          }
+      # Release build for Apple silicon specifically, then the
+      # bundle script (which re-checks the architecture with lipo
+      # and ad-hoc signs). The runner itself is arm64, but passing
+      # --arch makes the intent explicit and catches a future
+      # Intel-runner change.
+      - name: Build Agentic.app (arm64)
+        run: |
+          chmod +x build-app.sh
+          ./build-app.sh
+          test -x Agentic.app/Contents/MacOS/AgenticMac
+          lipo -archs Agentic.app/Contents/MacOS/AgenticMac
+          codesign --verify --verbose Agentic.app
+      - name: Upload Agentic.app (unsigned/ad-hoc, not a release)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentic-macos-app-${{ github.sha }}
+          path: macos/Agentic.app
+          if-no-files-found: error
+          retention-days: 30
 
   android:
     name: Android
