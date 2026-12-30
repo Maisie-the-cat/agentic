@@ -76,10 +76,13 @@
 
         <!-- Protected system broadcasts only (boot / package
              replaced / timezone changed): reschedule loan
-             reminders, whose alarms Android drops on reboot. -->
+             reminders, whose alarms Android drops on reboot.
+             exported=false: other apps cannot trigger it; the
+             system still delivers its protected broadcasts, and
+             the receiver re-checks the action. -->
         <receiver
             android:name=".reminders.LoanReminderBootReceiver"
-            android:exported="true"> <!-- NOSONAR protected system broadcasts only; receiver checks the action -->
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
