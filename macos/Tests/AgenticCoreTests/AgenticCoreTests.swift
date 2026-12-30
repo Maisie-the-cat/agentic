@@ -170,8 +170,13 @@ final class FormattingTests: XCTestCase {
                        "http://your-server.local:8471")
         XCTAssertEqual(ServerURL.normalize("http://your-server.local:8471/")?.absoluteString,
                        "http://your-server.local:8471")
-        XCTAssertEqual(ServerURL.normalize("http://host:8471/api/v1")?.absoluteString,
-                       "http://host:8471")
+        XCTAssertEqual(ServerURL.normalize("http://pi.local:8471/api/v1")?.absoluteString,
+                       "http://pi.local:8471")
+        XCTAssertNil(ServerURL.normalize("http://example.com:8471"))
+        XCTAssertNil(ServerURL.normalize("http://fda.example.com:8471"))
+        XCTAssertNil(ServerURL.normalize("https://user:pass@example.com"))
+        XCTAssertEqual(ServerURL.normalize("example.com:8471")?.absoluteString,
+                       "https://example.com:8471")
         XCTAssertEqual(ServerURL.normalize("https://example.com/agentic/api/v1/")?.absoluteString,
                        "https://example.com/agentic")
         XCTAssertEqual(ServerURL.normalize("http://127.0.0.1:8471")?.absoluteString,

@@ -11,9 +11,7 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.agentic.inventory.wear.GlanceSnapshot
-import java.security.InvalidKeyException
 import java.security.KeyStore
-import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -143,10 +141,7 @@ class WearSettingsStore(private val context: Context) {
     private fun isPermanentlyInvalidated(e: Throwable): Boolean {
         var cause: Throwable? = e
         while (cause != null) {
-            if (cause is KeyPermanentlyInvalidatedException ||
-                cause is UnrecoverableKeyException ||
-                cause is InvalidKeyException
-            ) {
+            if (cause is KeyPermanentlyInvalidatedException) {
                 return true
             }
             cause = cause.cause

@@ -296,8 +296,12 @@ class MainActivity : FragmentActivity() {
         val params = uri.queryParameterNames.associateWith { name ->
             uri.getQueryParameter(name) ?: ""
         }
+        intent?.data = null
         val app = application as InventoryApplication
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            if (!app.container.settingsRepository.consumeSteamAuthNonce(params["state"])) {
+                return@launch
+            }
             val steamId = com.agentic.inventory.data.importers.ImporterHttp()
                 .verifySteamOpenId(params)
             if (steamId != null) {

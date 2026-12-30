@@ -164,6 +164,9 @@ class DtoTest {
         assertNull(normaliseBaseUrl("http://${testIp(192,168,1,10)}:8471/some/path"))
         assertNull(normaliseBaseUrl("http://${testIp(192,168,1,10)}:8471/?x=1"))
         assertNull(normaliseBaseUrl("ftp://${testIp(192,168,1,10)}"))
+        assertNull(normaliseBaseUrl("http://example.com:8471"))
+        assertNull(normaliseBaseUrl("http://fda.example.com:8471"))
+        assertEquals("https://example.com/api/v1/", normaliseBaseUrl("example.com"))
         assertNull(normaliseBaseUrl("not a url"))
         assertEquals("https://inv.example.com/api/v1/",
             normaliseBaseUrl("https://inv.example.com/api/v1/"))

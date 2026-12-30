@@ -204,12 +204,37 @@ fun normaliseBaseUrl(raw: String): String? {
     return result
 }
 
+/** Local/LAN/Tailscale hosts where plain HTTP may carry the token. */
+fun isLocalHost(rawHost: String): Boolean {
+    val h = rawHost.lowercase().trimEnd('.').removeSurrounding("[", "]")
+    if (h == "localhost" || h.endsWith(".local")) return true
+    val parts = h.split('.')
+    if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
+        val a = parts[0].toInt(); val b = parts[1].toInt()
+        return a == 10 || a == 127 || (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) || (a == 169 && b == 254) ||
+            (a == 100 && b in 64..127)
+    }
+    if (!h.contains(':')) return false
+    val v6 = h.substringBefore('%')
+    if (v6 == "::1") return true
+    val first = v6.substringBefore(':').toIntOrNull(16) ?: return false
+    return first in 0xfc00..0xfdff || first in 0xfe80..0xfebf
+}
+
 private fun normaliseBaseUrlUncached(raw: String): String? {
     var s = raw.trim()
     if (s.isEmpty() || s.any { it.isWhitespace() }) return null
-    if (!s.contains("://")) s = "http://$s"
+    val bare = !s.contains("://")
+    if (bare) {
+        val authority = s.substringBefore("/")
+        val host = if (authority.startsWith("[")) authority.substringAfter("[").substringBefore("]")
+            else authority.substringBefore(":")
+        s = (if (isLocalHost(host)) "http://" else "https://") + s
+    }
     val url = s.toHttpUrlOrNull() ?: return null
     if (url.scheme != "http" && url.scheme != "https") return null
+    if (url.scheme == "http" && !isLocalHost(url.host)) return null
     if (url.username.isNotEmpty() || url.password.isNotEmpty()) return null
     if (url.query != null || url.fragment != null) return null
     val path = url.encodedPath.trimEnd('/')
