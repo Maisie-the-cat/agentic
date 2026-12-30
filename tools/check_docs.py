@@ -53,7 +53,15 @@ def link_targets(text):
                 targets.append(rest.split()[0])
     return targets
 
-HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$", re.M)
+def headings(text):
+    found = []
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        hashes = len(stripped) - len(stripped.lstrip("#"))
+        if 1 <= hashes <= 6 and stripped[hashes:hashes + 1].isspace():
+            found.append(stripped[hashes:].strip().rstrip("#").strip())
+    return found
+
 def yaml_values(text, key):
     """Values of simple `key: value` lines (linear, no regex)."""
     values = []
@@ -77,7 +85,7 @@ def slug(heading):
 def anchors_of(path, cache={}):
     if path not in cache:
         seen, anchors = {}, set()
-        for heading in HEADING.findall(
+        for heading in headings(
                 path.read_text(encoding="utf-8", errors="replace")):
             base = slug(heading)
             count = seen.get(base, 0)
