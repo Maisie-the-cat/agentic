@@ -182,9 +182,59 @@ class InventoryRepository(
     private suspend fun api(): InventoryApi =
         apiOverride ?: settingsOverride?.let { apiProvider.apiFor(it) } ?: apiProvider.api()
 
+    /**
+     * Identity pin for a multi-call operation (merge, import): the
+     * API object and server identity captured when the operation
+     * starts. Every [call] inside the pin reuses that API object —
+     * never a freshly configured server — and aborts before sending
+     * if the configured identity has changed, so numeric IDs from
+     * one server can never be PUT/DELETEd against another. A change
+     * landing after the check but before the request still sends to
+     * the pinned (original) server, which is the safe direction.
+     */
+    @Volatile private var pinnedApi: InventoryApi? = null
+    @Volatile private var pinnedIdentity: String? = null
+    @Volatile private var pinDepth = 0
+
+    private suspend fun <T> pinnedOperation(
+        identity: String?,
+        block: suspend () -> T,
+    ): T {
+        synchronized(this) {
+            if (pinDepth == 0) {
+                pinnedIdentity = identity
+            }
+            pinDepth++
+        }
+        try {
+            if (pinnedApi == null) pinnedApi = api()
+            return block()
+        } finally {
+            synchronized(this) {
+                pinDepth--
+                if (pinDepth == 0) {
+                    pinnedApi = null
+                    pinnedIdentity = null
+                }
+            }
+        }
+    }
+
+    private suspend fun pinnedOrFreshApi(): InventoryApi {
+        val pinned = pinnedApi ?: return api()
+        if (cacheIdentity != null && cacheIdentity.invoke() != pinnedIdentity) {
+            throw IllegalStateException(
+                "The configured server changed during this operation, " +
+                    "so it was stopped rather than sending this " +
+                    "server's IDs to the new server."
+            )
+        }
+        return pinned
+    }
+
     private suspend fun <T> call(block: suspend (InventoryApi) -> T): Outcome<T> =
         try {
-            val result = block(api())
+            val result = block(pinnedOrFreshApi())
             _offline.value = false
             Outcome.Ok(result)
         } catch (t: CancellationException) {
@@ -264,7 +314,11 @@ class InventoryRepository(
         gate.withLock {
             ensureCacheScopeLocked()
             if (isWrite) writeGeneration++
-            block()
+            // Pin identity+API for the whole gated operation so a
+            // settings change mid-operation cannot retarget later
+            // calls (merge fetch -> update -> deletes) to the new
+            // server; pinnedOrFreshApi aborts instead.
+            pinnedOperation(cacheIdentity?.invoke()) { block() }
         }
     } catch (t: CancellationException) {
         throw t
@@ -923,9 +977,13 @@ class InventoryRepository(
         var skipped = 0
         var failed = 0
         var covers = 0
+        // Pin for the whole import: each create/category/photo call
+        // reuses this server's API and aborts if settings change,
+        // instead of importing the rest into the new server.
+        return pinnedOperation(identity) {
         for (candidate in candidates) {
             if (cacheIdentity?.invoke() != identity) {
-                return Outcome.Err(
+                return@pinnedOperation Outcome.Err(
                     "The configured server changed during the import, " +
                         "so it stopped after $created added, $skipped " +
                         "already present, $failed failed. Re-run the " +
@@ -988,7 +1046,8 @@ class InventoryRepository(
                 }
             }
         }
-        return Outcome.Ok(ImportResult(created, skipped, failed, covers))
+        Outcome.Ok(ImportResult(created, skipped, failed, covers))
+        }
     }
 
     suspend fun createLocation(body: LocationUpsertDto): Outcome<LocationDto> = writeCall { api ->

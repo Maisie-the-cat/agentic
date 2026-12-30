@@ -191,11 +191,23 @@ class MainWindow(Adw.ApplicationWindow):
 
         def done(result):
             if on_done:
-                GLib.idle_add(lambda: current() and on_done(result))
+                def deliver():
+                    # GLib repeats an idle source while its callback
+                    # returns truthy; on_done may return a tuple
+                    # (toast, render, refresh), so always return
+                    # False explicitly or this loops forever.
+                    if current():
+                        on_done(result)
+                    return False
+                GLib.idle_add(deliver)
 
         def failed(exc):
             handler = on_error or self.show_error
-            GLib.idle_add(lambda: current() and handler(exc))
+            def deliver():
+                if current():
+                    handler(exc)
+                return False
+            GLib.idle_add(deliver)
 
         token = self._runner.submit(work, on_done=done, on_error=failed,
                                     key=key)
