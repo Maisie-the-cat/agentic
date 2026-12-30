@@ -59,7 +59,7 @@ final class AppState: ObservableObject {
     @Published var section: SidebarSection = .dashboard
     @Published var serverURLText: String
     @Published var me: Me?
-    @Published var categories: [Category] = []
+    @Published var categories: [ItemCategory] = []
     @Published var locations: [Location] = []
     @Published var tags: [Tag] = []
     @Published var backupStatus: BackupStatus?

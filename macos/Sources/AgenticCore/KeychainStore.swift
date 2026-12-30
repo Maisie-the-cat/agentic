@@ -51,17 +51,17 @@ public struct KeychainStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        var attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrLabel as String: "agentic API token",
-        ]
         // Require user presence (Touch ID / password) to use the
         // token, and keep it on this device only.
         var accessError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             .userPresence, &accessError) else { return false }
-        attributes[kSecAttrAccessControl as String] = access
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrLabel as String: "agentic API token",
+            kSecAttrAccessControl as String: access,
+        ]
         let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecSuccess { return true }
         if updateStatus != errSecItemNotFound { return false }

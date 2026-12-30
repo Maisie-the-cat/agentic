@@ -257,15 +257,15 @@ public final class APIClient {
 
     // MARK: - Categories / locations / tags
 
-    public func categories() async throws -> [Category] {
+    public func categories() async throws -> [ItemCategory] {
         try await get("categories")
     }
 
-    public func createCategory(_ input: CategoryInput) async throws -> Category {
+    public func createCategory(_ input: CategoryInput) async throws -> ItemCategory {
         try await send("categories", method: "POST", body: input, idempotent: true)
     }
 
-    public func updateCategory(id: Int64, _ input: CategoryInput) async throws -> Category {
+    public func updateCategory(id: Int64, _ input: CategoryInput) async throws -> ItemCategory {
         try await send("categories/\(id)", method: "PUT", body: input)
     }
 

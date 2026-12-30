@@ -27,7 +27,7 @@ public struct Me: Codable, Equatable, Identifiable {
     public var canWrite: Bool { !isReadOnly }
 }
 
-public struct Category: Codable, Equatable, Identifiable, Hashable {
+public struct ItemCategory: Codable, Equatable, Identifiable, Hashable {
     public var id: Int64
     public var name: String
     public var icon: String

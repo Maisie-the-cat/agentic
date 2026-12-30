@@ -7,12 +7,12 @@ struct CategoriesView: View {
     @EnvironmentObject private var state: AppState
     @State private var errorMessage: String?
     @State private var editorTarget: CategoryEditorTarget?
-    @State private var deleteTarget: Category?
+    @State private var deleteTarget: ItemCategory?
     @State private var statsByCategory: [Int64: StatsBucket] = [:]
 
     private enum CategoryEditorTarget: Identifiable {
         case new
-        case edit(Category)
+        case edit(ItemCategory)
         var id: String {
             switch self {
             case .new: return "new"
@@ -123,7 +123,7 @@ struct CategoriesView: View {
         statsByCategory = map
     }
 
-    private func delete(_ category: Category, force: Bool) async {
+    private func delete(_ category: ItemCategory, force: Bool) async {
         guard let client = state.client else { return }
         let ok = await perform($errorMessage) {
             try await client.deleteCategory(id: category.id, force: force)
@@ -135,7 +135,7 @@ struct CategoriesView: View {
 struct CategoryEditorView: View {
     @EnvironmentObject private var state: AppState
     @Environment(\.dismiss) private var dismiss
-    let existing: Category?
+    let existing: ItemCategory?
 
     @State private var name = ""
     @State private var icon = ""
