@@ -1,13 +1,9 @@
-# One excluded query, with the reason recorded here rather than
-# silently: actions/cache-poisoning-direct flags ci.yml checking
-# out inputs.ref (the release gate's validated version tag) in a
-# workflow reachable from release.yml's workflow_dispatch. The
-# caches it protects no longer exist: setup-go runs cache:false,
-# setup-java cache:"", and the setup-gradle step was removed
-# entirely, so nothing writes a shared Actions cache from that
-# checkout. Re-enable this query if any cache step returns.
+# security-extended for every language analysed via this config.
+# No query exclusions: the actions/cache-poisoning alert that once
+# pointed at the release gate was fixed by removing the
+# dispatch-supplied checkout ref (see release.yml/ci.yml), not by
+# suppressing the query, and no workflow step writes a shared
+# Actions cache (setup-go cache:false, setup-java cache:"", no
+# setup-gradle step).
 queries:
   - uses: security-extended
-query-filters:
-  - exclude:
-      id: actions/cache-poisoning*

@@ -460,8 +460,10 @@ hashes; limits stated in the files, neither is a cryptographic
 attestation), `SHA256SUMS`, and creates or updates the
 GitHub Release for the tag. Only the highest stable tag is marked
 `--latest`, so re-running an old tag cannot move that pointer
-backwards; releases are serialised across tags. Re-running the
-workflow for an existing tag (manual dispatch) refreshes the assets.
+backwards; releases are serialised across tags. There is no manual
+dispatch trigger (a dispatch-supplied tag flowing into the gate
+checkouts is a cache-poisoning vector); re-running a tag's workflow
+run refreshes its assets, and a fixed pipeline ships with a new tag.
 The first tagged release, v0.1.0, predates this pipeline and contains
 only the phone APK, server tarballs and checksums.
 

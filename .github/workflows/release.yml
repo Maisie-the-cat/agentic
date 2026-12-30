@@ -9,18 +9,16 @@ name: Release
 # Signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
 # ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are required: unlike CI,
 # a release build fails rather than shipping an unsigned APK.
-# workflow_dispatch exists for re-running a release for an existing
-# tag; it never creates a tag.
+# There is deliberately no workflow_dispatch trigger: a dispatch
+# input naming a tag would flow into the gate workflows' checkouts,
+# which CodeQL flags as cache poisoning, and the gate must analyse
+# exactly the commit the tag push triggered on. To refresh a
+# release's assets, re-run that tag's workflow run; to release with
+# a fixed pipeline, push a new tag.
 
 on:
   push:
     tags: ["v*.*.*"]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing version tag to (re)build the release for, e.g. v0.2.0"
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -44,11 +42,10 @@ jobs:
     steps:
       - id: meta
         env:
-          INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          tag="${INPUT_TAG:-$REF_NAME}"
+          tag="$REF_NAME"
           if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "::error::tag '$tag' is not a version tag like v1.2.3 or v1.2.3-rc.1"
             exit 1
@@ -116,7 +113,6 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
     with:
-      ref: ${{ needs.meta.outputs.tag }}
       skip_macos: true
       # The signed build happens in the android job below; the
       # gate only proves the unsigned release/R8 build, so signing
@@ -131,7 +127,6 @@ jobs:
       actions: read
     uses: ./.github/workflows/codeql.yml
     with:
-      ref: ${{ needs.meta.outputs.tag }}
       # Swift CodeQL needs a macOS runner; like macOS CI it is
       # excluded from the gate so a cancelled runner cannot block
       # the release. Swift analysis is then unverified for the tag.

@@ -9,16 +9,15 @@ on:
     # that run -- not on stale check-runs left on the same SHA by
     # an earlier PR/main run.
   pull_request:
-  # No workflow_dispatch: inputs.ref is only for the release
-  # gate's workflow_call, and a manual dispatch trigger makes
-  # CodeQL flag every checkout of it as cache poisoning.
+  # No workflow_dispatch and no caller-supplied checkout ref: the
+  # release gate invokes this workflow from a tag push, so the
+  # inherited github context already points at the tagged commit
+  # and every checkout below uses that triggering ref. Passing a
+  # dispatch-supplied tag through inputs into checkout is what
+  # CodeQL flagged as cache poisoning (untrusted ref checked out
+  # in a workflow whose setup steps can write shared caches).
   workflow_call:
     inputs:
-      ref:
-        description: "Ref/SHA to check out (empty = triggering ref)"
-        type: string
-        required: false
-        default: ""
       skip_macos:
         description: "Skip macOS jobs (release gate: cancelled runners must not block a release)"
         type: boolean
@@ -30,8 +29,8 @@ on:
         required: false
         default: true
 
-# Least privilege: CI only reads the repo. (setup-gradle's cache and
-# setup-go's cache use the Actions cache service, not GITHUB_TOKEN write.
+# Least privilege: CI only reads the repo. (No step writes a shared
+# Actions cache: setup-go runs cache:false and setup-java cache:"".
 # CodeQL lives in codeql.yml because it needs security-events: write.
 # upload-artifact needs no extra permission either.)
 permissions:
@@ -62,7 +61,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 0
       - id: filter
@@ -128,7 +126,6 @@ jobs:
       # the trailing comment records which release the SHA is.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       # Go version comes from server/go.mod (currently go 1.26.12) so CI
       # cannot drift from the module's declared version. Note dependencies
@@ -183,7 +180,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -272,7 +268,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Toolchain
         run: |
@@ -325,7 +320,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Toolchain + GTK stack
         run: |
@@ -371,9 +365,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
-      # JDK 17 + Gradle cache + SDK platform 35, shared with codeql.yml.
+      # JDK 17 + SDK platform 35, shared with codeql.yml (no caches).
       - uses: ./.github/actions/setup-android
       # One Gradle invocation for everything unsigned: unit tests,
       # lint (lintDebug fails the build on lint errors — intentional),
@@ -391,7 +384,7 @@ jobs:
           ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug \
             compileDebugAndroidTestKotlin 2>&1 | tee /tmp/gradle.log
       # Release/R8 build. Signing secrets are exposed ONLY on trusted
-      # events (push to main, version tags, manual dispatch) — never
+      # events (push to main, version tags via the release gate) — never
       # on pull_request, where the code being built is unreviewed.
       # PRs get the unsigned R8 build in the next step instead, which
       # proves shrinking/obfuscation without touching the keystore.
@@ -498,7 +491,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Relative Markdown links/anchors resolve, CI pinned
         run: |
