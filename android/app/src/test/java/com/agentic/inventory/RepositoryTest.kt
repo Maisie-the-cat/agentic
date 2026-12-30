@@ -30,6 +30,9 @@ import com.agentic.inventory.data.dto.TagCreateDto
 import com.agentic.inventory.data.dto.TagDto
 import com.agentic.inventory.data.repository.InventoryRepository
 import com.agentic.inventory.data.repository.Outcome
+import com.agentic.inventory.data.importers.ImportCandidate
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import com.agentic.inventory.viewmodels.LibraryFilter
 import com.agentic.inventory.viewmodels.LibraryViewModel
 import com.agentic.inventory.viewmodels.SortOrder
@@ -364,7 +367,7 @@ class RepositoryTest {
     }
 
     @Test
-    fun `export is unique and complete`() = runTest {
+    fun `export is unique complete and only the latest is kept`() = runTest {
         val (repo, _, _) = repoWith(FakeApi())
         val dir = java.nio.file.Files.createTempDirectory("export-test").toFile()
         try {
@@ -374,10 +377,14 @@ class RepositoryTest {
             val f1 = (first as Outcome.Ok).value
             val f2 = (second as Outcome.Ok).value
             assertTrue(f1.name != f2.name)
-            assertEquals("export-body", f1.readText())
             assertEquals("export-body", f2.readText())
-            // No temp files left behind.
-            assertTrue(dir.listFiles()!!.none { it.name.endsWith(".tmp") })
+            // Plaintext exports must not accumulate: the previous
+            // export is deleted when a new one is written.
+            assertFalse(f1.exists())
+            assertEquals(
+                listOf(f2.name),
+                dir.listFiles()!!.map { it.name },
+            )
         } finally {
             dir.deleteRecursively()
         }
@@ -712,17 +719,126 @@ class DedupAndScopeTest {
 
     @Test
     fun `merge duplicates updates keeper and deletes duplicate`() = runTest {
-        val api = FakeApi()
+        val keeper = sampleItem(1, "Dune")
+        val dupe = sampleItem(2, "Dune").copy(format = "Paperback")
+        val api = FakeApi(itemsPages = listOf(ItemListDto(listOf(keeper, dupe), 2)))
         val (repo, itemDao, _) = repoWith(api)
         itemDao.state.value = listOf(
-            ItemEntity.fromDto(sampleItem(1, "Dune")),
-            ItemEntity.fromDto(
-                sampleItem(2, "Dune").copy(format = "Paperback")
-            ),
+            ItemEntity.fromDto(keeper),
+            ItemEntity.fromDto(dupe),
         )
         val result = repo.mergeDuplicates(1, listOf(2))
         assertTrue(result is Outcome.Ok)
         assertEquals("Paperback", api.lastUpdateBody?.format)
         assertEquals(listOf(1L), itemDao.state.value.map { it.id })
+    }
+    @Test
+    fun `merge is blocked by a photo only the server knows about`() = runTest {
+        // Cache copy has no photo; the server copy gained one since
+        // the last sync. Merging from the cache would cascade-delete
+        // it, so the merge must re-read from the server and refuse.
+        val keeper = sampleItem(1, "Dune")
+        val serverDupe = sampleItem(2, "Dune").copy(photoIds = listOf(9L))
+        val api = FakeApi(
+            itemsPages = listOf(ItemListDto(listOf(keeper, serverDupe), 2))
+        )
+        val (repo, itemDao, _) = repoWith(api)
+        itemDao.state.value = listOf(
+            ItemEntity.fromDto(keeper),
+            ItemEntity.fromDto(sampleItem(2, "Dune")),
+        )
+        val result = repo.mergeDuplicates(1, listOf(2))
+        assertTrue(result is Outcome.Err)
+        assertTrue((result as Outcome.Err).message.contains("photos"))
+        // Nothing merged or deleted.
+        assertEquals(null, api.lastUpdateBody)
+        assertEquals(2, itemDao.state.value.size)
+    }
+
+    @Test
+    fun `import dedupes against the server not an empty scoped cache`() = runTest {
+        // Cache belongs to a previous server (stored identity
+        // dropped): the scoped flow would emit empty first. The
+        // import must sync and dedupe against the real library.
+        val existing = sampleItem(1, "Dune").copy(tags = listOf("steam:730"))
+        val api = FakeApi(itemsPages = listOf(ItemListDto(listOf(existing), 1)))
+        var stored: String? = null
+        val repo = InventoryRepository(
+            itemDao = FakeItemDao(),
+            categoryDao = FakeCategoryDao(),
+            locationDao = FakeLocationDao(),
+            apiProvider = ApiProvider {
+                ServerSettings("http://localhost:8471", "t")
+            },
+            apiOverride = api,
+            cacheIdentity = { "server-b" },
+            storedCacheIdentity = { stored },
+            storeCacheIdentity = { stored = it },
+        )
+        val result = repo.importCandidates(
+            listOf(
+                ImportCandidate(
+                    source = "steam", externalId = "730",
+                    title = "Dune", category = "Games",
+                ),
+                ImportCandidate(
+                    source = "steam", externalId = "440",
+                    title = "Team Fortress 2", category = "Games",
+                ),
+            )
+        )
+        assertTrue(result is Outcome.Ok)
+        val counts = (result as Outcome.Ok).value
+        assertEquals(1, counts.skipped)
+        assertEquals(1, counts.created)
+        assertEquals(1, api.createItemCalls)
+    }
+
+    @Test
+    fun `import aborts when the pre-import sync fails`() = runTest {
+        val api = FakeApi(failWith = IOException("connection refused"))
+        val (repo, _, _) = repoWith(api)
+        val result = repo.importCandidates(
+            listOf(
+                ImportCandidate(
+                    source = "csv", externalId = "1",
+                    title = "Dune", category = "Books",
+                )
+            )
+        )
+        assertTrue(result is Outcome.Err)
+        assertEquals(0, api.createItemCalls)
+    }
+
+    @Test
+    fun `cached loan check does not read scope mismatch as returned`() = runTest {
+        val items = FakeItemDao()
+        items.state.value = listOf(
+            ItemEntity.fromDto(
+                sampleItem(1, "Dune").copy(
+                    activeLoan = LoanDto(5, 1, "Alex")
+                )
+            )
+        )
+        var stored: String? = "server-a"
+        val repo = InventoryRepository(
+            itemDao = items,
+            categoryDao = FakeCategoryDao(),
+            locationDao = FakeLocationDao(),
+            apiProvider = ApiProvider {
+                ServerSettings("http://localhost:8471", "t")
+            },
+            apiOverride = FakeApi(),
+            cacheIdentity = { "server-b" },
+            storedCacheIdentity = { stored },
+            storeCacheIdentity = { stored = it },
+        )
+        // Unknown, not false: a reminder must not be suppressed.
+        assertNull(repo.cachedLoanStillOut(5, 1))
+        assertNull(repo.cachedActiveLoans())
+        stored = "server-b"
+        assertEquals(true, repo.cachedLoanStillOut(5, 1))
+        assertEquals(false, repo.cachedLoanStillOut(6, 1))
+        assertEquals(1, repo.cachedActiveLoans()?.size)
     }
 }

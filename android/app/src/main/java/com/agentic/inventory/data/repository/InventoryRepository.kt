@@ -39,6 +39,7 @@ import com.agentic.inventory.data.importers.ImporterHttp
 import com.agentic.inventory.data.dto.ApiJson
 import com.agentic.inventory.util.Barcode
 import com.agentic.inventory.util.Duplicates
+import com.agentic.inventory.util.PhotoProcessing
 import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.File
 import java.security.MessageDigest
@@ -46,7 +47,6 @@ import java.util.UUID
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -878,24 +878,61 @@ class InventoryRepository(
      * imported item (e.g. "steam:730"), so re-running an import
      * skips what is already there instead of duplicating it; an
      * ISBN/barcode match also skips. Categories are created when
-     * missing. Covers are downloaded from the source CDN and
+     * missing. Covers are downloaded from the source CDN,
+     * re-encoded through [PhotoProcessing] (EXIF/metadata stripped,
+     * orientation applied — a downloaded cover is third-party bytes
+     * and must not carry its metadata onto the server), and
      * uploaded as the item's photo; a failed cover never fails the
-     * item. Caller syncs first so the cache reflects the server.
+     * item.
+     *
+     * The dedupe snapshot is never taken from the scoped cache
+     * flows: on a scope mismatch those emit empty first, which
+     * would dedupe against nothing and duplicate the whole import.
+     * Instead this syncs first (aborting if the sync fails, rather
+     * than guessing), then reads the DAOs directly, and pins the
+     * server identity for the whole run: if the configured server
+     * changes mid-import the run stops instead of writing the rest
+     * of one library into another.
      */
     suspend fun importCandidates(
         candidates: List<ImportCandidate>,
         importerHttp: ImporterHttp = ImporterHttp(),
     ): Outcome<ImportResult> {
-        val existing = items.first()
+        if (candidates.size > MAX_IMPORT_CANDIDATES) {
+            return Outcome.Err(
+                "That import has ${candidates.size} items, over the " +
+                    "$MAX_IMPORT_CANDIDATES-item safety limit. Split it " +
+                    "and import in parts."
+            )
+        }
+        when (val sync = sync()) {
+            is Outcome.Err -> return Outcome.Err(
+                "Sync before import failed, so nothing was imported: " +
+                    sync.message,
+                offline = sync.offline, httpCode = sync.httpCode,
+            )
+            is Outcome.Ok -> Unit
+        }
+        val identity = cacheIdentity?.invoke()
+        val existing = itemDao.allOnce().map { it.toDto() }
         val seenTags = existing.flatMap { it.tags }.map { it.lowercase() }.toMutableSet()
         val seenIsbn = existing.mapNotNull { it.isbn }.toMutableSet()
-        val categoryIds = categories.first()
+        val categoryIds = categoryDao.allOnce()
             .associate { it.name.lowercase() to it.id }.toMutableMap()
         var created = 0
         var skipped = 0
         var failed = 0
         var covers = 0
         for (candidate in candidates) {
+            if (cacheIdentity?.invoke() != identity) {
+                return Outcome.Err(
+                    "The configured server changed during the import, " +
+                        "so it stopped after $created added, $skipped " +
+                        "already present, $failed failed. Re-run the " +
+                        "import against the new server if that is what " +
+                        "you want; already-imported items are skipped."
+                )
+            }
             if (candidate.dedupeTag.lowercase() in seenTags ||
                 (candidate.isbn != null && candidate.isbn in seenIsbn)
             ) {
@@ -929,20 +966,24 @@ class InventoryRepository(
                     seenTags += candidate.dedupeTag.lowercase()
                     candidate.isbn?.let { seenIsbn += it }
                     val cover = candidate.coverUrl?.let { importerHttp.downloadCover(it) }
-                    if (cover != null) {
-                        val ext = when (cover.second) {
-                            "image/png" -> "png"
-                            "image/webp" -> "webp"
-                            "image/gif" -> "gif"
-                            else -> "jpg"
+                    // Re-encode before upload: strips EXIF/XMP/GIF
+                    // comment metadata and applies orientation, the
+                    // same treatment picked/camera photos get. A
+                    // cover that cannot be processed is skipped,
+                    // never uploaded raw.
+                    val processed = cover?.let { (bytes, _) ->
+                        withContext(Dispatchers.Default) {
+                            PhotoProcessing.process(bytes).getOrNull()
                         }
-                        if (uploadPhoto(
-                                r.value.id, cover.first,
-                                "${candidate.source}-cover.$ext", cover.second,
-                            ) is Outcome.Ok
-                        ) {
-                            covers++
-                        }
+                    }
+                    if (processed != null &&
+                        uploadPhoto(
+                            r.value.id, processed.bytes,
+                            "${candidate.source}-${processed.name}",
+                            processed.mime,
+                        ) is Outcome.Ok
+                    ) {
+                        covers++
                     }
                 }
             }
@@ -1052,12 +1093,27 @@ class InventoryRepository(
 
     suspend fun stats(): Outcome<StatsDto> = scopedCall { it.stats() }
 
-    /** Download an export to [destDir]; returns the written file. */
+    /**
+     * Download an export to [destDir]; returns the written file.
+     *
+     * Scope-gated and identity-pinned like every other server
+     * read: a mismatched cache is cleared first, and if the
+     * configured server changes while the export downloads, the
+     * file is discarded rather than published — an export must
+     * never silently be a different server's library than the one
+     * on screen. The download is size-capped, and only the newest
+     * export is kept in [destDir]: exports are plaintext copies of
+     * the whole inventory, so they must not accumulate in the
+     * cache directory one per tap. (The share sheet for the
+     * previous export cannot still be open: exports run through
+     * the Settings action queue.)
+     */
     suspend fun export(format: String, destDir: File): Outcome<File> {
         if (format != "json" && format != "csv") {
             return Outcome.Err("Export format must be json or csv.")
         }
-        return call { api ->
+        val identity = cacheIdentity?.invoke()
+        return scopedCall { api ->
             val body = api.export(format)
             withContext(Dispatchers.IO) {
                 destDir.mkdirs()
@@ -1073,17 +1129,77 @@ class InventoryRepository(
                 try {
                     body.byteStream().use { input ->
                         temp.outputStream().use { out ->
-                            input.copyTo(out)
+                            val buffer = ByteArray(64 * 1024)
+                            var total = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                if (total > MAX_EXPORT_BYTES) {
+                                    throw IllegalStateException(
+                                        "That export is over the " +
+                                            "${MAX_EXPORT_BYTES / (1024 * 1024)} MiB " +
+                                            "safety limit; refusing to write it."
+                                    )
+                                }
+                                out.write(buffer, 0, read)
+                            }
                             out.flush()
                         }
+                    }
+                    if (cacheIdentity?.invoke() != identity) {
+                        throw IllegalStateException(
+                            "The configured server changed while " +
+                                "exporting, so the export was discarded. " +
+                                "Export again from the new server if " +
+                                "that is what you want."
+                        )
                     }
                     check(temp.renameTo(file)) { "Couldn't finish the export file." }
                 } catch (t: Throwable) {
                     temp.delete()
                     throw t
                 }
+                // Keep only the export just written (see above).
+                destDir.listFiles { f ->
+                    f.isFile && f != file &&
+                        (f.name.startsWith("agentic-inventory-") ||
+                            (f.name.startsWith(".export-") &&
+                                f.name.endsWith(".tmp")))
+                }?.forEach { it.delete() }
                 file
             }
+        }
+    }
+
+    /** Identity of the currently configured server+token, if any. */
+    suspend fun currentCacheIdentity(): String? = cacheIdentity?.invoke()
+
+    /**
+     * Is [loanId] still the active loan on [itemId] in the cache?
+     * Null when the cache cannot answer (scope mismatch / server
+     * changed): callers must not read that as "returned". Reading
+     * the scoped [items] flow's first emission here was a bug: on
+     * a scope mismatch it emits empty, which looked exactly like
+     * "loan gone" and suppressed valid reminders.
+     */
+    suspend fun cachedLoanStillOut(loanId: Long, itemId: Long): Boolean? {
+        if (!cacheScopeCurrent()) return null
+        val item = itemDao.allOnce().firstOrNull { it.id == itemId }
+            ?: return null
+        return item.loanId == loanId
+    }
+
+    /**
+     * Active loans from the cache (for reminder scheduling), or
+     * null when the cache scope cannot be proven current — the
+     * caller must then leave existing alarms alone rather than
+     * scheduling from an empty/foreign library.
+     */
+    suspend fun cachedActiveLoans(): List<LoanDto>? {
+        if (!cacheScopeCurrent()) return null
+        return itemDao.allOnce().mapNotNull { entity ->
+            entity.toDto().activeLoan?.copy(itemTitle = entity.title)
         }
     }
 
@@ -1148,56 +1264,83 @@ class InventoryRepository(
      * would cascade-delete them with no API to move them. If a
      * delete fails after the merged write, the error says so; the
      * merged record is already saved and re-running is safe.
+     *
+     * Keeper and duplicates are re-read from the server inside the
+     * write gate, never taken from the cache: the scoped cache
+     * flow emits empty on a scope mismatch (which read as "item
+     * gone"), and a stale cache could miss a photo or loan a
+     * duplicate gained since the last sync — exactly the data the
+     * blocker check exists to protect. The merged body and the
+     * optimistic-concurrency version therefore always come from
+     * the server's current records.
      */
     suspend fun mergeDuplicates(
         keeperId: Long,
         duplicateIds: List<Long>,
     ): Outcome<ItemDto> {
-        val cached = items.first()
-        val keeper = cached.firstOrNull { it.id == keeperId }
-            ?: return Outcome.Err("That item is no longer in the library.")
-        val duplicates = duplicateIds.distinct().filter { it != keeperId }
-            .map { id -> cached.firstOrNull { it.id == id } }
-        if (duplicates.any { it == null }) {
-            return Outcome.Err(
-                "One of those items is no longer in the library; " +
-                    "sync and try again."
-            )
-        }
-        val dupes = duplicates.filterNotNull()
-        Duplicates.mergeBlocker(keeper, dupes)?.let {
-            return Outcome.Err(it)
-        }
-        val body = Duplicates.mergedBody(keeper, dupes)
+        val dupeIds = duplicateIds.distinct().filter { it != keeperId }
+        if (dupeIds.isEmpty()) return Outcome.Err("Nothing to merge.")
         return gated {
-            when (val updated = call { api ->
-                val dto = api.updateItem(
-                    keeperId,
-                    body.copy(expectedUpdatedAt = keeper.updatedAt),
+            // Fetch authoritative records first; any failure (gone,
+            // offline) aborts before a single write.
+            val fetched = call { api ->
+                val keeper = api.item(keeperId)
+                val dupes = dupeIds.map { api.item(it) }
+                keeper to dupes
+            }
+            when (fetched) {
+                is Outcome.Err -> Outcome.Err(
+                    if (fetched.httpCode == 404) {
+                        "One of those items is no longer in the " +
+                            "library; sync and try again."
+                    } else {
+                        fetched.message
+                    },
+                    offline = fetched.offline,
+                    httpCode = fetched.httpCode,
                 )
-                itemDao.upsert(ItemEntity.fromDto(dto))
-                dto
-            }) {
-                is Outcome.Err -> updated
                 is Outcome.Ok -> {
-                    var failure: Outcome.Err? = null
-                    for (dupe in dupes) {
-                        val deleted = call { api ->
-                            api.deleteItem(dupe.id)
-                            itemDao.delete(dupe.id)
-                        }
-                        if (deleted is Outcome.Err) {
-                            failure = Outcome.Err(
-                                "Merged into “${keeper.title}”, but " +
-                                    "deleting “${dupe.title}” failed: " +
-                                    deleted.message,
-                                offline = deleted.offline,
-                                httpCode = deleted.httpCode,
+                    val (keeper, dupes) = fetched.value
+                    val blocker = Duplicates.mergeBlocker(keeper, dupes)
+                    if (blocker != null) {
+                        // Refresh the cache rows we just read so the
+                        // UI shows why (the photo/loan that blocks).
+                        itemDao.upsert(ItemEntity.fromDto(keeper))
+                        dupes.forEach { itemDao.upsert(ItemEntity.fromDto(it)) }
+                        Outcome.Err(blocker)
+                    } else {
+                        val body = Duplicates.mergedBody(keeper, dupes)
+                        when (val updated = call { api ->
+                            val dto = api.updateItem(
+                                keeperId,
+                                body.copy(expectedUpdatedAt = keeper.updatedAt),
                             )
-                            break
+                            itemDao.upsert(ItemEntity.fromDto(dto))
+                            dto
+                        }) {
+                            is Outcome.Err -> updated
+                            is Outcome.Ok -> {
+                                var failure: Outcome.Err? = null
+                                for (dupe in dupes) {
+                                    val deleted = call { api ->
+                                        api.deleteItem(dupe.id)
+                                        itemDao.delete(dupe.id)
+                                    }
+                                    if (deleted is Outcome.Err) {
+                                        failure = Outcome.Err(
+                                            "Merged into \u201c${keeper.title}\u201d, but " +
+                                                "deleting \u201c${dupe.title}\u201d failed: " +
+                                                deleted.message,
+                                            offline = deleted.offline,
+                                            httpCode = deleted.httpCode,
+                                        )
+                                        break
+                                    }
+                                }
+                                failure ?: updated
+                            }
                         }
                     }
-                    failure ?: updated
                 }
             }
         }
@@ -1238,6 +1381,10 @@ class InventoryRepository(
 
     companion object {
         const val MAX_PHOTO_BYTES = 10 * 1024 * 1024
+        /** Safety cap on one import run (a home library, not a census). */
+        const val MAX_IMPORT_CANDIDATES = 20_000
+        /** Safety cap on one export download. */
+        const val MAX_EXPORT_BYTES = 256L * 1024 * 1024
         /** Sanity cap on sync paging (a home inventory, not a census). */
         const val MAX_SYNC_ITEMS = 200_000L
         const val MAX_SYNC_PAGES = 1_000

@@ -5,6 +5,9 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Opt-in loan due-date reminders (Android 13+ runtime). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Reschedule loan-reminder alarms after reboot (they do not
+         survive it). Only used for that receiver. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!--
       Local-network server discovery (NSD/mDNS, _agentic._tcp):
       CHANGE_WIFI_MULTICAST_STATE lets the app hold a Wi-Fi multicast
@@ -70,6 +73,19 @@
         <receiver
             android:name=".reminders.LoanReminderReceiver"
             android:exported="false" />
+
+        <!-- Protected system broadcasts only (boot / package
+             replaced / timezone changed): reschedule loan
+             reminders, whose alarms Android drops on reboot. -->
+        <receiver
+            android:name=".reminders.LoanReminderBootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

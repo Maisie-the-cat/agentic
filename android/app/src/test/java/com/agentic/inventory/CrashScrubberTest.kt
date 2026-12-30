@@ -79,6 +79,27 @@ class CrashScrubberTest {
     }
 
     @Test
+    fun `scrubs steam api key in url and bare`() {
+        // Steam Web API key: 32 hex, sent as ?key=...&steamid=...
+        val steamKey = "0123456789abcdef".repeat(2)
+        val scrubbed = CrashScrubber.scrub(
+            "GET https://api.steampowered.com/IPlayerService/" +
+                "GetOwnedGames/v1/?key=$steamKey" +
+                "&steamid=76561198000000000&format=json failed; " +
+                "bare $steamKey; \"key\": \"$steamKey\""
+        )
+        assertFalse("scrubbed text leaks steam key:\n$scrubbed",
+            steamKey in scrubbed)
+        assertFalse("76561198000000000" in scrubbed)
+        assertTrue("format=json" in scrubbed)
+        // Ordinary words containing "key" survive.
+        assertEquals(
+            "monkey=banana keyboard=us",
+            CrashScrubber.scrub("monkey=banana keyboard=us"),
+        )
+    }
+
+    @Test
     fun `ordinary stack trace is unchanged`() {
         val trace = "java.lang.NullPointerException: item 42 was null\n" +
             "\tat com.agentic.inventory.data.repository.InventoryRepository" +
@@ -178,14 +199,18 @@ class CrashScrubberTest {
         }
     }
 
-    private fun reporterWith(client: CrashReportClient, dir: java.io.File) =
-        CrashReporter(
-            queueDir = dir,
-            client = client,
-            appVersion = { "0.1.0" },
-            androidVersion = { "Android 15 (SDK 35)" },
-            deviceModel = { "Pixel 8" },
-        )
+    private fun reporterWith(
+        client: FakeCrashClient,
+        dir: java.io.File,
+        identityAtCrash: () -> String? = { client.identity },
+    ) = CrashReporter(
+        queueDir = dir,
+        client = client,
+        appVersion = { "0.1.0" },
+        androidVersion = { "Android 15 (SDK 35)" },
+        deviceModel = { "Pixel 8" },
+        serverIdentity = identityAtCrash,
+    )
 
     @Test
     fun `upload stops when opt-in is turned off mid-run`() = runTest {
@@ -228,7 +253,50 @@ class CrashScrubberTest {
             assertEquals(1, client.uploads)
             assertEquals(listOf("http://one/api/v1/"), client.expectedBases)
             assertEquals(1, result.remaining)
-            assertTrue(result.error!!.contains("server changed"))
+            assertTrue(result.error!!.contains("different server"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `queued report is never retargeted to a different server`() = runTest {
+        val dir = Files.createTempDirectory("crash-queue").toFile()
+        try {
+            val client = FakeCrashClient(identity = "http://two/api/v1/")
+            // Crash happened while server "one" was configured.
+            val reporter = reporterWith(client, dir) { "http://one/api/v1/" }
+            reporter.enqueue(Thread.currentThread(), IllegalStateException("x"))
+
+            val result = reporter.uploadQueued { true }
+            assertEquals(0, result.uploaded)
+            assertEquals(0, client.uploads)
+            assertEquals(1, result.remaining)
+            assertTrue(result.error!!.contains("different server"))
+
+            // Switching back to that server lets it upload.
+            client.identity = "http://one/api/v1/"
+            val second = reporter.uploadQueued { true }
+            assertEquals(1, second.uploaded)
+            assertEquals(0, second.remaining)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `report of unknown provenance never uploads`() = runTest {
+        val dir = Files.createTempDirectory("crash-queue").toFile()
+        try {
+            val client = FakeCrashClient(identity = "http://one/api/v1/")
+            val reporter = reporterWith(client, dir) { null }
+            reporter.enqueue(Thread.currentThread(), IllegalStateException("x"))
+            val result = reporter.uploadQueued { true }
+            assertEquals(0, result.uploaded)
+            assertEquals(1, result.remaining)
+            // Still visible and deletable.
+            assertEquals(1, reporter.pending().size)
+            assertEquals(1, reporter.clearQueued())
         } finally {
             dir.deleteRecursively()
         }

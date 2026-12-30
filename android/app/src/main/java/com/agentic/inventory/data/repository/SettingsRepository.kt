@@ -245,6 +245,7 @@ class SettingsRepository(private val context: Context) {
                 context.dataStore.edit { it.remove(Keys.TOKEN_PLAINTEXT) }
             }
         }
+        mirrorServerBaseUrl(current.baseUrl)
         return current
     }
 
@@ -323,6 +324,7 @@ class SettingsRepository(private val context: Context) {
             }
         }
         decryptCache = null
+        mirrorServerBaseUrl(baseUrl)
         return changed
     }
 
@@ -380,6 +382,38 @@ class SettingsRepository(private val context: Context) {
     private val appLockMirror by lazy {
         context.getSharedPreferences("app_lock_mirror", Context.MODE_PRIVATE)
     }
+
+    /**
+     * Synchronous mirror of the configured server's normalised
+     * base URL. The crash handler runs on the crashing thread and
+     * cannot suspend on DataStore, but queued crash reports must
+     * record which server they belong to so they are never
+     * uploaded to a different server configured later. The base
+     * URL is not a secret (it is plaintext in DataStore too); the
+     * token is never mirrored. Updated on every save and every
+     * settings read, so pre-existing installs populate it on
+     * first launch after upgrade.
+     */
+    private val serverMirror by lazy {
+        context.getSharedPreferences("server_mirror", Context.MODE_PRIVATE)
+    }
+
+    /** Normalised base URL of the configured server, or null. */
+    fun cachedServerBaseUrl(): String? =
+        serverMirror.getString("base_url", null)?.takeIf { it.isNotBlank() }
+
+    private fun mirrorServerBaseUrl(baseUrl: String) {
+        val normalised = normaliseBaseUrl(baseUrl)
+        serverMirror.edit().apply {
+            if (normalised == null) remove("base_url")
+            else putString("base_url", normalised)
+        }.apply()
+    }
+
+    /** Synchronous app-lock check (mirror), for background work
+     *  that must not run while the lock is engaged. */
+    fun appLockEnabledCached(): Boolean =
+        appLockMirror.getBoolean("enabled", false)
 
     val appLockSettings: Flow<AppLockSettings> =
         context.dataStore.data.map { prefs ->

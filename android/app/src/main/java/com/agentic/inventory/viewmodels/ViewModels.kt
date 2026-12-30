@@ -382,6 +382,9 @@ class LoansViewModel(private val repo: InventoryRepository) : ViewModel() {
         }
     }
 
+    suspend fun currentIdentity(): String? =
+        repo.currentCacheIdentity()
+
     fun returnLoan(loan: LoanDto) {
         if (loan.id in _returning.value) return
         _returning.update { it + loan.id }
@@ -463,6 +466,8 @@ class SettingsViewModel(
     val busy: StateFlow<Boolean> = queue.busy
 
     fun clearMessage() { _message.value = null }
+
+    fun reportError(message: String) { _message.value = message }
 
     fun beginSteamAuth(onUrl: (String) -> Unit) {
         viewModelScope.launch {
@@ -548,20 +553,19 @@ class SettingsViewModel(
     ) {
         try {
             val saved = settingsRepo.importerSettingsNow()
-            val candidates = fetch(saved)
+            // Fetch + parse off the UI thread: a large CSV/JSON
+            // parse on Main froze the screen (and risked an ANR).
+            // The HTTP clients switch to IO themselves.
+            val candidates = kotlinx.coroutines.withContext(
+                Dispatchers.Default
+            ) { fetch(saved) }
             if (candidates.isEmpty()) {
                 _message.value = "$label returned no items to import."
                 return
             }
-            // Sync first so de-duplication sees the server's library,
-            // not a stale cache.
-            when (val sync = repo.sync()) {
-                is Outcome.Err -> {
-                    _message.value = "Sync before import failed: ${sync.message}"
-                    return
-                }
-                is Outcome.Ok -> Unit
-            }
+            // importCandidates syncs first itself and aborts if
+            // that fails, so de-duplication always sees the
+            // server's library, never a stale/empty scoped cache.
             when (val r = repo.importCandidates(candidates)) {
                 is Outcome.Ok -> _message.value =
                     "$label import: ${r.value.created} added, " +

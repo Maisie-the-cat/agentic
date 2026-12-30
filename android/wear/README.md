@@ -18,13 +18,17 @@ on the watch (AES-256-GCM, mirroring the phone app):
 
 1. **From the phone (easiest)** — install the watch app, then on
    the phone open **Settings → Wear OS watch → Send to watch**.
-   The phone sends its *saved* server address and token over the
-   Wearable Data Layer. This only happens when you tap the button;
-   settings are never synced automatically, because the payload
-   contains the Bearer token. The watch receives it live
-   (`WearSettingsListenerService`) or, if it was sent before the
-   watch app was opened, via **Settings → Get from phone** on the
-   watch. Data Layer delivery requires the same `applicationId`
+   The phone sends its *saved* server address and token as an
+   ephemeral Wearable message (not a persisted DataItem, so the
+   token does not sit in the Data Layer store on either device).
+   This only happens when you tap the button; settings are never
+   synced automatically, because the payload contains the Bearer
+   token. The watch must be connected and accepts a send only
+   when it is fresh (within 15 minutes) and not a replay of an
+   earlier one, so a stale send cannot overwrite settings changed
+   on the watch since. **Settings → Get from phone** on the watch
+   still reads (and deletes) a legacy DataItem left by an older
+   phone version. Delivery requires the same `applicationId`
    and signing key on phone and watch, which is why this module
    shares both with `:app` and CI signs both APKs with the same
    secrets.
@@ -56,7 +60,11 @@ The tile and complication never do network I/O themselves: they
 render the last snapshot written by the app or the reminder
 worker (counts and next-due title/borrower only, never the
 token), refreshed hourly by the system and immediately after
-every successful fetch.
+every successful fetch. The snapshot is pinned to the server it
+came from: changing server/token clears it at once rather than
+showing the previous server's numbers, and the reminder worker
+retries only transient failures (network/429/5xx), not a rejected
+token or other permanent errors.
 
 ## Networking / security notes
 

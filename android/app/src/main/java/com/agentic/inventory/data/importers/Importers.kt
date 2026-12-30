@@ -64,8 +64,26 @@ object ImportParsers {
 
     // ---------- CSV ----------
 
+    /**
+     * Bounds for a user-picked CSV. The file is read whole (see
+     * SettingsScreen.readCsv, which caps the bytes and reads off
+     * the UI thread); these caps stop a huge or pathological file
+     * (millions of rows, one giant field, thousands of columns)
+     * from turning into unbounded memory/CPU in the parser or an
+     * unbounded import run. Exceeding one is an error the user
+     * sees, never a silent truncation.
+     */
+    const val MAX_CSV_CHARS = 16 * 1024 * 1024
+    const val MAX_CSV_ROWS = 20_000
+    const val MAX_CSV_COLUMNS = 64
+    const val MAX_CSV_FIELD_CHARS = 16 * 1024
+
     /** RFC 4180 CSV: quoted fields, embedded commas/newlines, "" escapes. */
     fun parseCsv(text: String): List<List<String>> {
+        require(text.length <= MAX_CSV_CHARS) {
+            "That CSV is over the ${MAX_CSV_CHARS / (1024 * 1024)} MiB " +
+                "import limit. Split it and import in parts."
+        }
         val rows = mutableListOf<List<String>>()
         var row = mutableListOf<String>()
         val field = StringBuilder()
@@ -76,23 +94,52 @@ object ImportParsers {
             val c = input[i]
             when {
                 quoted && c == '"' && i + 1 < input.length && input[i + 1] == '"' -> {
-                    field.append('"'); i++
+                    appendField(field, '"'); i++
                 }
                 c == '"' -> quoted = !quoted
                 !quoted && c == ',' -> { row.add(field.toString()); field.clear() }
                 !quoted && (c == '\n' || c == '\r') -> {
                     if (c == '\r' && i + 1 < input.length && input[i + 1] == '\n') i++
                     row.add(field.toString()); field.clear()
-                    if (row.any { it.isNotBlank() }) rows.add(row)
+                    checkRow(row)
+                    if (row.any { it.isNotBlank() }) {
+                        rows.add(row)
+                        require(rows.size <= MAX_CSV_ROWS) {
+                            "That CSV has over $MAX_CSV_ROWS rows. " +
+                                "Split it and import in parts."
+                        }
+                    }
                     row = mutableListOf()
                 }
-                else -> field.append(c)
+                else -> appendField(field, c)
             }
             i++
         }
         row.add(field.toString())
-        if (row.any { it.isNotBlank() }) rows.add(row)
+        checkRow(row)
+        if (row.any { it.isNotBlank() }) {
+            rows.add(row)
+            require(rows.size <= MAX_CSV_ROWS) {
+                "That CSV has over $MAX_CSV_ROWS rows. " +
+                    "Split it and import in parts."
+            }
+        }
         return rows
+    }
+
+    private fun appendField(field: StringBuilder, c: Char) {
+        require(field.length < MAX_CSV_FIELD_CHARS) {
+            "That CSV has a field over $MAX_CSV_FIELD_CHARS characters; " +
+                "it does not look like a library export."
+        }
+        field.append(c)
+    }
+
+    private fun checkRow(row: List<String>) {
+        require(row.size <= MAX_CSV_COLUMNS) {
+            "That CSV has over $MAX_CSV_COLUMNS columns; it does not " +
+                "look like a library export."
+        }
     }
 
     private fun rowsAsMaps(text: String): List<Map<String, String>> {

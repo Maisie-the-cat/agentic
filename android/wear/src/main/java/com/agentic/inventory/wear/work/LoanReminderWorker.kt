@@ -21,6 +21,8 @@ import androidx.work.WorkerParameters
 import com.agentic.inventory.wear.MainActivity
 import com.agentic.inventory.wear.data.SnapshotStore
 import com.agentic.inventory.wear.data.WearApi
+import com.agentic.inventory.wear.data.WearApiException
+import com.agentic.inventory.wear.isRetryableWearError
 import com.agentic.inventory.wear.data.WearSettingsStore
 import com.agentic.inventory.wear.dueLabel
 import com.agentic.inventory.wear.glance.requestGlanceUpdate
@@ -35,8 +37,12 @@ import java.util.concurrent.TimeUnit
  * glance snapshot/tile/complication and, if anything is overdue or
  * due within 3 days, posts one summary notification — at most once
  * per day per reminder set (signature in SnapshotStore), so the
- * watch does not nag on every run. A failed fetch retries with
- * WorkManager backoff; an unconfigured watch is a quiet success.
+ * watch does not nag on every run. A transient failure (network,
+ * 429, 5xx) retries with WorkManager backoff; a permanent one
+ * (auth rejected, redirect, not found, malformed response) does
+ * not — it would fail identically until the user changes
+ * something, and the periodic schedule re-checks anyway. An
+ * unconfigured watch is a quiet success.
  */
 class LoanReminderWorker(
     context: Context,
@@ -52,9 +58,17 @@ class LoanReminderWorker(
         return try {
             val stats = api.stats()
             val loans = api.activeLoans()
+            // Settings may have changed mid-fetch: never write one
+            // server's numbers under another's identity, and never
+            // notify from the old server's loans.
+            val current = WearSettingsStore(applicationContext).current()
+            if (current.identityHash() != settings.identityHash()) {
+                return Result.success()
+            }
             SnapshotStore.save(
                 applicationContext,
                 snapshotFrom(stats, loans, today, System.currentTimeMillis()),
+                settings.identityHash(),
             )
             requestGlanceUpdate(applicationContext)
 
@@ -76,9 +90,20 @@ class LoanReminderWorker(
             Result.success()
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            // Server unreachable (watch off-LAN etc.): retry later
-            // rather than failing the periodic chain.
-            Result.retry()
+            val apiError = e as? WearApiException
+            if (apiError != null && isRetryableWearError(
+                    apiError.httpCode, apiError.isNetworkFailure,
+                )
+            ) {
+                // Server unreachable (watch off-LAN etc.) or
+                // transient server error: retry with backoff.
+                Result.retry()
+            } else {
+                // Permanent: bad token, redirect, 404, malformed
+                // response. Retrying cannot help; the next
+                // periodic run (or a settings change) re-checks.
+                Result.success()
+            }
         }
     }
 

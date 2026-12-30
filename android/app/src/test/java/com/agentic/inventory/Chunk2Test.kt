@@ -11,6 +11,7 @@ import com.agentic.inventory.util.DuplicateReason
 import com.agentic.inventory.util.Duplicates
 import com.agentic.inventory.util.LoanDue
 import com.agentic.inventory.util.LoanDueState
+import com.agentic.inventory.util.reminderPlan
 import com.agentic.inventory.viewmodels.BatchScanState
 import com.agentic.inventory.data.repository.Outcome
 import java.time.LocalDate
@@ -110,6 +111,43 @@ class Chunk2Test {
         assertEquals(LoanDueState.NO_DUE_DATE, LoanDue.state(loan(null), today))
         assertEquals("1 day overdue", LoanDue.describe(loan("2026-12-29"), today))
         assertEquals("Due tomorrow", LoanDue.describe(loan("2026-12-31"), today))
+    }
+
+    @Test
+    fun reminderPlanFutureCatchUpAndNotified() {
+        val zone = java.time.ZoneId.of("Europe/London")
+        fun loan(due: String?) = LoanDto(1, 1, "Alex", dueAt = due)
+        // Both slots in the future.
+        val early = java.time.ZonedDateTime.of(2026, 12, 20, 12, 0, 0, 0, zone)
+        assertEquals(
+            listOf(0, 1),
+            reminderPlan(loan("2026-12-30"), early, emptySet()).map { it.slot },
+        )
+        // Due-soon slot passed, due date ahead: one catch-up + slot 1.
+        val late = java.time.ZonedDateTime.of(2026, 12, 29, 12, 0, 0, 0, zone)
+        val plan = reminderPlan(loan("2026-12-30"), late, emptySet())
+        assertEquals(listOf(0, 1), plan.map { it.slot })
+        assertEquals(
+            late.toInstant().toEpochMilli() + 60_000L,
+            plan[0].fireAtMillis,
+        )
+        // Already notified catch-up is not re-armed.
+        val notified = setOf(plan[0].key)
+        assertEquals(
+            listOf(1),
+            reminderPlan(loan("2026-12-30"), late, notified).map { it.slot },
+        )
+        // Long overdue: exactly one catch-up (the due-date slot).
+        val overdue = reminderPlan(loan("2026-12-01"), late, emptySet())
+        assertEquals(listOf(1), overdue.map { it.slot })
+        // Returned / no due date: nothing.
+        assertTrue(
+            reminderPlan(
+                loan("2026-12-30").copy(returnedAt = "2026-12-29"),
+                late, emptySet(),
+            ).isEmpty()
+        )
+        assertTrue(reminderPlan(loan(null), late, emptySet()).isEmpty())
     }
 
     @Test
