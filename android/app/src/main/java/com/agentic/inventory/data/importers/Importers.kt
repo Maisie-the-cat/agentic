@@ -77,8 +77,17 @@ object ImportParsers {
     const val MAX_CSV_ROWS = 20_000
     const val MAX_CSV_COLUMNS = 64
     const val MAX_CSV_FIELD_CHARS = 16 * 1024
+    const val MAX_CSV_TAGS = 50
 
-    /** RFC 4180 CSV: quoted fields, embedded commas/newlines, "" escapes. */
+    /**
+     * RFC 4180 CSV: quoted fields, embedded commas/newlines, ""
+     * escapes. A quote is only special at the start of a field
+     * (a stray quote inside an unquoted field, e.g. a title with
+     * an inch mark, is literal text, not a mode toggle that
+     * swallows the rest of the row), and an unterminated quoted
+     * field is an error rather than silently merging every
+     * following row into one field.
+     */
     fun parseCsv(text: String): List<List<String>> {
         require(text.length <= MAX_CSV_CHARS) {
             "That CSV is over the ${MAX_CSV_CHARS / (1024 * 1024)} MiB " +
@@ -88,42 +97,51 @@ object ImportParsers {
         var row = mutableListOf<String>()
         val field = StringBuilder()
         var quoted = false
+        var fieldStarted = false
         var i = 0
         val input = text.removePrefix("\uFEFF")
+        fun endField() {
+            row.add(field.toString()); field.clear(); fieldStarted = false
+        }
+        fun endRow() {
+            endField()
+            checkRow(row)
+            if (row.any { it.isNotBlank() }) {
+                rows.add(row)
+                require(rows.size <= MAX_CSV_ROWS) {
+                    "That CSV has over $MAX_CSV_ROWS rows. " +
+                        "Split it and import in parts."
+                }
+            }
+            row = mutableListOf()
+        }
         while (i < input.length) {
             val c = input[i]
             when {
-                quoted && c == '"' && i + 1 < input.length && input[i + 1] == '"' -> {
+                quoted && c == '"' &&
+                    i + 1 < input.length && input[i + 1] == '"' -> {
                     appendField(field, '"'); i++
                 }
-                c == '"' -> quoted = !quoted
-                !quoted && c == ',' -> { row.add(field.toString()); field.clear() }
-                !quoted && (c == '\n' || c == '\r') -> {
-                    if (c == '\r' && i + 1 < input.length && input[i + 1] == '\n') i++
-                    row.add(field.toString()); field.clear()
-                    checkRow(row)
-                    if (row.any { it.isNotBlank() }) {
-                        rows.add(row)
-                        require(rows.size <= MAX_CSV_ROWS) {
-                            "That CSV has over $MAX_CSV_ROWS rows. " +
-                                "Split it and import in parts."
-                        }
-                    }
-                    row = mutableListOf()
+                quoted && c == '"' -> quoted = false
+                !quoted && c == '"' && !fieldStarted && field.isEmpty() -> {
+                    quoted = true; fieldStarted = true
                 }
-                else -> appendField(field, c)
+                !quoted && c == ',' -> endField()
+                !quoted && (c == '\n' || c == '\r') -> {
+                    if (c == '\r' && i + 1 < input.length &&
+                        input[i + 1] == '\n'
+                    ) i++
+                    endRow()
+                }
+                else -> { appendField(field, c); fieldStarted = true }
             }
             i++
         }
-        row.add(field.toString())
-        checkRow(row)
-        if (row.any { it.isNotBlank() }) {
-            rows.add(row)
-            require(rows.size <= MAX_CSV_ROWS) {
-                "That CSV has over $MAX_CSV_ROWS rows. " +
-                    "Split it and import in parts."
-            }
+        require(!quoted) {
+            "That CSV has an unterminated quoted field; it does not " +
+                "look like a complete library export."
         }
+        if (field.isNotEmpty() || row.isNotEmpty()) endRow()
         return rows
     }
 
@@ -147,13 +165,36 @@ object ImportParsers {
         if (rows.size < 2) return emptyList()
         val header = rows.first().map { it.trim().lowercase() }
         return rows.drop(1).map { row ->
-            header.mapIndexed { index, name -> name to (row.getOrNull(index)?.trim() ?: "") }.toMap()
+            // Extra non-blank cells beyond the header mean the file
+            // does not match its header; dropping them silently
+            // would lose data without telling the user.
+            require(
+                row.size <= header.size ||
+                    row.drop(header.size).all { it.isBlank() }
+            ) {
+                "That CSV has rows with more fields than its header; " +
+                    "it does not look like a library export."
+            }
+            // Duplicate header names: first column wins, rather
+            // than a later duplicate silently overwriting it.
+            val map = LinkedHashMap<String, String>()
+            header.forEachIndexed { index, name ->
+                if (name.isNotEmpty() && name !in map) {
+                    map[name] = row.getOrNull(index)?.trim() ?: ""
+                }
+            }
+            map
         }
     }
 
     private fun cleanIsbn(raw: String?): String? =
         raw?.replace(Regex("[^0-9Xx]"), "")?.uppercase()
-            ?.takeIf { it.length == 10 || it.length == 13 }
+            // Checksum-valid only: a mistyped ISBN imported as-is
+            // would poison duplicate detection and lookups.
+            ?.takeIf {
+                (it.length == 10 || it.length == 13) &&
+                    com.agentic.inventory.util.Barcode.isValidIsbn(it)
+            }
 
     /** Goodreads official library export (goodreads_library_export.csv). */
     fun parseGoodreadsCsv(text: String): List<ImportCandidate> =
@@ -218,7 +259,9 @@ object ImportParsers {
                 isbn = isbn,
                 barcode = barcode,
                 tags = row["tags"]?.split(';')?.map { it.trim() }
-                    ?.filter { it.isNotEmpty() } ?: emptyList(),
+                    ?.filter { it.isNotEmpty() }
+                    ?.distinctBy { it.lowercase() }
+                    ?.take(MAX_CSV_TAGS) ?: emptyList(),
             )
         }
 

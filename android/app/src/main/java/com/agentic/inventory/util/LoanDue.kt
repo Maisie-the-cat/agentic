@@ -15,8 +15,20 @@ enum class LoanDueState { OVERDUE, DUE_TODAY, DUE_SOON, OK, NO_DUE_DATE }
 object LoanDue {
     const val DUE_SOON_DAYS = 3L
 
-    fun dueDate(loan: LoanDto): LocalDate? =
-        loan.dueAt?.take(10)?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+    fun dueDate(loan: LoanDto): LocalDate? {
+        val raw = loan.dueAt?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (!raw.contains('T')) {
+            return runCatching { LocalDate.parse(raw.take(10)) }.getOrNull()
+        }
+        // RFC 3339 with offset: the local calendar date, which can
+        // differ from the UTC date part near midnight.
+        runCatching {
+            return java.time.OffsetDateTime.parse(raw)
+                .atZoneSameInstant(java.time.ZoneId.systemDefault())
+                .toLocalDate()
+        }
+        return runCatching { LocalDate.parse(raw.take(10)) }.getOrNull()
+    }
 
     fun state(loan: LoanDto, today: LocalDate = LocalDate.now()): LoanDueState {
         if (loan.returnedAt != null) return LoanDueState.OK
