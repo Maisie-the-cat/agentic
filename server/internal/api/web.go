@@ -440,7 +440,9 @@ func (s *Server) webLoans(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.DB.QueryContext(r.Context(), `SELECT loans.id,loans.item_id,items.title,loans.borrower,
 		loans.loaned_at,loans.due_at,loans.returned_at,loans.notes
-		FROM loans JOIN items ON items.id=loans.item_id WHERE `+visibleItemPredicate+`
+		FROM loans JOIN items ON items.id=loans.item_id WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
+		WHERE v.item_id=items.id AND v.visibility='private'
+		AND (v.owner_id IS NULL OR v.owner_id<>?)))
 		ORDER BY loans.returned_at IS NOT NULL, loans.loaned_at DESC, loans.id DESC LIMIT 500`, p.visibleArgs()...)
 	if err != nil {
 		s.webRender(w, 500, "login", webPage{Title: "Error", Error: "Server error."})

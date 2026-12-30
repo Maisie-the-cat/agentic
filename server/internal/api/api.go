@@ -2083,7 +2083,9 @@ func (s *Server) listLocations(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.DB.QueryContext(r.Context(), `SELECT locations.id,locations.name,locations.parent_id,locations.notes,
 		COALESCE(lv.visibility,'shared'),lv.owner_id FROM locations
 		LEFT JOIN location_visibility lv ON lv.location_id=locations.id
-		WHERE `+visibleLocationPredicate+` ORDER BY locations.name COLLATE NOCASE LIMIT 100000`, p.visibleArgs()...)
+		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM location_visibility v
+		WHERE v.location_id=locations.id AND v.visibility='private'
+		AND (v.owner_id IS NULL OR v.owner_id<>?))) ORDER BY locations.name COLLATE NOCASE LIMIT 100000`, p.visibleArgs()...)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -2341,7 +2343,9 @@ func (s *Server) listTags(w http.ResponseWriter, r *http.Request) {
 	// Predicate references items.id; join items so it can filter counts.
 	rows, err := s.DB.QueryContext(r.Context(), `SELECT t.id,t.name,COUNT(items.id) FROM tags t
 		LEFT JOIN item_tags it ON it.tag_id=t.id
-		LEFT JOIN items ON items.id=it.item_id AND `+visibleItemPredicate+`
+		LEFT JOIN items ON items.id=it.item_id AND (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
+		WHERE v.item_id=items.id AND v.visibility='private'
+		AND (v.owner_id IS NULL OR v.owner_id<>?)))
 		GROUP BY t.id ORDER BY t.name_fold LIMIT 100000`, p.visibleArgs()...)
 	if err != nil {
 		s.fail(w, err)
@@ -2390,7 +2394,9 @@ func (s *Server) createTag(w http.ResponseWriter, r *http.Request) {
 	var t models.Tag
 	if err := tx.QueryRowContext(r.Context(), `SELECT t.id,t.name,COUNT(items.id) FROM tags t
 		LEFT JOIN item_tags it ON it.tag_id=t.id
-		LEFT JOIN items ON items.id=it.item_id AND `+visibleItemPredicate+`
+		LEFT JOIN items ON items.id=it.item_id AND (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
+		WHERE v.item_id=items.id AND v.visibility='private'
+		AND (v.owner_id IS NULL OR v.owner_id<>?)))
 		WHERE t.name_fold=? GROUP BY t.id`,
 		append(principalFrom(r.Context()).visibleArgs(), db.FoldName(in.Name))...).Scan(&t.ID, &t.Name, &t.Count); err != nil {
 		s.fail(w, err)
@@ -3699,12 +3705,6 @@ func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fragArgs := principalFrom(r.Context()).visibleArgs()
-	query := `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
-		loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
-		WHERE ` + visibleItemPredicate + `
-		AND (?='' OR (?='true' AND loans.returned_at IS NULL)
-			OR (?='false' AND loans.returned_at IS NOT NULL))
-		ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`
 	// Bounded by default so a huge loan history cannot produce an
 	// unbounded response; clients page with limit/offset.
 	limit, offset := 1000, 0
@@ -3724,7 +3724,14 @@ func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = n
 	}
-	rows, err := s.DB.QueryContext(r.Context(), query, append(fragArgs, active, active, active, limit, offset)...)
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT loans.id,loans.item_id,items.title,loans.borrower,loans.loaned_at,
+		loans.due_at,loans.returned_at,loans.notes FROM loans JOIN items ON items.id=loans.item_id
+		WHERE (?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
+		WHERE v.item_id=items.id AND v.visibility='private'
+		AND (v.owner_id IS NULL OR v.owner_id<>?)))
+		AND (?='' OR (?='true' AND loans.returned_at IS NULL)
+			OR (?='false' AND loans.returned_at IS NOT NULL))
+		ORDER BY loans.loaned_at DESC, loans.id DESC LIMIT ? OFFSET ?`, append(fragArgs, active, active, active, limit, offset)...)
 	if err != nil {
 		s.fail(w, err)
 		return
