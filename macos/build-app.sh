@@ -1,0 +1,33 @@
+#!/bin/sh
+# Build Agentic.app (Apple silicon, arm64) from the SwiftPM package.
+#
+#   ./build-app.sh            # release build -> ./Agentic.app
+#   ARCH=arm64 ./build-app.sh # explicit (the default)
+#
+# The bundle is ad-hoc code-signed (`codesign -s -`) so it runs on
+# the machine that built it and the Keychain item has a stable
+# identity. It is NOT notarised and has no Developer ID: Gatekeeper
+# will warn on other Macs (right-click > Open, or build it there).
+# There is no Apple Developer account behind this project yet; when
+# there is, sign with that identity and notarise instead.
+set -eu
+cd "$(dirname "$0")"
+
+ARCH="${ARCH:-arm64}"
+CONFIG="${CONFIG:-release}"
+
+swift build -c "$CONFIG" --arch "$ARCH"
+BIN_DIR="$(swift build -c "$CONFIG" --arch "$ARCH" --show-bin-path)"
+
+APP="Agentic.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN_DIR/AgenticMac" "$APP/Contents/MacOS/AgenticMac"
+cp Support/Info.plist "$APP/Contents/Info.plist"
+
+# Verify we really produced the architecture we claim.
+file "$APP/Contents/MacOS/AgenticMac"
+lipo -archs "$APP/Contents/MacOS/AgenticMac" | grep -qw "$ARCH"
+
+codesign --force --sign - "$APP"
+echo "Built $APP ($ARCH, $CONFIG). Run it with: open $APP"

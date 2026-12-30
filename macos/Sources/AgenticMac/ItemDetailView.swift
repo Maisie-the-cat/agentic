@@ -1,0 +1,440 @@
+import AgenticCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ItemDetailView: View {
+    @EnvironmentObject private var state: AppState
+    let itemID: Int64
+    var onDeleted: () -> Void
+
+    @State private var item: Item?
+    @State private var errorMessage: String?
+    @State private var isLoading = false
+    @State private var showingEditor = false
+    @State private var showingDeleteConfirm = false
+    @State private var showingLoanSheet = false
+    @State private var showingPhotoImporter = false
+    @State private var selectedPhotoID: Int64?
+    @State private var photoToDelete: Int64?
+
+    var body: some View {
+        Group {
+            if let item {
+                content(item)
+            } else if isLoading {
+                ProgressView("Loading item…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 12) {
+                    if let errorMessage { ErrorBanner(message: errorMessage) }
+                    EmptyStateView(title: "Item unavailable", systemImage: "questionmark.folder",
+                                   message: "It may have been deleted, or made private by its owner.")
+                }
+                .padding()
+            }
+        }
+        .task(id: "\(itemID)-\(state.dataVersion)") {
+            await load()
+        }
+        .sheet(isPresented: $showingEditor) {
+            if let item {
+                ItemEditorView(existing: item) { _ in }
+                    .environmentObject(state)
+            }
+        }
+        .sheet(isPresented: $showingLoanSheet) {
+            if let item {
+                LoanSheet(item: item)
+                    .environmentObject(state)
+            }
+        }
+        .fileImporter(isPresented: $showingPhotoImporter,
+                      allowedContentTypes: [.jpeg, .png, .gif, UTType(filenameExtension: "webp") ?? .data],
+                      allowsMultipleSelection: true) { result in
+            Task { await importPhotos(result) }
+        }
+        .confirmationDialog("Delete this item?",
+                            isPresented: $showingDeleteConfirm, titleVisibility: .visible) {
+            Button("Delete Item", role: .destructive) {
+                Task { await deleteItem() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Its photos and loan history are deleted too. This cannot be undone.")
+        }
+        .confirmationDialog("Delete this photo?",
+                            isPresented: Binding(get: { photoToDelete != nil },
+                                                 set: { if !$0 { photoToDelete = nil } }),
+                            titleVisibility: .visible) {
+            Button("Delete Photo", role: .destructive) {
+                if let photoToDelete {
+                    Task { await deletePhoto(id: photoToDelete) }
+                }
+                photoToDelete = nil
+            }
+            Button("Cancel", role: .cancel) { photoToDelete = nil }
+        }
+    }
+
+    private func content(_ item: Item) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if let errorMessage { ErrorBanner(message: errorMessage) }
+
+                header(item)
+                if !item.photoIDs.isEmpty {
+                    photoGallery(item)
+                }
+                if let loan = item.activeLoan {
+                    loanBanner(loan)
+                }
+                detailsGrid(item)
+                if !item.notes.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Notes").font(.headline)
+                        Text(item.notes)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if !item.tags.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Tags").font(.headline)
+                        FlowTags(tags: item.tags)
+                    }
+                }
+                Text("Added \(AgenticDate.display(item.createdAt)) · Updated \(AgenticDate.display(item.updatedAt))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toolbar {
+            ToolbarItemGroup {
+                if state.canWrite {
+                    if item.activeLoan == nil {
+                        Button {
+                            showingLoanSheet = true
+                        } label: {
+                            Label("Lend", systemImage: "arrow.left.arrow.right")
+                        }
+                    } else if let loan = item.activeLoan {
+                        Button {
+                            Task { await returnLoan(loan) }
+                        } label: {
+                            Label("Mark Returned", systemImage: "checkmark.circle")
+                        }
+                    }
+                    Button {
+                        showingPhotoImporter = true
+                    } label: {
+                        Label("Add Photo", systemImage: "photo.badge.plus")
+                    }
+                    Button {
+                        showingEditor = true
+                    } label: {
+                        Label("Edit", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        showingDeleteConfirm = true
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                }
+            }
+        }
+    }
+
+    private func header(_ item: Item) -> some View {
+        HStack(alignment: .top, spacing: 16) {
+            Group {
+                if let photoID = selectedPhotoID ?? item.photoIDs.first {
+                    PhotoImage(photoID: photoID, contentMode: .fit)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.1))
+                        Image(systemName: "book.closed")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(width: 150, height: 190)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.title)
+                    .font(.title2.weight(.semibold))
+                    .textSelection(.enabled)
+                if !item.creator.isEmpty {
+                    Text(item.creator)
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                RatingStars(rating: item.rating)
+                HStack(spacing: 8) {
+                    if !item.categoryName.isEmpty {
+                        chip(item.categoryName, systemImage: "tag")
+                    }
+                    if item.isPrivate {
+                        chip("Private", systemImage: "lock.fill")
+                    }
+                    if item.isOnLoan {
+                        chip("On loan", systemImage: "arrow.left.arrow.right")
+                    }
+                }
+                if let cents = item.purchasePriceCents {
+                    Text(Money.format(cents: cents))
+                        .font(.headline)
+                }
+            }
+            Spacer()
+        }
+    }
+
+    private func chip(_ text: String, systemImage: String) -> some View {
+        Label(text, systemImage: systemImage)
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.secondary.opacity(0.12), in: Capsule())
+    }
+
+    private func photoGallery(_ item: Item) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(item.photoIDs, id: \.self) { photoID in
+                    PhotoImage(photoID: photoID)
+                        .frame(width: 84, height: 84)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(photoID == (selectedPhotoID ?? item.photoIDs.first)
+                                              ? Color.accentColor : Color.clear, lineWidth: 2)
+                        }
+                        .onTapGesture { selectedPhotoID = photoID }
+                        .contextMenu {
+                            if state.canWrite {
+                                Button("Delete Photo", role: .destructive) {
+                                    photoToDelete = photoID
+                                }
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    private func loanBanner(_ loan: Loan) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: loan.isOverdue ? "exclamationmark.circle.fill" : "arrow.left.arrow.right.circle.fill")
+                .foregroundStyle(loan.isOverdue ? Color.red : Color.orange)
+                .font(.title3)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("On loan to \(loan.borrower)")
+                    .font(.callout.weight(.medium))
+                Text("Since \(AgenticDate.display(loan.loanedAt))"
+                     + (loan.dueAt.map { " · due \(AgenticDate.display($0))" } ?? "")
+                     + (loan.isOverdue ? " · overdue" : ""))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !loan.notes.isEmpty {
+                    Text(loan.notes).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if state.canWrite {
+                Button("Mark Returned") {
+                    Task { await returnLoan(loan) }
+                }
+            }
+        }
+        .padding(12)
+        .background((loan.isOverdue ? Color.red : Color.orange).opacity(0.1),
+                    in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func detailsGrid(_ item: Item) -> some View {
+        let location = state.locationPath(id: item.locationID)
+        let rows: [(String, String)] = [
+            ("Format", item.format),
+            ("Platform", item.platform),
+            ("Condition", item.condition),
+            ("Location", location.isEmpty ? item.locationName : location),
+            ("Barcode", item.barcode),
+            ("ISBN", item.isbn),
+            ("Purchase date", item.purchaseDate.isEmpty ? "" : AgenticDate.display(item.purchaseDate)),
+            ("Purchase source", item.purchaseSource),
+        ].filter { !$0.1.isEmpty }
+
+        return Group {
+            if !rows.isEmpty {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                    ForEach(rows, id: \.0) { row in
+                        GridRow {
+                            Text(row.0)
+                                .foregroundStyle(.secondary)
+                                .gridColumnAlignment(.trailing)
+                            Text(row.1)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .font(.callout)
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func load() async {
+        guard let client = state.client else { return }
+        isLoading = true
+        defer { isLoading = false }
+        _ = await perform($errorMessage) {
+            item = try await client.item(id: itemID)
+            if let item, selectedPhotoID == nil || !item.photoIDs.contains(selectedPhotoID ?? -1) {
+                selectedPhotoID = item.photoIDs.first
+            }
+        }
+    }
+
+    private func deleteItem() async {
+        guard let client = state.client else { return }
+        let ok = await perform($errorMessage) {
+            try await client.deleteItem(id: itemID)
+        }
+        if ok {
+            state.markDataChanged()
+            onDeleted()
+        }
+    }
+
+    private func returnLoan(_ loan: Loan) async {
+        guard let client = state.client else { return }
+        let ok = await perform($errorMessage) {
+            _ = try await client.returnLoan(id: loan.id)
+        }
+        if ok { state.markDataChanged() }
+    }
+
+    private func deletePhoto(id: Int64) async {
+        guard let client = state.client else { return }
+        let ok = await perform($errorMessage) {
+            try await client.deletePhoto(id: id)
+        }
+        if ok {
+            state.evictPhoto(id: id)
+            if selectedPhotoID == id { selectedPhotoID = nil }
+            state.markDataChanged()
+        }
+    }
+
+    private func importPhotos(_ result: Result<[URL], Error>) async {
+        guard let client = state.client else { return }
+        switch result {
+        case .failure(let error):
+            errorMessage = error.localizedDescription
+        case .success(let urls):
+            for url in urls {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url)
+                    let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+                        ?? "application/octet-stream"
+                    _ = try await client.uploadPhoto(itemID: itemID, data: data,
+                                                     filename: url.lastPathComponent,
+                                                     mimeType: mime)
+                } catch let error as APIError {
+                    errorMessage = error.userMessage
+                    break
+                } catch {
+                    errorMessage = error.localizedDescription
+                    break
+                }
+            }
+            state.markDataChanged()
+        }
+    }
+}
+
+struct FlowTags: View {
+    let tags: [String]
+    var body: some View {
+        // Simple wrapping via LazyVGrid with adaptive columns; tags
+        // are short, so this reads as a chip cloud.
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), alignment: .leading)],
+                  alignment: .leading, spacing: 6) {
+            ForEach(tags, id: \.self) { tag in
+                Text(tag)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+            }
+        }
+    }
+}
+
+struct LoanSheet: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    let item: Item
+
+    @State private var borrower = ""
+    @State private var hasDueDate = false
+    @State private var dueDate = Date().addingTimeInterval(14 * 24 * 3600)
+    @State private var notes = ""
+    @State private var errorMessage: String?
+    @State private var isSaving = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Lend “\(item.title)”")
+                .font(.headline)
+            if let errorMessage { ErrorBanner(message: errorMessage) }
+            Form {
+                TextField("Borrower", text: $borrower)
+                Toggle("Due date", isOn: $hasDueDate)
+                if hasDueDate {
+                    DatePicker("Due", selection: $dueDate, displayedComponents: .date)
+                }
+                TextField("Notes", text: $notes, axis: .vertical)
+                    .lineLimit(2...4)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Lend") {
+                    Task { await save() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(borrower.trimmingCharacters(in: .whitespaces).isEmpty || isSaving)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private func save() async {
+        guard let client = state.client else { return }
+        isSaving = true
+        defer { isSaving = false }
+        let input = LoanInput(
+            borrower: borrower.trimmingCharacters(in: .whitespaces),
+            dueAt: hasDueDate ? AgenticDate.dayString(dueDate) : nil,
+            notes: notes.trimmingCharacters(in: .whitespaces))
+        let ok = await perform($errorMessage) {
+            _ = try await client.loanItem(itemID: item.id, input)
+        }
+        if ok {
+            state.markDataChanged()
+            dismiss()
+        }
+    }
+}
