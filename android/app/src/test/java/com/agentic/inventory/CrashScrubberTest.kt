@@ -253,7 +253,9 @@ class CrashScrubberTest {
             assertEquals(1, client.uploads)
             assertEquals(listOf("http://one/api/v1/"), client.expectedBases)
             assertEquals(1, result.remaining)
-            assertTrue(result.error!!.contains("different server"))
+            // Mid-run change message, distinct from the
+            // provenance-skip ("different server") message below.
+            assertTrue(result.error!!.contains("server changed"))
         } finally {
             dir.deleteRecursively()
         }
