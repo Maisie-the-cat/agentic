@@ -121,11 +121,12 @@ struct DashboardView: View {
                     // Capped: a server with thousands of categories
                     // must not produce a kilometre-tall chart, and
                     // identity is by position (names can repeat in
-                    // malformed data).
+                    // malformed data). Counts are plotted as Int
+                    // (clamping): Int64 is not a Charts Plottable.
                     Chart(Array(stats.byCategory.prefix(30).enumerated()),
                           id: \.offset) { _, bucket in
                         BarMark(
-                            x: .value("Items", bucket.count),
+                            x: .value("Items", Int(clamping: bucket.count)),
                             y: .value("Category", bucket.name)
                         )
                         .foregroundStyle(.blue.gradient)
@@ -148,7 +149,7 @@ struct DashboardView: View {
                           id: \.offset) { _, bucket in
                         BarMark(
                             x: .value("Month", bucket.name),
-                            y: .value("Added", bucket.count)
+                            y: .value("Added", Int(clamping: bucket.count))
                         )
                         .foregroundStyle(.teal.gradient)
                     }
@@ -262,7 +263,7 @@ struct DashboardView: View {
                 Chart(stats.ratings.distribution) { entry in
                     BarMark(
                         x: .value("Rating", entry.rating),
-                        y: .value("Items", entry.count)
+                        y: .value("Items", Int(clamping: entry.count))
                     )
                     .foregroundStyle(.yellow.gradient)
                 }

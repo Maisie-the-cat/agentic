@@ -147,11 +147,14 @@ public final class APIClient {
         return URLSession(configuration: configuration)
     }
 
+    // `session` is optional rather than defaulted to
+    // `makeDefaultSession()`: a public initializer's default
+    // argument cannot rely on an internal helper.
     public init(baseURL: URL, token: String,
-                session: URLSession = APIClient.makeDefaultSession()) {
+                session: URLSession? = nil) {
         self.baseURL = baseURL
         self.token = token
-        self.session = session
+        self.session = session ?? APIClient.makeDefaultSession()
     }
 
     // MARK: - Request plumbing
@@ -205,7 +208,9 @@ public final class APIClient {
         let result: BoundedDownloadDelegate.Result
         do {
             result = try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
+                try await withCheckedThrowingContinuation {
+                    (continuation: CheckedContinuation<
+                        BoundedDownloadDelegate.Result, Error>) in
                     delegate.start(task: task, continuation: continuation)
                 }
             } onCancel: {
@@ -420,8 +425,8 @@ public final class APIClient {
     // MARK: - Categories / locations / tags
 
     public func categories() async throws -> [ItemCategory] {
-        try validatedList(try await get("categories"),
-                          limit: APILimits.referenceListCount)
+        let list: [ItemCategory] = try await get("categories")
+        return try validatedList(list, limit: APILimits.referenceListCount)
     }
 
     public func createCategory(_ input: CategoryInput) async throws -> ItemCategory {
@@ -439,8 +444,8 @@ public final class APIClient {
     }
 
     public func locations() async throws -> [Location] {
-        try validatedList(try await get("locations"),
-                          limit: APILimits.referenceListCount)
+        let list: [Location] = try await get("locations")
+        return try validatedList(list, limit: APILimits.referenceListCount)
     }
 
     public func createLocation(_ input: LocationInput) async throws -> Location {
@@ -458,8 +463,8 @@ public final class APIClient {
     }
 
     public func tags() async throws -> [Tag] {
-        try validatedList(try await get("tags"),
-                          limit: APILimits.referenceListCount)
+        let list: [Tag] = try await get("tags")
+        return try validatedList(list, limit: APILimits.referenceListCount)
     }
 
     public func deleteTag(id: Int64) async throws {
