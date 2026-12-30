@@ -22,6 +22,24 @@ import kotlinx.coroutines.flow.asStateFlow
  * CryptoObject is used, so BIOMETRIC_WEAK (Class 2, e.g. face unlock
  * on many phones) is acceptable here; a success only dismisses the
  * lock screen, it never releases a secret.
+ *
+ * Split-screen / recents decision (deliberate, see android/README):
+ * while the lock is enabled the window is FLAG_SECURE, so
+ * screenshots and the recents thumbnail never show the inventory.
+ * Split-screen itself is not disabled (that would break foldable/
+ * tablet use, and large-screen Android may ignore it anyway) and
+ * entering split-screen while actively using the app does not lock:
+ * the user has just unlocked and the pane is visible by their
+ * choice, exactly as full-screen. What must not happen is the
+ * inventory sitting visible-but-unfocused in one pane indefinitely
+ * while the other pane is used — the background timeout never
+ * fired there, because a split-screen pane is paused (or, with
+ * multi-resume, not even paused), never stopped. So time spent
+ * visible but unfocused in multi-window counts against the same
+ * chosen timeout, and the lock engages proactively when it
+ * elapses, not only when the pane is tapped again. "Immediately"
+ * therefore locks as soon as the pane loses focus in split-screen;
+ * pick 1 or 5 minutes if that annoys.
  */
 
 /** How long the app may stay in the background before re-locking. */
@@ -244,6 +262,47 @@ class AppLockSession {
     /** Whether the activity is currently in the foreground. */
     private var foreground: Boolean = true
 
+    /**
+     * elapsedRealtime when the window became visible-but-unfocused
+     * in multi-window (split-screen pane the user is not touching),
+     * or null when focused / not in multi-window. A StateFlow so
+     * the gate can run the timeout timer against it.
+     */
+    private val _visibleUnfocusedSinceElapsedMs =
+        MutableStateFlow<Long?>(null)
+    val visibleUnfocusedSinceElapsedMs: StateFlow<Long?> =
+        _visibleUnfocusedSinceElapsedMs.asStateFlow()
+
+    /**
+     * Window-focus / multi-window transitions from the activity.
+     * Focus loss only starts the clock in multi-window: full-screen
+     * focus loss (notification shade, system dialog) is covered by
+     * the background (ON_STOP) timeout, and locking for every shade
+     * pull would break usability. The earliest unfocused moment
+     * wins; regaining focus, or leaving multi-window, clears it.
+     */
+    fun onWindowFocusChanged(
+        hasFocus: Boolean,
+        inMultiWindow: Boolean,
+        nowElapsedMs: Long,
+    ) {
+        _visibleUnfocusedSinceElapsedMs.value = when {
+            hasFocus || !inMultiWindow -> null
+            _visibleUnfocusedSinceElapsedMs.value != null ->
+                _visibleUnfocusedSinceElapsedMs.value
+            else -> nowElapsedMs
+        }
+    }
+
+    /** Lock now (visible-unfocused timeout elapsed in split-screen). */
+    fun lockNow() {
+        if (_unlocked.value) {
+            _unlocked.value = false
+            _error.value = null
+        }
+        backgroundedAtElapsedMs = null
+    }
+
     fun markUnlocked(nowElapsedMs: Long) {
         _unlocked.value = true
         _error.value = null
@@ -252,6 +311,14 @@ class AppLockSession {
         // from the unlock, so returning much later re-locks
         // instead of walking into an unlocked session.
         backgroundedAtElapsedMs = if (foreground) null else nowElapsedMs
+        // An authentication just proved presence: restart the
+        // visible-unfocused clock from now, so a prompt shown over
+        // a split-screen pane (enabling the lock, changing its
+        // timeout) does not count its own time on screen against
+        // the timeout and re-lock the moment it succeeds.
+        if (_visibleUnfocusedSinceElapsedMs.value != null) {
+            _visibleUnfocusedSinceElapsedMs.value = nowElapsedMs
+        }
     }
 
     fun setError(message: String?) {
@@ -292,10 +359,36 @@ class AppLockSession {
             unlocked: Boolean,
             backgroundedAtElapsedMs: Long?,
             nowElapsedMs: Long,
+        ): Boolean = shouldLockAfterAway(
+            settings, unlocked, backgroundedAtElapsedMs, nowElapsedMs,
+        )
+
+        /**
+         * Same timeout, applied to time spent visible but
+         * unfocused in split-screen (see the decision note at the
+         * top of this file). The gate calls this when its timer
+         * elapses and locks proactively; the pane does not stay
+         * readable until someone taps it.
+         */
+        fun shouldLockAfterVisibleUnfocused(
+            settings: AppLockSettings,
+            unlocked: Boolean,
+            visibleUnfocusedSinceElapsedMs: Long?,
+            nowElapsedMs: Long,
+        ): Boolean = shouldLockAfterAway(
+            settings, unlocked, visibleUnfocusedSinceElapsedMs,
+            nowElapsedMs,
+        )
+
+        private fun shouldLockAfterAway(
+            settings: AppLockSettings,
+            unlocked: Boolean,
+            awaySinceElapsedMs: Long?,
+            nowElapsedMs: Long,
         ): Boolean {
             if (!settings.enabled || !unlocked) return false
-            val backgroundedAt = backgroundedAtElapsedMs ?: return false
-            val awayMs = nowElapsedMs - backgroundedAt
+            val awaySince = awaySinceElapsedMs ?: return false
+            val awayMs = nowElapsedMs - awaySince
             // elapsedRealtime is monotonic within a boot; a negative
             // gap means the timestamps cannot be trusted, so lock.
             if (awayMs < 0) return true

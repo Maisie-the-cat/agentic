@@ -206,6 +206,11 @@ fun SettingsScreen(
             subtitle = "Confirm it's you",
             onSuccess = {
                 appLockBusy = false
+                // Authenticated session; also restarts the
+                // split-screen unfocused clock (see AppLock.kt).
+                appLockSession.markUnlocked(
+                    android.os.SystemClock.elapsedRealtime()
+                )
                 viewModel.setAppLockTimeout(timeout)
             },
             onError = { error ->
@@ -392,7 +397,10 @@ fun SettingsScreen(
                             "returning to it after the timeout below — " +
                             "asks for your fingerprint, face, or " +
                             "screen-lock PIN, pattern or password. " +
-                            "Screenshots are blocked while it's on. " +
+                            "Screenshots and the recents thumbnail " +
+                            "are blocked while it's on, and in " +
+                            "split-screen the timeout also applies " +
+                            "while this app's pane is unfocused. " +
                             "This locks the app's screens; it doesn't " +
                             "add encryption beyond Android's app " +
                             "storage and the Keystore-encrypted token.",
