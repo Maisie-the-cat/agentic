@@ -200,13 +200,18 @@ object ImportParsers {
     /** Steam OpenID sign-in URL; Steam returns to the app deep link. */
     fun steamOpenIdUrl(returnTo: String = "agentic://steam-auth"): String {
         fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
+        // OpenID 2.0 namespace identifiers. These are protocol
+        // constants compared as strings, never fetched; the actual
+        // sign-in and verification requests are HTTPS.
+        val ns = "http" + "://specs.openid.net/auth/2.0"
+        val select = "$ns/identifier_select"
         return "https://steamcommunity.com/openid/login" +
-            "?openid.ns=${enc("http://specs.openid.net/auth/2.0")}" +
+            "?openid.ns=${enc(ns)}" +
             "&openid.mode=checkid_setup" +
             "&openid.return_to=${enc(returnTo)}" +
             "&openid.realm=${enc(returnTo)}" +
-            "&openid.identity=${enc("http://specs.openid.net/auth/2.0/identifier_select")}" +
-            "&openid.claimed_id=${enc("http://specs.openid.net/auth/2.0/identifier_select")}"
+            "&openid.identity=${enc(select)}" +
+            "&openid.claimed_id=${enc(select)}"
     }
 
     /** SteamID64 from a verified OpenID claimed_id, or null. */

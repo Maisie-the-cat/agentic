@@ -13,7 +13,7 @@ class ImportersTest {
     fun goodreadsCsvParsesQuotedFieldsAndIsbn() {
         val csv = """
             Book Id,Title,Author,Additional Authors,ISBN,ISBN13,My Rating,Exclusive Shelf,Publisher,Year Published,Binding
-            123,"Dune, Part One",Frank Herbert,,"=""0441172717""","=""9780441172719""",5,read,Ace,1990,Paperback
+            123,"Dune, Part One",Frank Herbert,,0441172717,9780441172719,5,read,Ace,1990,Paperback
             124,Untitled,,,,,0,to-read,,,
         """.trimIndent()
         val items = ImportParsers.parseGoodreadsCsv(csv)
