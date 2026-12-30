@@ -442,7 +442,7 @@ private fun AppLockGate(
     }
 
     fun prompt() {
-        if (session.promptInFlight) return
+        if (session.promptInFlight(SystemClock.elapsedRealtime())) return
         // Recheck before prompting: if enrolment was removed since
         // the lock engaged, explain and stay locked instead of
         // showing a prompt that can only fail. No bypass either way.
@@ -453,18 +453,18 @@ private fun AppLockGate(
             return
         }
         promptFailedToShow = false
-        session.promptInFlight = true
+        session.setPromptInFlight(true, SystemClock.elapsedRealtime())
         session.setError(null)
         val shown = AppLockAuth.authenticate(
             activity = activity,
             title = "Unlock Agentic Inventory",
             subtitle = "Use your fingerprint, face, or screen lock",
             onSuccess = {
-                session.promptInFlight = false
-                session.markUnlocked()
+                session.setPromptInFlight(false, SystemClock.elapsedRealtime())
+                session.markUnlocked(SystemClock.elapsedRealtime())
             },
             onError = { message ->
-                session.promptInFlight = false
+                session.setPromptInFlight(false, SystemClock.elapsedRealtime())
                 session.setError(message)
                 // Enrolment may have been removed under us; the
                 // lock screen then explains the recovery path and
@@ -473,7 +473,7 @@ private fun AppLockGate(
             },
         )
         if (!shown) {
-            session.promptInFlight = false
+            session.setPromptInFlight(false, SystemClock.elapsedRealtime())
             promptFailedToShow = true
         }
     }

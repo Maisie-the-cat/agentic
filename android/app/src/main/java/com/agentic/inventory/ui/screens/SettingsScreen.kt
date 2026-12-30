@@ -164,7 +164,7 @@ fun SettingsScreen(
                 appLockBusy = false
                 // This session is authenticated; enabling must not
                 // lock the user out of the screen they are on.
-                appLockSession.markUnlocked()
+                appLockSession.markUnlocked(android.os.SystemClock.elapsedRealtime())
                 viewModel.setAppLockEnabled(wantEnabled)
             },
             onError = { error ->
@@ -182,6 +182,42 @@ fun SettingsScreen(
                 "Couldn't show the unlock prompt on this device, " +
                     "so app lock stays " +
                     (if (wantEnabled) "off." else "on.")
+        }
+    }
+
+    fun onAppLockTimeoutChange(timeout: AppLockTimeout) {
+        if (appLockBusy || appLock?.timeout == timeout) return
+        // Lengthening (or any change to) the re-lock timeout while
+        // the lock is on requires the same proof as disabling:
+        // otherwise anyone holding the unlocked phone within the
+        // window could quietly extend it.
+        val activity = context.findFragmentActivity()
+        if (activity == null ||
+            AppLockAuth.availability(context) != AppLockAvailability.AVAILABLE
+        ) {
+            appLockMessage =
+                "Confirm it's you to change the app-lock timeout."
+            return
+        }
+        appLockBusy = true
+        val shown = AppLockAuth.authenticate(
+            activity = activity,
+            title = "Change app-lock timeout",
+            subtitle = "Confirm it's you",
+            onSuccess = {
+                appLockBusy = false
+                viewModel.setAppLockTimeout(timeout)
+            },
+            onError = { error ->
+                appLockBusy = false
+                appLockMessage = "$error Timeout unchanged."
+            },
+        )
+        if (!shown) {
+            appLockBusy = false
+            appLockMessage =
+                "Couldn't show the unlock prompt, so the timeout " +
+                    "is unchanged."
         }
     }
 
@@ -387,7 +423,7 @@ fun SettingsScreen(
                 )
                 AppLockTimeout.entries.forEach { timeout ->
                     RadioOption(timeout.label, appLock?.timeout == timeout) {
-                        viewModel.setAppLockTimeout(timeout)
+                        onAppLockTimeoutChange(timeout)
                     }
                 }
             }
