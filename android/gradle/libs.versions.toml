@@ -38,7 +38,7 @@ wearTiles = "1.4.0"
 wearProtolayout = "1.2.0"
 wearComplications = "1.2.1"
 workManager = "2.10.0"
-playServicesWearable = "18.2.0"
+playServicesWearable = "20.0.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
