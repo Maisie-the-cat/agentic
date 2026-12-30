@@ -1,0 +1,127 @@
+package com.agentic.inventory.wear
+
+import com.agentic.inventory.wear.data.LoanDto
+import com.agentic.inventory.wear.data.StatsDto
+import java.text.NumberFormat
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
+
+/**
+ * Pure glance logic (due dates, snapshot, reminder selection),
+ * split out of the UI/services so it is unit-testable on the JVM.
+ * Dates on the wire are YYYY-MM-DD or RFC 3339; only the date part
+ * matters on a watch.
+ */
+
+fun parseDueDate(raw: String?): LocalDate? =
+    raw?.take(10)?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+
+fun isOverdue(loan: LoanDto, today: LocalDate): Boolean =
+    loan.returnedAt == null && parseDueDate(loan.dueAt)?.isBefore(today) == true
+
+/** "Overdue by 2d", "Due today", "Due tomorrow", "Due in 5d", or "". */
+fun dueLabel(loan: LoanDto, today: LocalDate): String {
+    val due = parseDueDate(loan.dueAt) ?: return ""
+    return when (val days = ChronoUnit.DAYS.between(today, due)) {
+        0L -> "Due today"
+        1L -> "Due tomorrow"
+        -1L -> "Overdue by 1d"
+        else -> if (days > 1) "Due in ${days}d" else "Overdue by ${-days}d"
+    }
+}
+
+/** Active loans first by due date (no due date last), then title. */
+fun sortLoansForGlance(loans: List<LoanDto>): List<LoanDto> =
+    loans.filter { it.returnedAt == null }
+        .sortedWith(
+            compareBy<LoanDto> { parseDueDate(it.dueAt) ?: LocalDate.MAX }
+                .thenBy { it.itemTitle.lowercase() }
+        )
+
+/**
+ * Loans worth reminding about: overdue, or due within [withinDays]
+ * (inclusive). Returned loans and loans with no/unparseable due
+ * date never remind.
+ */
+fun loansDueSoon(
+    loans: List<LoanDto>,
+    today: LocalDate,
+    withinDays: Long = 3,
+): List<LoanDto> = sortLoansForGlance(loans).filter { loan ->
+    val due = parseDueDate(loan.dueAt) ?: return@filter false
+    !due.isAfter(today.plusDays(withinDays))
+}
+
+/**
+ * Stable signature of a reminder set for one day, so the periodic
+ * worker notifies once per day per set instead of every run.
+ */
+fun reminderSignature(loans: List<LoanDto>, today: LocalDate): String =
+    today.toString() + "|" + loans.joinToString(",") { "${it.id}:${it.dueAt}" }
+
+/** What the tile / complication / home screen show without network. */
+data class GlanceSnapshot(
+    val configured: Boolean = false,
+    val totalItems: Long = 0,
+    val activeLoans: Long = 0,
+    val totalValueCents: Long = 0,
+    val overdueCount: Int = 0,
+    val nextDueTitle: String = "",
+    val nextDueDate: String = "",
+    val nextDueBorrower: String = "",
+    val updatedAtMillis: Long = 0,
+) {
+    /** Short complication text, e.g. "3 out · 1 overdue" / "Nothing out". */
+    fun complicationShortText(): String = when {
+        !configured -> "Set up"
+        activeLoans == 0L -> "Nothing out"
+        overdueCount > 0 -> "$activeLoans out · $overdueCount overdue"
+        else -> "$activeLoans out"
+    }
+
+    fun complicationLongText(today: LocalDate): String = when {
+        !configured -> "Agentic: open the app to set up your server"
+        activeLoans == 0L -> "Agentic: $totalItems items, nothing on loan"
+        nextDueTitle.isNotBlank() -> {
+            val due = parseDueDate(nextDueDate)
+            val whenText = when {
+                due == null -> ""
+                due.isBefore(today) -> " (overdue)"
+                due == today -> " (due today)"
+                else -> " (due $nextDueDate)"
+            }
+            "Agentic: $activeLoans on loan, next \"$nextDueTitle\"$whenText"
+        }
+        else -> "Agentic: $activeLoans on loan"
+    }
+}
+
+fun snapshotFrom(
+    stats: StatsDto,
+    loans: List<LoanDto>,
+    today: LocalDate,
+    nowMillis: Long,
+): GlanceSnapshot {
+    val sorted = sortLoansForGlance(loans)
+    val nextDue = sorted.firstOrNull { parseDueDate(it.dueAt) != null }
+    return GlanceSnapshot(
+        configured = true,
+        totalItems = stats.totalItems,
+        // Prefer the server's count; the loan list may be capped.
+        activeLoans = maxOf(stats.activeLoans, sorted.size.toLong()),
+        totalValueCents = stats.totalValueCents,
+        overdueCount = sorted.count { isOverdue(it, today) },
+        nextDueTitle = nextDue?.itemTitle ?: "",
+        nextDueDate = nextDue?.dueAt?.take(10) ?: "",
+        nextDueBorrower = nextDue?.borrower ?: "",
+        updatedAtMillis = nowMillis,
+    )
+}
+
+/** Cents -> locale currency (the API contract carries no currency). */
+fun formatMoney(cents: Long): String =
+    NumberFormat.getCurrencyInstance().format(cents / 100.0)
+
+/** "★ 4" style rating, or "" when unrated. */
+fun ratingLabel(rating: Int?): String =
+    if (rating == null || rating <= 0) "" else "★ $rating"

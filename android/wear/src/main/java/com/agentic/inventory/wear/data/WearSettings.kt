@@ -1,0 +1,238 @@
+package com.agentic.inventory.wear.data
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.agentic.inventory.wear.GlanceSnapshot
+import java.security.InvalidKeyException
+import java.security.KeyStore
+import java.security.UnrecoverableKeyException
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+
+private val Context.wearDataStore by preferencesDataStore(
+    name = "wear_settings",
+    // A corrupted settings file must not crash-loop the app: start
+    // clean (the user re-pairs) instead of throwing on every read.
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
+
+data class WearSettings(
+    val baseUrl: String = "",
+    val token: String = "",
+) {
+    val isConfigured: Boolean
+        get() = normaliseWearBaseUrl(baseUrl) != null && token.isNotBlank()
+}
+
+/**
+ * AES-256-GCM token encryption with a Keystore key, mirroring the
+ * phone app (SettingsRepository.TokenCrypto): DataStore holds only
+ * Base64(iv || ciphertext). Pure cipher helpers are split out so
+ * the round-trip is unit-testable on the JVM.
+ */
+object WearTokenCrypto {
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val IV_BYTES = 12
+    private const val TAG_BITS = 128
+
+    fun encrypt(key: SecretKey, plaintext: String): ByteArray {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        return cipher.iv + cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+    }
+
+    fun decrypt(key: SecretKey, payload: ByteArray): String {
+        require(payload.size > IV_BYTES) { "ciphertext too short" }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(
+            Cipher.DECRYPT_MODE, key,
+            GCMParameterSpec(TAG_BITS, payload.copyOfRange(0, IV_BYTES)),
+        )
+        return String(
+            cipher.doFinal(payload.copyOfRange(IV_BYTES, payload.size)),
+            Charsets.UTF_8,
+        )
+    }
+}
+
+private object WearKeystoreKey {
+    private const val ALIAS = "agentic_wear_token_key"
+
+    @Synchronized
+    fun get(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (keyStore.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let {
+            return it.secretKey
+        }
+        val generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore",
+        )
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return generator.generateKey()
+    }
+
+    @Synchronized
+    fun delete() {
+        runCatching {
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                .deleteEntry(ALIAS)
+        }
+    }
+}
+
+/**
+ * Server address + token on the watch. Written either by manual
+ * entry in the watch UI or by the Data Layer listener when the
+ * phone sends its saved settings (explicit button there). If the
+ * Keystore key is lost the token decrypts to empty and the app
+ * returns to setup instead of failing every request with 401.
+ */
+class WearSettingsStore(private val context: Context) {
+
+    private object Keys {
+        val BASE_URL = stringPreferencesKey("server_base_url")
+        val TOKEN_ENCRYPTED = stringPreferencesKey("server_token_encrypted")
+    }
+
+    private fun decryptToken(stored: String?): String {
+        if (stored.isNullOrEmpty()) return ""
+        return runCatching {
+            WearTokenCrypto.decrypt(
+                WearKeystoreKey.get(), Base64.decode(stored, Base64.NO_WRAP),
+            )
+        }.getOrDefault("")
+    }
+
+    private fun encryptToken(token: String): String {
+        // Only a permanently invalidated key is dropped and
+        // replaced (its token was already unreadable); a transient
+        // Keystore failure propagates so the old credential survives.
+        val payload = try {
+            WearTokenCrypto.encrypt(WearKeystoreKey.get(), token)
+        } catch (e: Exception) {
+            if (!isPermanentlyInvalidated(e)) throw e
+            WearKeystoreKey.delete()
+            WearTokenCrypto.encrypt(WearKeystoreKey.get(), token)
+        }
+        return Base64.encodeToString(payload, Base64.NO_WRAP)
+    }
+
+    private fun isPermanentlyInvalidated(e: Throwable): Boolean {
+        var cause: Throwable? = e
+        while (cause != null) {
+            if (cause is KeyPermanentlyInvalidatedException ||
+                cause is UnrecoverableKeyException ||
+                cause is InvalidKeyException
+            ) {
+                return true
+            }
+            cause = cause.cause
+        }
+        return false
+    }
+
+    val settings: Flow<WearSettings> = context.wearDataStore.data.map { prefs ->
+        WearSettings(
+            baseUrl = prefs[Keys.BASE_URL] ?: "",
+            token = decryptToken(prefs[Keys.TOKEN_ENCRYPTED]),
+        )
+    }.distinctUntilChanged()
+
+    suspend fun current(): WearSettings = settings.first()
+
+    suspend fun save(baseUrl: String, token: String) {
+        val trimmedToken = token.trim()
+        context.wearDataStore.edit { prefs ->
+            prefs[Keys.BASE_URL] = baseUrl.trim()
+            if (trimmedToken.isEmpty()) {
+                prefs.remove(Keys.TOKEN_ENCRYPTED)
+            } else {
+                prefs[Keys.TOKEN_ENCRYPTED] = encryptToken(trimmedToken)
+            }
+        }
+    }
+
+    suspend fun clear() {
+        context.wearDataStore.edit { it.clear() }
+        SnapshotStore.clear(context)
+    }
+}
+
+/**
+ * Last-known glance numbers in SharedPreferences: the tile and
+ * complication services read synchronously (no network, no
+ * DataStore suspension) and show how stale the data is via
+ * [GlanceSnapshot.updatedAtMillis]. Written after every successful
+ * fetch in the app and by the reminder worker. Contains counts and
+ * the next-due title/borrower only — never the token.
+ */
+object SnapshotStore {
+    private const val PREFS = "glance_snapshot"
+
+    fun save(context: Context, snapshot: GlanceSnapshot) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("configured", snapshot.configured)
+            .putLong("total_items", snapshot.totalItems)
+            .putLong("active_loans", snapshot.activeLoans)
+            .putLong("total_value_cents", snapshot.totalValueCents)
+            .putInt("overdue_count", snapshot.overdueCount)
+            .putString("next_due_title", snapshot.nextDueTitle)
+            .putString("next_due_date", snapshot.nextDueDate)
+            .putString("next_due_borrower", snapshot.nextDueBorrower)
+            .putLong("updated_at", snapshot.updatedAtMillis)
+            .apply()
+    }
+
+    fun load(context: Context): GlanceSnapshot {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return GlanceSnapshot(
+            configured = prefs.getBoolean("configured", false),
+            totalItems = prefs.getLong("total_items", 0),
+            activeLoans = prefs.getLong("active_loans", 0),
+            totalValueCents = prefs.getLong("total_value_cents", 0),
+            overdueCount = prefs.getInt("overdue_count", 0),
+            nextDueTitle = prefs.getString("next_due_title", "") ?: "",
+            nextDueDate = prefs.getString("next_due_date", "") ?: "",
+            nextDueBorrower = prefs.getString("next_due_borrower", "") ?: "",
+            updatedAtMillis = prefs.getLong("updated_at", 0),
+        )
+    }
+
+    fun clear(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().clear().apply()
+    }
+
+    /** Last reminder signature notified (see WearLogic.reminderSignature). */
+    fun lastReminderSignature(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("last_reminder", "") ?: ""
+
+    fun saveReminderSignature(context: Context, signature: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("last_reminder", signature).apply()
+    }
+}

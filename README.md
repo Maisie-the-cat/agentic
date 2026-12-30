@@ -22,7 +22,13 @@ your data stays on hardware you own, and can be exported at any time.
   authentication, structured logging, graceful shutdown.
 - **`android/`** — Kotlin / Jetpack Compose / Material 3 client. Calm warm
   palette, large readable type, cover-art grid, dark mode, barcode scanning,
-  offline cache (Room) with sync.
+  offline cache (Room) with sync. Includes **`android/wear/`**, a Wear OS 3+
+  companion (Compose for Wear OS): browse/search, item detail, loans and
+  stats at a glance, a Tile, a watch-face complication and loan-due
+  reminders. It shares the phone's applicationId/signing key so the phone
+  can send its saved server settings to the watch over the Data Layer
+  (Settings → Send to watch, explicit tap only); manual server/token entry
+  on the watch also works standalone. See [`android/wear/README.md`](android/wear/README.md).
 - **`macos/`** — native SwiftUI client for Apple silicon Macs (macOS 14+):
   dashboard with charts, browse/search, item detail/photos, add/edit/delete,
   categories/locations, loans, settings with dark mode, token in the
@@ -72,6 +78,9 @@ your data stays on hardware you own, and can be exported at any time.
   surfaced via `GET /api/v1/backup-status`.
 - Android: barcode scanning (CameraX + ML Kit) to add or find items,
   offline browsing from cache, JSON/CSV export sharing.
+- Wear OS companion: read-only browse/search, item detail, loans with
+  due/overdue labels, stats glance, Tile + complication, and loan-due
+  reminder notifications (12-hourly check, once per day per set).
 - macOS app: native SwiftUI (Apple silicon), dashboard/stats charts,
   browse/search/filter, item CRUD with photos, categories/locations,
   loans, admin JSON/CSV export, household-aware (member/read-only
@@ -148,7 +157,8 @@ Open `android/` in Android Studio and run, or build with JDK 17 + Android SDK:
 
 ```sh
 cd android
-./gradlew assembleDebug
+./gradlew assembleDebug          # phone (:app) and watch (:wear) debug APKs
+./gradlew :wear:assembleDebug    # watch only
 ```
 
 On first launch the app searches your local network for the server
@@ -436,6 +446,12 @@ CI last reported, not this section)
   signing secrets are configured — but a green build (signed or
   not) proves only that the APK builds, not that it runs or that
   the signed artifact installs and upgrades cleanly on a phone.
+- **Wear OS companion on a watch.** The `android/wear` module is
+  compile/unit-test/lint-verified only; nothing has run on watch
+  hardware or a Wear OS emulator yet. Round-screen layout, watch
+  keyboard entry, Data Layer settings delivery from a paired phone,
+  Tile/complication rendering and reminder notifications are all
+  unproven until tried on a real watch.
 - **Homebrew formula on a Mac.** Written to Homebrew conventions but
   unproven on real hardware. CI now has a macOS job that installs the
   formula `--HEAD` and smoke-tests `brew services`; until that job has
@@ -463,7 +479,7 @@ CI last reported, not this section)
   documented reverse-proxy recipe for use beyond a trusted LAN;
   audit log of changes; item history/undo; barcode lookup
   for non-book media; label printing (QR codes for shelves/boxes);
-  Android home-screen widget and Wear OS companion; Letterboxd
+  Android home-screen widget; Letterboxd
   importer; Prometheus metrics endpoint
   alongside /health.
 

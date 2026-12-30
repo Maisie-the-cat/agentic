@@ -68,6 +68,9 @@ import android.net.Uri
 import com.agentic.inventory.data.importers.ImportParsers
 import com.agentic.inventory.data.repository.ImporterSettings
 import com.agentic.inventory.viewmodels.SettingsViewModel
+import com.agentic.inventory.data.wear.WearSettingsSender
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -284,6 +287,48 @@ fun SettingsScreen(
             if (message != null) {
                 Spacer(Modifier.height(Spacing.md))
                 Text(message!!, style = MaterialTheme.typography.bodyLarge)
+            }
+
+            SectionTitle("Wear OS watch")
+            Text(
+                "Send this phone's saved server address and token to " +
+                    "the Agentic watch app over the Wearable Data Layer. " +
+                    "This only happens when you tap the button — " +
+                    "settings are never synced automatically, because " +
+                    "the token is included. The watch stores it " +
+                    "Keystore-encrypted; you can also type the server " +
+                    "and token on the watch itself instead. Save & " +
+                    "sync first if you have just changed them.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(Spacing.md))
+            var wearMessage by remember { mutableStateOf<String?>(null) }
+            var wearBusy by remember { mutableStateOf(false) }
+            val wearScope = rememberCoroutineScope()
+            OutlinedButton(
+                onClick = {
+                    wearBusy = true
+                    wearMessage = null
+                    wearScope.launch {
+                        wearMessage = when (
+                            val result = WearSettingsSender.send(context, settings)
+                        ) {
+                            is WearSettingsSender.Result.Sent ->
+                                "Sent to ${result.watchCount} watch" +
+                                    if (result.watchCount == 1) "." else "es."
+                            is WearSettingsSender.Result.Failed -> result.message
+                        }
+                        wearBusy = false
+                    }
+                },
+                enabled = !wearBusy && settings.isConfigured,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+            ) { Text(if (wearBusy) "Sending…" else "Send to watch") }
+            if (wearMessage != null) {
+                Spacer(Modifier.height(Spacing.md))
+                Text(wearMessage!!, style = MaterialTheme.typography.bodyLarge)
             }
 
             SectionTitle("Appearance")
