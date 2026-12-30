@@ -119,6 +119,12 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
 
+    // Wearable Data Layer: send saved server settings to the Wear OS
+    // companion (android/wear) when the user taps "Send to watch" in
+    // Settings. Same applicationId + signing key on both apps is
+    // what makes Data Layer delivery work.
+    implementation(libs.play.services.wearable)
+
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
 }

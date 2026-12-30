@@ -335,12 +335,15 @@ jobs:
       - uses: ./.github/actions/setup-android
       # One Gradle invocation for everything unsigned: unit tests,
       # lint (lintDebug fails the build on lint errors — intentional),
-      # debug APK, and instrumented-test compilation. There is no
+      # debug APKs, and instrumented-test compilation. Unqualified
+      # task names run for both modules (:app phone and :wear
+      # Wear OS companion, which shares the phone's applicationId
+      # and signing key for Data Layer settings delivery). There is no
       # androidTest source set yet, so the last only proves the
       # androidTest compile classpath resolves; it starts compiling
       # real tests the moment any are added. Nothing runs on an
       # emulator. No signing secrets are in this step's environment.
-      - name: Unit tests, lint, debug APK, instrumented-test compile
+      - name: Unit tests, lint, debug APKs (phone + wear), instrumented-test compile
         run: |
           set -o pipefail
           ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug \
@@ -350,7 +353,7 @@ jobs:
       # on pull_request, where the code being built is unreviewed.
       # PRs get the unsigned R8 build in the next step instead, which
       # proves shrinking/obfuscation without touching the keystore.
-      - name: Assemble release APK (signed, trusted events only)
+      - name: Assemble release APKs (signed, trusted events only)
         id: release-signed
         if: github.event_name != 'pull_request'
         env:
@@ -364,32 +367,42 @@ jobs:
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
             trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
           else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; release APK will be unsigned and will not be uploaded"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; release APKs will be unsigned and will not be uploaded"
           fi
           ./gradlew --no-daemon assembleRelease
           APK="$(find app/build/outputs/apk/release -name '*.apk' | head -1)"
+          WEAR_APK="$(find wear/build/outputs/apk/release -name '*.apk' | head -1)"
           test -n "$APK"
+          test -n "$WEAR_APK"
           echo "release APK: $APK"
+          echo "wear release APK: $WEAR_APK"
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)"
+            # Same keystore signs both: the Data Layer only delivers
+            # phone -> watch settings between same-package, same-key apps.
             "$APKSIGNER" verify --verbose --print-certs "$APK"
+            "$APKSIGNER" verify --verbose --print-certs "$WEAR_APK"
             echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "apk=$GITHUB_WORKSPACE/android/$APK" >> "$GITHUB_OUTPUT"
+            echo "wear_apk=$GITHUB_WORKSPACE/android/$WEAR_APK" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Assemble release APK (unsigned, pull requests)
+      - name: Assemble release APKs (unsigned, pull requests)
         if: github.event_name == 'pull_request'
         run: ./gradlew --no-daemon assembleRelease
-      # The signed APK is the deliverable of a main/tag build: keep it
-      # as a workflow artifact instead of building it and throwing it
-      # away. (Artifacts expire; this is not a release channel.)
-      - name: Upload signed release APK
+      # The signed APKs are the deliverable of a main/tag build: keep
+      # them as a workflow artifact instead of building them and
+      # throwing them away. (Artifacts expire; this is not a release
+      # channel.)
+      - name: Upload signed release APKs (phone + wear)
         if: steps.release-signed.outputs.signed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agentic-signed-apk-${{ github.sha }}
-          path: ${{ steps.release-signed.outputs.apk }}
+          path: |
+            ${{ steps.release-signed.outputs.apk }}
+            ${{ steps.release-signed.outputs.wear_apk }}
           if-no-files-found: error
           retention-days: 30
       # Surface failures as annotations. Test/lint output is
@@ -407,7 +420,7 @@ jobs:
             s="${s//$'\n'/%0A}"
             printf '%s' "$s"
           }
-          find app/build \( -name 'TEST-*.xml' -o -name 'lint-results-debug.txt' \) -print0 2>/dev/null \
+          find app/build wear/build \( -name 'TEST-*.xml' -o -name 'lint-results-debug.txt' \) -print0 2>/dev/null \
             | head -z -n 20 \
             | while IFS= read -r -d '' f; do
                 echo "::group::$(esc "$f")"
@@ -428,5 +441,8 @@ jobs:
             android/app/build/reports/
             android/app/build/test-results/
             android/app/build/outputs/androidTest-results/
+            android/wear/build/reports/
+            android/wear/build/test-results/
+            android/wear/build/outputs/androidTest-results/
           if-no-files-found: ignore
           retention-days: 7

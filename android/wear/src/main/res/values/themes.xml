@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose for Wear OS provides the real (dark) theme; this
+         only styles the launch window so it does not flash white
+         on a watch face. -->
+    <style name="Theme.AgenticWear" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">#10181A</item>
+    </style>
+</resources>

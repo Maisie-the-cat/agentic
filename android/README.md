@@ -4,6 +4,16 @@ A calm, shelf-like Android app for cataloguing things you own — books, DVDs,
 games — against your own self-hosted inventory server. Kotlin + Jetpack
 Compose + Material 3, minSdk 26, targetSdk 35.
 
+## Wear OS companion
+
+`wear/` is a separate Wear OS 3+ module (same applicationId and signing
+key as this app, for Data Layer delivery): read-only browse/search, item
+detail, loans, stats, a Tile, a complication and loan-due reminders.
+Settings → **Send to watch** below hands the saved server address and
+token to the watch when tapped (never automatically); manual entry on
+the watch also works. Full detail and the unverified-on-hardware list:
+[`wear/README.md`](wear/README.md).
+
 ## What it does
 
 - **Pairing / setup** — enter your server address (e.g.

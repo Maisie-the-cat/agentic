@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "AgenticInventory"
-include(":app")
+include(":app", ":wear")

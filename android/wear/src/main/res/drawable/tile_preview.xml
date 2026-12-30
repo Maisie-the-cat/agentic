@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tile picker preview: shelf mark on the app's deep teal. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="200dp" android:height="200dp"
+    android:viewportWidth="200" android:viewportHeight="200">
+    <path android:fillColor="#175E63" android:pathData="M0,0h200v200h-200z" />
+    <path android:fillColor="#F7F2E9" android:pathData="M52,44h22v96h-22z" />
+    <path android:fillColor="#7FA88F" android:pathData="M82,44h22v96h-22z" />
+    <path android:fillColor="#C98F4E" android:pathData="M112,44h22v96h-22z" />
+    <path android:fillColor="#F7F2E9" android:pathData="M40,148h120v10h-120z" />
+</vector>

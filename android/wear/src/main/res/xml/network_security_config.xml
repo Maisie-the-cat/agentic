@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Same policy as the phone app: the self-hosted LAN server is
+  usually plain HTTP at a user-typed address that cannot be pinned
+  in XML, so the platform config permits cleartext in general and
+  the scoping is enforced in code (WearApi): requests only ever go
+  to the configured origin, redirects are never followed (so the
+  Bearer token cannot be forwarded), and response bodies are
+  size-capped. Prefer https:// (reverse proxy / VPN / Tailscale)
+  beyond a trusted LAN — the token travels in cleartext to an
+  http:// server, and a watch may roam onto other networks.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
