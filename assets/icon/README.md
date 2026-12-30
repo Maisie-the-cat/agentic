@@ -20,8 +20,8 @@ Requires Pillow. The generator writes:
   `android:icon`/`android:roundIcon` at them.
 - **Wear OS** — `android/wear/src/main/res/`: the same adaptive +
   legacy set with the artwork kept inside the circular safe zone.
-  There is no Wear module in the build yet; when one is added it
-  should use these resources (`@mipmap/ic_launcher`) as-is.
+  The Wear module (`android/wear/`) uses these resources
+  (`@mipmap/ic_launcher`) in its manifest.
 - **macOS** — `macos/Support/AppIcon.icns` and the
   `AppIcon.iconset/` PNGs it was built from (16–1024 px, rounded
   macOS shape on transparency). `macos/build-app.sh` copies the

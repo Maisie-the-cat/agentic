@@ -110,8 +110,9 @@ your data stays on hardware you own, and can be exported at any time.
 > see [Status and honesty](#status-and-honesty). The Go code itself is
 > tested; the packaging is the unproven part.
 
-The formula is **HEAD-only** for now (no tagged release, so no
-`url`/`sha256` yet — there is no placeholder checksum to trip over).
+The formula is **HEAD-only** for now (a v0.1.0 release exists, but
+the formula has no stable `url`/`sha256` stanza yet, so there is no
+placeholder checksum to trip over).
 This repository is not named `homebrew-*`, so the short
 `brew tap Maisie-the-cat/agentic` form cannot work (it would look for a
 `homebrew-agentic` repo). Use the two-argument tap form with the explicit
@@ -401,8 +402,10 @@ release/R8 build (`assembleRelease`); a macOS app job that runs
 ad-hoc signing `Agentic.app`); and a macOS job that runs the
 server tests on macOS, taps the checkout, `brew install --HEAD`s the
 formula, runs `brew test` and smoke-tests `brew services`. On pull
-requests only the jobs whose inputs changed run, and the release
-build is **unsigned**: the signing keystore secrets are only exposed
+requests only the jobs whose inputs changed run (server changes run
+every client job too, since they are API-contract changes; docs-only
+changes run a Markdown link check), and the release build is
+**unsigned**: the signing keystore secrets are only exposed
 on pushes to `main`, version tags and manual runs, never to
 unreviewed PR code. On those trusted events the release APK is
 signed (when the secrets are configured), verified with `apksigner`
@@ -422,15 +425,23 @@ Pending dependency upgrades (AGP/Kotlin/Gradle/OkHttp and friends)
 are tracked in [`docs/DEPENDENCY-UPGRADES.md`](docs/DEPENDENCY-UPGRADES.md).
 
 **Releases** (`.github/workflows/release.yml`): pushing a version
-tag `vMAJOR.MINOR.PATCH` (optional `-prerelease` suffix) runs the
-server and Android tests, builds the **signed** APK (failing if the
-signing secrets are absent — a release is never silently unsigned;
-`versionName`/`versionCode` come from the tag), cross-compiles
-server tarballs for macOS/Linux/Windows (amd64+arm64 where
-applicable, version stamped via `-ldflags`), writes `SHA256SUMS`,
-and creates or updates the GitHub Release for the tag. Re-running
-the workflow for an existing tag (manual dispatch) refreshes the
-assets.
+tag `vMAJOR.MINOR.PATCH` (optional `-prerelease` suffix) first waits
+for the required CI/CodeQL/Sonar checks on that exact commit to pass
+(macOS jobs excluded — cancelled runners; see below), then runs the
+same server/Android/Linux/Mac test bars as CI, builds the **signed**
+phone+Wear APKs (failing if the signing secrets are absent — a
+release is never silently unsigned; `versionName`/`versionCode` come
+from the tag, with a prerelease's code below its final's),
+cross-compiles server tarballs for macOS/Linux/Windows (amd64+arm64
+where applicable, version stamped via `-ldflags`), packages the
+Linux arm64 `.deb` and the macOS `Agentic.app` zip (ad-hoc signed,
+not notarised), writes `SHA256SUMS`, and creates or updates the
+GitHub Release for the tag. Only the highest stable tag is marked
+`--latest`, so re-running an old tag cannot move that pointer
+backwards; releases are serialised across tags. Re-running the
+workflow for an existing tag (manual dispatch) refreshes the assets.
+The first tagged release, v0.1.0, predates this pipeline and contains
+only the phone APK, server tarballs and checksums.
 
 ## Status and honesty
 
@@ -449,8 +460,8 @@ CI last reported, not this section)
   that task still needs CI confirmation.
 
 **Not yet verified — do not assume these work until tested**
-- **Android on a device.** Nothing has run on a physical phone or
-  emulator: visual layout, camera scanning, photo gallery, Keystore
+- **Android on a device.** The phone client has been run on
+  Samuel's device (2026-12-30); what remains unproven is visual layout, camera scanning, photo gallery, Keystore
   behaviour on real hardware, live ISBN lookup, and mDNS discovery
   against a real LAN/server are all unproven.
   `assembleRelease` (R8) is built in CI — unsigned on PRs, signed
@@ -469,19 +480,18 @@ CI last reported, not this section)
   formula `--HEAD` and smoke-tests `brew services`; until that job has
   run green, treat the formula as untested. It is HEAD-only until a
   release is tagged with a real sha256.
-- **CI on GitHub.** The workflows were expanded on 2026-12-28
-  (staticcheck, govulncheck, CodeQL, Dependabot, macOS/brew job,
-  Android release/R8 + instrumented-test compile); their first green
-  runs are still to be confirmed, and GitHub macOS runners have been
-  cancelled for this account before.
+- **CI on GitHub.** CI, CodeQL and SonarCloud run green on `main`
+  (2026-12-30); the recurring gap is GitHub macOS runners being
+  cancelled before assignment for this account, which leaves the
+  macOS jobs unverified on those runs rather than failed.
 - Offline *writes* on Android are not queued — browsing works offline from
   cache, changes need a connection. Deliberate and documented, not faked.
 
 ## Roadmap
 
-- Confirm CI green (especially the Android unit-test task, the new
-  macOS/brew job and CodeQL); device screenshots and on-device testing.
-- Verify brew formula on macOS; tagged release with real sha256.
+- Device screenshots and on-device testing (server sync, Mac, Pi,
+  watch); verify the brew formula on a real Mac and give it a stable
+  `url`/`sha256` stanza.
 - Offline write queue.
 - Opt-in local crash reporting is built (Android queue + scrubbing,
   server `/api/v1/crash-reports`, reports section in the app;

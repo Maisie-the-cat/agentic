@@ -111,11 +111,11 @@ the watch also works. Full detail and the unverified-on-hardware list:
   design — see below). CI now also builds `assembleRelease` (R8,
   unsigned — no signing config) and compiles the instrumented-test
   source set (`compileDebugAndroidTestKotlin`; there are no
-  `androidTest` sources yet, so nothing runs on an emulator). Until
-  those CI jobs have run green, the release build is still unverified,
-  and even then CI proves only that it builds, not that it runs. No screen has been run on a physical phone or emulator
-  yet, so visual layout, camera scanning, the photo pager and Keystore
-  behaviour on real hardware remain unverified until Samuel tries it.
+  `androidTest` sources yet, so nothing runs on an emulator). Those
+  CI jobs run green, but CI proves only that it builds, not that it
+  runs. Samuel has run the phone client on his device (2026-12-30);
+  camera scanning, the photo pager, Keystore behaviour and live
+  server sync on real hardware remain unverified.
 - **Writes need a connection.** Offline write queueing is a roadmap item and
   is *not* faked: add/edit/delete/lend/return/photo-upload fail with a clear
   message when the server is unreachable.

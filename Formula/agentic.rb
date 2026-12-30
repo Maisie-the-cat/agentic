@@ -1,17 +1,16 @@
 # Homebrew formula for the agentic inventory server.
 #
-# Status: UNVERIFIED on macOS (no Mac/Homebrew was available when this was
-# written). CI now has a macOS job (.github/workflows/ci.yml) that taps
-# the checkout, installs --HEAD, runs `brew test` and smoke-tests
-# `brew services`, but until that job has actually run green this file
-# is still unproven. Treat the first real install as a test and fix
-# whatever breaks.
+# Status: UNVERIFIED on a real Mac. The CI macOS job
+# (.github/workflows/ci.yml) taps the checkout, installs --HEAD, runs
+# `brew test` and smoke-tests `brew services`, and has run green, but
+# macOS runners are also frequently cancelled before assignment for
+# this account. Treat the first real install as a test.
 #
-# This is currently a HEAD-only formula: there is no tagged release yet, so
-# there is deliberately no `url`/`sha256` stanza. (An earlier draft carried
+# This is currently a HEAD-only formula: v0.1.0 is tagged, but there
+# is deliberately no stable `url`/`sha256` stanza yet. (An earlier draft carried
 # a placeholder v0.1.0 URL with an all-zero sha256; that could only fail
 # with a confusing checksum/download error, so it was removed.) When a
-# release is tagged, add e.g.
+# stable stanza is added, use e.g.
 #   url "https://github.com/Maisie-the-cat/agentic/archive/refs/tags/v0.1.0.tar.gz"
 #   sha256 "<real SHA-256 of that archive>"
 # and drop the --HEAD requirement below. Never ship a placeholder sha256.

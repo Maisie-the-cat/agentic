@@ -25,8 +25,10 @@ on:
 permissions:
   contents: read
 
+# One release at a time across ALL tags: two concurrent releases
+# could otherwise race the --latest flag and asset uploads.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -55,15 +57,23 @@ jobs:
           core="${version%%-*}"
           major="${core%%.*}"; rest="${core#*.}"
           minor="${rest%%.*}"; patch="${rest#*.}"
-          # versionCode: major*10000 + minor*100 + patch (each < 100
-          # for sane versions; fail loudly rather than collide).
+          # versionCode: ((major*100 + minor)*100 + patch)*10 + suffix,
+          # suffix 0 for a prerelease and 9 for the final, so
+          # v1.2.3-rc.1 < v1.2.3 and a prerelease can always update
+          # to its final (the old major*10000+minor*100+patch scheme
+          # gave both the same code). Still monotonic against the
+          # v0.1.0 release (old code 100; v0.2.0 final is 2009).
+          # minor/patch < 100 for sane versions; fail loudly rather
+          # than collide.
           if [ "$minor" -ge 100 ] || [ "$patch" -ge 100 ]; then
             echo "::error::minor/patch >= 100 breaks the versionCode scheme"
             exit 1
           fi
-          version_code=$((major * 10000 + minor * 100 + patch))
           prerelease=false
-          case "$version" in *-*) prerelease=true ;; esac
+          suffix=9
+          case "$version" in *-*) prerelease=true; suffix=0 ;; esac
+          version_code=$(((major * 100 + minor) * 100 + patch))
+          version_code=$((version_code * 10 + suffix))
           {
             echo "tag=$tag"
             echo "version=$version"
@@ -72,9 +82,58 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Releasing $tag (versionName $version, versionCode $version_code, prerelease $prerelease)"
 
+  # A tag must not publish signed artifacts for a commit whose CI,
+  # CodeQL or Sonar checks have not passed. Tag pushes trigger CI and
+  # CodeQL for the same SHA; this job waits for the required checks
+  # (macOS jobs excluded: runners for this account are cancelled
+  # before assignment, so requiring them would block every release;
+  # Mac remains unverified by this gate, as documented) and fails
+  # the release if any required check fails or never reports.
+  gate:
+    name: Required checks for tagged commit
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+          persist-credentials: false
+      - name: Wait for CI/CodeQL/Sonar on this SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          echo "gating release on checks for $sha"
+          required='["Android","Server (Go)","Linux app (GTK4, arm64)","Changed paths","CodeQL","Analyze (go)","Analyze (java-kotlin)","SonarCloud Code Analysis"]'
+          for attempt in $(seq 1 100); do
+            runs="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/check-runs?per_page=100" --jq '.check_runs')"
+            # Latest run per required name.
+            verdict="$(printf '%s' "$runs" | jq -r --argjson req "$required" '
+              [.[] | select(.name as $n | $req | index($n))]
+              | group_by(.name) | map(sort_by(.started_at) | last)
+              | if any(.[]; .status == "completed" and .conclusion != "success")
+                then "failed: " + ([.[] | select(.status=="completed" and .conclusion!="success") | .name] | join(", "))
+                elif (length == ($req|length)) and all(.[]; .status=="completed" and .conclusion=="success")
+                then "passed"
+                else "waiting" end')"
+            echo "attempt $attempt: $verdict"
+            case "$verdict" in
+              passed) exit 0 ;;
+              failed:*) echo "::error::required checks $verdict"; exit 1 ;;
+            esac
+            sleep 30
+          done
+          echo "::error::required checks did not all report success within ~50 minutes"
+          exit 1
+
   server:
     name: Server tarballs
-    needs: meta
+    needs: [meta, gate]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -86,9 +145,19 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
-      - name: Test server
+      # Same bar as CI, not a weaker release-only subset.
+      - name: Test server (gofmt, vet, staticcheck, govulncheck, race)
         working-directory: server
-        run: go vet ./... && go test -count=1 ./...
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
+          go vet ./...
+          v="$(awk '$1 == "honnef.co/go/tools" {print $2}' ../.github/go-tools/go.mod)"
+          test -n "$v"; go run "honnef.co/go/tools/cmd/staticcheck@$v" ./...
+          v="$(awk '$1 == "golang.org/x/vuln" {print $2}' ../.github/go-tools/go.mod)"
+          test -n "$v"; go run "golang.org/x/vuln/cmd/govulncheck@$v" ./...
+          go test -race -count=1 ./...
       - name: Cross-compile and package server tarballs
         env:
           TAG: ${{ needs.meta.outputs.tag }}
@@ -132,7 +201,7 @@ jobs:
 
   android:
     name: Signed Android APKs (phone + wear)
-    needs: meta
+    needs: [meta, gate]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -144,8 +213,8 @@ jobs:
           ref: ${{ needs.meta.outputs.tag }}
           persist-credentials: false
       - uses: ./.github/actions/setup-android
-      - name: Unit tests
-        run: ./gradlew --no-daemon testDebugUnitTest
+      - name: Unit tests + lint (same bar as CI)
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug
       - name: Assemble signed release APKs (phone + wear)
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -183,9 +252,88 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  linux:
+    name: Linux app .deb (arm64)
+    needs: [meta, gate]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: linux
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+          persist-credentials: false
+      - name: Toolchain + GTK stack
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-secret-1 xvfb
+      - name: Unit tests + smoke test
+        run: |
+          python3 -m unittest discover -s tests -v
+          xvfb-run -a python3 -m agentic_linux --smoke-test
+      - name: Package .deb with the release version
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          AGENTIC_VERSION="$VERSION" ./packaging/package.sh
+          deb="$(ls dist/*.deb)"
+          test "$(dpkg-deb -f "$deb" Architecture)" = "arm64"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$deb" "$GITHUB_WORKSPACE/dist/agentic-${TAG}-linux-arm64.deb"
+          ls -l "$GITHUB_WORKSPACE/dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-deb
+          path: dist/*.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  macos-app:
+    name: macOS app (arm64, ad-hoc signed)
+    needs: [meta, gate]
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+          persist-credentials: false
+      - name: swift test
+        run: swift test
+      # Ad-hoc signed, not notarised: Gatekeeper will warn on first
+      # open. That is stated in the release notes, not hidden.
+      - name: Build and zip Agentic.app
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          chmod +x build-app.sh
+          ./build-app.sh
+          test -x Agentic.app/Contents/MacOS/AgenticMac
+          lipo -archs Agentic.app/Contents/MacOS/AgenticMac
+          codesign --verify --verbose Agentic.app
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          ditto -c -k --keepParent Agentic.app \
+            "$GITHUB_WORKSPACE/dist/agentic-${TAG}-macos-arm64.zip"
+          ls -l "$GITHUB_WORKSPACE/dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-app
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: GitHub Release
-    needs: [meta, server, android]
+    needs: [meta, server, android, linux, macos-app]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -195,6 +343,7 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.tag }}
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -221,18 +370,37 @@ jobs:
             echo "- **Android**: \`agentic-${TAG}.apk\` (signed release build; sideload it, or update in place over a previous signed build)."
             echo "- **Wear OS**: \`agentic-${TAG}-wear.apk\` (signed with the same key; sideload to a Wear OS 3+ watch, then enter your server on the watch or use Settings -> Send to watch on the phone). Not yet verified on watch hardware."
             echo "- **Server**: \`agentic-${TAG}-<os>-<arch>.tar.gz\` for macOS (darwin), Linux and Windows. Unpack and run \`agentic serve\`; see the README in the tarball."
+            echo "- **Linux client (Raspberry Pi 5 / arm64)**: \`agentic-${TAG}-linux-arm64.deb\` (GTK4/libadwaita; not yet verified on real Pi hardware)."
+            echo "- **macOS client (Apple silicon)**: \`agentic-${TAG}-macos-arm64.zip\` containing Agentic.app. Ad-hoc signed, not notarised, so Gatekeeper will warn on first open; not yet verified on a real Mac."
             echo "- **Checksums**: verify downloads with \`sha256sum -c SHA256SUMS\`."
             echo
             echo "Back up your data directory before upgrading; the server migrates its database on first start."
           } > "$notes"
+          # --latest only for the highest stable version tag: re-running
+          # an old tag (or publishing a prerelease) must not move the
+          # "latest" pointer backwards.
+          git fetch --tags --quiet
+          highest_stable="$(git tag -l 'v*.*.*' | grep -Ev -- '-' | sort -V | tail -1)"
+          echo "highest stable tag: $highest_stable"
+          latest_args=(--latest=false)
+          if [ "$PRERELEASE" != "true" ] && [ "$TAG" = "$highest_stable" ]; then
+            latest_args=(--latest)
+          fi
           if gh release view "$TAG" > /dev/null 2>&1; then
             echo "release $TAG exists; updating assets"
             gh release upload "$TAG" dist/agentic-* dist/SHA256SUMS --clobber
-            gh release edit "$TAG" --notes-file "$notes" \
-              $([ "$PRERELEASE" = "true" ] && echo --prerelease || echo --latest)
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --notes-file "$notes" --prerelease "${latest_args[@]}"
+            else
+              gh release edit "$TAG" --notes-file "$notes" --prerelease=false "${latest_args[@]}"
+            fi
           else
-            gh release create "$TAG" dist/agentic-* dist/SHA256SUMS \
-              --title "agentic ${TAG}" --notes-file "$notes" \
-              $([ "$PRERELEASE" = "true" ] && echo --prerelease || echo --latest)
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release create "$TAG" dist/agentic-* dist/SHA256SUMS \
+                --title "agentic ${TAG}" --notes-file "$notes" --prerelease "${latest_args[@]}"
+            else
+              gh release create "$TAG" dist/agentic-* dist/SHA256SUMS \
+                --title "agentic ${TAG}" --notes-file "$notes" "${latest_args[@]}"
+            fi
           fi
           gh release view "$TAG"

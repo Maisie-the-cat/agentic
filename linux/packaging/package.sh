@@ -8,7 +8,12 @@
 # them — a .deb depending on the distro packages is the native route.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)"
+# Release builds pass AGENTIC_VERSION (from the git tag, without the
+# leading v); local builds fall back to pyproject.toml. Debian
+# versions sort a prerelease before its final only with '~', so
+# 0.2.0-rc.1 becomes 0.2.0~rc.1 in the package metadata/filename.
+VERSION="${AGENTIC_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)}"
+VERSION="$(printf '%s' "$VERSION" | sed 's/-/~/')"
 ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
 case "$ARCH" in aarch64) ARCH=arm64 ;; x86_64) ARCH=amd64 ;; esac
 STAGE="$(mktemp -d)"
