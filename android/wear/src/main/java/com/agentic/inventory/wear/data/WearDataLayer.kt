@@ -16,6 +16,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -56,6 +58,12 @@ object WearDataLayer {
     private const val PREFS = "wear_settings_sync"
     private const val KEY_LAST_APPLIED = "last_applied_sent_at"
 
+    // Freshness/replay check + save + record must be one atomic
+    // sequence: two messages (or a message racing a manual pull)
+    // could otherwise both pass the replay check and apply twice,
+    // the older overwriting the newer.
+    private val applyMutex = Mutex()
+
     @Serializable
     data class SettingsPayload(
         val server: String = "",
@@ -71,7 +79,7 @@ object WearDataLayer {
     private fun recordApplied(context: Context, sentAt: Long) {
         context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putLong(KEY_LAST_APPLIED, sentAt).apply()
+            .edit().putLong(KEY_LAST_APPLIED, sentAt).commit()
     }
 
     /** Fresh + not a replay + actually configured. */
@@ -90,6 +98,12 @@ object WearDataLayer {
      * New sends arrive as messages and need no pull.
      */
     suspend fun fetchFromPhone(context: Context): WearSettings? =
+        fetchPayloadFromPhone(context)
+            ?.let { WearSettings(it.server, it.token) }
+
+    private suspend fun fetchPayloadFromPhone(
+        context: Context,
+    ): SettingsPayload? =
         withContext(Dispatchers.IO) {
             runCatching {
                 val uri = Uri.parse("wear://*$PATH")
@@ -110,7 +124,6 @@ object WearDataLayer {
                 }
                 deleteLegacyDataItems(context)
                 payload?.takeIf { acceptable(context, it) }
-                    ?.let { WearSettings(it.server, it.token) }
             }.getOrNull()
         }
 
@@ -135,25 +148,29 @@ object WearDataLayer {
     suspend fun applyReceived(
         context: Context,
         payload: SettingsPayload,
-    ): Boolean {
-        if (!acceptable(context, payload)) return false
+    ): Boolean = applyMutex.withLock {
+        if (!acceptable(context, payload)) return@withLock false
         WearSettingsStore(context.applicationContext).save(
             payload.server, payload.token,
         )
+        // Record with commit() inside the lock (see recordApplied):
+        // apply()'s async write could be lost to process death and
+        // the same send replayed after restart.
         recordApplied(context, payload.sentAt)
         LoanReminderWorker.schedule(context.applicationContext)
         requestGlanceUpdate(context.applicationContext)
-        return true
+        true
     }
 
-    /** Apply settings pulled via [fetchFromPhone] (already checked). */
-    suspend fun applyReceived(context: Context, settings: WearSettings) {
-        if (!settings.isConfigured) return
-        WearSettingsStore(context.applicationContext).save(
-            settings.baseUrl, settings.token,
-        )
-        LoanReminderWorker.schedule(context.applicationContext)
-        requestGlanceUpdate(context.applicationContext)
+    /**
+     * Pull any legacy DataItem and apply it under the same lock,
+     * recording its sent-at so it cannot be replayed. Prefer this
+     * over fetch+apply, which loses the sent-at between the two
+     * steps. Returns whether settings were applied.
+     */
+    suspend fun fetchAndApplyFromPhone(context: Context): Boolean {
+        val payload = fetchPayloadFromPhone(context) ?: return false
+        return applyReceived(context, payload)
     }
 }
 

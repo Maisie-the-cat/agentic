@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 private val Context.wearDataStore by preferencesDataStore(
     name = "wear_settings",
@@ -32,6 +34,10 @@ data class WearSettings(
     val baseUrl: String = "",
     val token: String = "",
 ) {
+    // Never let the token reach a log/crash report via toString().
+    override fun toString(): String =
+        "WearSettings(baseUrl=$baseUrl, token=<redacted>)"
+
     val isConfigured: Boolean
         get() = normaliseWearBaseUrl(baseUrl) != null && token.isNotBlank()
 
@@ -124,6 +130,14 @@ private object WearKeystoreKey {
  */
 class WearSettingsStore(private val context: Context) {
 
+    companion object {
+        // Serialises save/clear across every store instance (UI,
+        // Data Layer listener, worker): two interleaved saves must
+        // not pair one save's DataStore edit with the other's
+        // snapshot-identity pin.
+        private val writeMutex = Mutex()
+    }
+
     private object Keys {
         val BASE_URL = stringPreferencesKey("server_base_url")
         val TOKEN_ENCRYPTED = stringPreferencesKey("server_token_encrypted")
@@ -172,9 +186,17 @@ class WearSettingsStore(private val context: Context) {
 
     suspend fun current(): WearSettings = settings.first()
 
-    suspend fun save(baseUrl: String, token: String) {
+    suspend fun save(baseUrl: String, token: String) =
+        writeMutex.withLock { saveLocked(baseUrl, token) }
+
+    private suspend fun saveLocked(baseUrl: String, token: String) {
         val trimmedToken = token.trim()
         val newIdentity = WearSettings(baseUrl, trimmedToken).identityHash()
+        // Pin/clear glance data BEFORE the settings edit: a process
+        // death between the two then leaves cleared glance data
+        // under old settings (safe, refetched) instead of the old
+        // server's numbers under the new settings.
+        SnapshotStore.setIdentity(context, newIdentity)
         context.wearDataStore.edit { prefs ->
             prefs[Keys.BASE_URL] = baseUrl.trim()
             if (trimmedToken.isEmpty()) {
@@ -183,17 +205,11 @@ class WearSettingsStore(private val context: Context) {
                 prefs[Keys.TOKEN_ENCRYPTED] = encryptToken(trimmedToken)
             }
         }
-        // A different server/token must not keep showing the
-        // previous server's glance numbers (or reminder signature)
-        // until the next successful fetch: clear them now, pinned
-        // to the new identity so a fetch still in flight for the
-        // old server cannot write them back.
-        SnapshotStore.setIdentity(context, newIdentity)
     }
 
-    suspend fun clear() {
-        context.wearDataStore.edit { it.clear() }
+    suspend fun clear() = writeMutex.withLock {
         SnapshotStore.clear(context)
+        context.wearDataStore.edit { it.clear() }
     }
 }
 
@@ -208,6 +224,12 @@ class WearSettingsStore(private val context: Context) {
 object SnapshotStore {
     private const val PREFS = "glance_snapshot"
 
+    // Check-then-write sequences (identity pin vs in-flight fetch
+    // save, reminder signature) must be atomic across the UI,
+    // worker and glance-service threads; SharedPreferences alone
+    // only makes single calls atomic, and apply() is async.
+    private val lock = Any()
+
     /**
      * Save a fetched snapshot, pinned to [identityHash]: a fetch
      * that started under a previous server and finishes after the
@@ -218,12 +240,19 @@ object SnapshotStore {
         context: Context,
         snapshot: GlanceSnapshot,
         identityHash: String? = null,
+    ): Boolean = synchronized(lock) { saveLocked(context, snapshot, identityHash) }
+
+    private fun saveLocked(
+        context: Context,
+        snapshot: GlanceSnapshot,
+        identityHash: String?,
     ): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val storedIdentity = prefs.getString("identity", null)
-        if (identityHash != null && storedIdentity != null &&
-            storedIdentity != identityHash
-        ) {
+        if (storedIdentity != null && storedIdentity != identityHash) {
+            // Includes identityHash == null (unconfigured fetch)
+            // against a pinned identity, and any fetch against the
+            // explicit unconfigured pin "".
             return false
         }
         // storedIdentity == null: pre-identity install; adopt this
@@ -239,7 +268,7 @@ object SnapshotStore {
             .putString("next_due_date", snapshot.nextDueDate)
             .putString("next_due_borrower", snapshot.nextDueBorrower)
             .putLong("updated_at", snapshot.updatedAtMillis)
-            .apply()
+            .commit()
         return true
     }
 
@@ -248,22 +277,27 @@ object SnapshotStore {
      * change, the previous server's snapshot and reminder
      * signature are cleared immediately.
      */
-    fun setIdentity(context: Context, identityHash: String?) {
+    fun setIdentity(context: Context, identityHash: String?) =
+        synchronized(lock) { setIdentityLocked(context, identityHash) }
+
+    private fun setIdentityLocked(context: Context, identityHash: String?) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         // "" is the explicit unconfigured identity, distinct from
         // a pre-identity install with no key at all.
         val stored = identityHash ?: ""
         if (prefs.getString("identity", null) == stored) return
+        // commit(), not apply(): the pin must survive process
+        // death immediately after a settings change.
         prefs.edit().clear()
             .putString("identity", stored)
-            .apply()
+            .commit()
     }
 
     fun identity(context: Context): String? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("identity", null)
 
-    fun load(context: Context): GlanceSnapshot {
+    fun load(context: Context): GlanceSnapshot = synchronized(lock) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         return GlanceSnapshot(
             configured = prefs.getBoolean("configured", false),
@@ -278,9 +312,29 @@ object SnapshotStore {
         )
     }
 
+    /**
+     * Snapshot only if it belongs to [identityHash]; a mismatch
+     * (settings changed, pin not yet applied after process death)
+     * reads as unconfigured rather than showing the previous
+     * server's numbers.
+     */
+    fun loadFor(context: Context, identityHash: String?): GlanceSnapshot =
+        synchronized(lock) {
+            val stored = context
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString("identity", null)
+            if (stored != null && stored != (identityHash ?: "")) {
+                GlanceSnapshot()
+            } else {
+                load(context)
+            }
+        }
+
     fun clear(context: Context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().clear().putString("identity", "").apply()
+        synchronized(lock) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().clear().putString("identity", "").commit()
+        }
     }
 
     /** Last reminder signature notified (see WearLogic.reminderSignature). */
@@ -289,7 +343,43 @@ object SnapshotStore {
             .getString("last_reminder", "") ?: ""
 
     fun saveReminderSignature(context: Context, signature: String) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("last_reminder", signature).apply()
+        synchronized(lock) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString("last_reminder", signature).commit()
+        }
+    }
+
+    /**
+     * Atomically claim [signature] for [identityHash]: true only
+     * for the first caller, so two worker runs cannot both notify
+     * for the same set, and a signature is never recorded under a
+     * different server's identity.
+     */
+    fun claimReminderSignature(
+        context: Context,
+        signature: String,
+        identityHash: String?,
+    ): Boolean = synchronized(lock) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val stored = prefs.getString("identity", null)
+        if (stored != null && stored != (identityHash ?: "")) {
+            return@synchronized false
+        }
+        if (prefs.getString("last_reminder", "") == signature) {
+            return@synchronized false
+        }
+        prefs.edit().putString("last_reminder", signature).commit()
+        true
+    }
+
+    /** Release a claim whose notification could not be posted. */
+    fun releaseReminderSignature(context: Context, signature: String) {
+        synchronized(lock) {
+            val prefs = context
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (prefs.getString("last_reminder", "") == signature) {
+                prefs.edit().remove("last_reminder").commit()
+            }
+        }
     }
 }
