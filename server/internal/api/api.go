@@ -2308,7 +2308,13 @@ func (s *Server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (items > 0 || children > 0) && !force {
-		writeErr(w, 409, "conflict", fmt.Sprintf("location is used by %d item(s) and %d child location(s); retry with ?force=true to clear it", items, children))
+		// Counts include private items/children of other members;
+		// only the admin may see them (cf. deleteCategory).
+		if principalFrom(r.Context()).Admin {
+			writeErr(w, 409, "conflict", fmt.Sprintf("location is used by %d item(s) and %d child location(s); retry with ?force=true to clear it", items, children))
+		} else {
+			writeErr(w, 409, "conflict", "location is in use; retry with ?force=true to clear it")
+		}
 		return
 	}
 	if force && !principalFrom(r.Context()).Admin && (items > 0 || children > 0) {

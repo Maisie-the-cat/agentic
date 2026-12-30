@@ -4,8 +4,9 @@
 // the settings table: last_backup_at, last_backup_path,
 // last_backup_error, last_restore_test_at, last_restore_test_error.
 // Export records last_export_at. This endpoint turns those into due
-// flags a client can surface as a reminder. The backup path is only
-// shown to the admin; members see the timestamps and due flags.
+// flags a client can surface as a reminder. The backup path and
+// error strings (which can embed filesystem paths) are only shown
+// to the admin; members see the timestamps and due flags.
 package api
 
 import (
@@ -52,11 +53,13 @@ func (s *Server) backupStatus(w http.ResponseWriter, r *http.Request) {
 		"export_reminder_due":     due(lastExport, time.Duration(reminderDays)*24*time.Hour),
 		"backup_interval_hours":   interval.Hours(),
 		"export_reminder_days":    reminderDays,
-		"last_backup_error":       nilIfEmpty(get("last_backup_error")),
-		"last_restore_test_error": nilIfEmpty(get("last_restore_test_error")),
+		"last_backup_error":       nil,
+		"last_restore_test_error": nil,
 	}
 	if principalFrom(ctx).Admin {
 		resp["last_backup_path"] = nilIfEmpty(get("last_backup_path"))
+		resp["last_backup_error"] = nilIfEmpty(get("last_backup_error"))
+		resp["last_restore_test_error"] = nilIfEmpty(get("last_restore_test_error"))
 	}
 	writeJSON(w, 200, resp)
 }
