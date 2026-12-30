@@ -464,6 +464,13 @@ class SettingsViewModel(
 
     fun clearMessage() { _message.value = null }
 
+    fun beginSteamAuth(onUrl: (String) -> Unit) {
+        viewModelScope.launch {
+            val nonce = settingsRepo.beginSteamAuth()
+            onUrl(com.agentic.inventory.data.importers.ImportParsers.steamOpenIdUrl(nonce))
+        }
+    }
+
     fun test(baseUrl: String, token: String, onResult: (Boolean) -> Unit = {}) {
         queue.enqueue {
             when (val r = repo.testConnection(ServerSettings(baseUrl, token))) {

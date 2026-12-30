@@ -59,7 +59,7 @@ class ImportersTest {
             ),
         )
         assertNull(ImportParsers.steamIdFromClaimedId("https://evil.example/id/76561198000000000"))
-        assertTrue(ImportParsers.steamOpenIdUrl().startsWith("https://steamcommunity.com/openid/login?"))
+        assertTrue(ImportParsers.steamOpenIdUrl("a".repeat(64)).startsWith("https://steamcommunity.com/openid/login?"))
     }
 
     @Test

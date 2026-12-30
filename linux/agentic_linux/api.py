@@ -79,9 +79,25 @@ def normalise_server_url(raw):
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never forward Authorization cross-origin or https->http."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        old = urllib.parse.urlsplit(req.full_url)
+        dest = urllib.parse.urlsplit(new.full_url)
+        if old.scheme == "https" and dest.scheme != "https":
+            raise APIError("Refused insecure redirect from HTTPS server.")
+        if (old.scheme, old.netloc) != (dest.scheme, dest.netloc):
+            new.remove_header("Authorization")
+        return new
+
+
 def _default_transport(request, timeout):
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as exc:  # 4xx/5xx still carry a body
         return exc.code, exc.read()

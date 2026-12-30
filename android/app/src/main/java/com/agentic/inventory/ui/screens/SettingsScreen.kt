@@ -65,7 +65,6 @@ import com.agentic.inventory.security.AppLockTimeout
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import android.net.Uri
-import com.agentic.inventory.data.importers.ImportParsers
 import com.agentic.inventory.data.repository.ImporterSettings
 import com.agentic.inventory.viewmodels.SettingsViewModel
 import com.agentic.inventory.data.wear.WearSettingsSender
@@ -585,9 +584,9 @@ private fun ImportSection(viewModel: SettingsViewModel, busy: Boolean) {
     Spacer(Modifier.height(Spacing.sm))
     OutlinedButton(
         onClick = {
-            context.startActivity(
-                Intent(Intent.ACTION_VIEW, Uri.parse(ImportParsers.steamOpenIdUrl()))
-            )
+            viewModel.beginSteamAuth { url ->
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            }
         },
         enabled = !busy,
         shape = RoundedCornerShape(16.dp),

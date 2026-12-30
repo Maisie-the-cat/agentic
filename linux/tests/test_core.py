@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 import urllib.parse
+import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -41,6 +42,22 @@ class URLTests(unittest.TestCase):
                     "http://example.com:8471"):  # public HTTP would leak token
             with self.assertRaises(api.APIError):
                 api.normalise_server_url(bad)
+
+
+class RedirectTests(unittest.TestCase):
+    def test_cross_origin_redirect_strips_authorization(self):
+        req = urllib.request.Request("https://pi.local/api/v1/me",
+                                     headers={"Authorization": "Bearer sekret"})
+        new = api._SafeRedirectHandler().redirect_request(
+            req, None, 302, "Found", {}, "https://evil.example/me")
+        self.assertIsNone(new.get_header("Authorization"))
+
+    def test_https_downgrade_refused(self):
+        req = urllib.request.Request("https://pi.local/api/v1/me",
+                                     headers={"Authorization": "Bearer sekret"})
+        with self.assertRaises(api.APIError):
+            api._SafeRedirectHandler().redirect_request(
+                req, None, 302, "Found", {}, "http://pi.local/me")
 
 
 class ClientTests(unittest.TestCase):

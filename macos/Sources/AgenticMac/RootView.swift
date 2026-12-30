@@ -130,7 +130,7 @@ struct ConnectionView: View {
             VStack(spacing: 4) {
                 Text("Run `agentic token` on the server to get a token, and")
                 Text("`agentic serve --addr 0.0.0.0:8471` to reach it over your LAN.")
-                Text("The token is stored in this Mac's Keychain. Traffic is plain HTTP — use a trusted network only.")
+                Text("The token is stored in this Mac's Keychain. Plain HTTP is allowed only for local/LAN servers; public servers require HTTPS.")
                     .padding(.top, 4)
             }
             .font(.caption)

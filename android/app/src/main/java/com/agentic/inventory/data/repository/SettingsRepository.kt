@@ -15,10 +15,8 @@ import com.agentic.inventory.data.api.ServerSettings
 import com.agentic.inventory.data.api.normaliseBaseUrl
 import com.agentic.inventory.security.AppLockSettings
 import com.agentic.inventory.security.AppLockTimeout
-import java.security.InvalidKeyException
 import java.security.MessageDigest
 import java.security.KeyStore
-import java.security.UnrecoverableKeyException
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -144,6 +142,7 @@ class SettingsRepository(private val context: Context) {
         // server token and never sent to the agentic server.
         val STEAM_API_KEY_ENCRYPTED = stringPreferencesKey("steam_api_key_encrypted")
         val STEAM_ID = stringPreferencesKey("steam_id")
+        val STEAM_AUTH_NONCE = stringPreferencesKey("steam_auth_nonce")
         val DISCOGS_TOKEN_ENCRYPTED = stringPreferencesKey("discogs_token_encrypted")
         val DISCOGS_USERNAME = stringPreferencesKey("discogs_username")
         val TRAKT_CLIENT_ID_ENCRYPTED = stringPreferencesKey("trakt_client_id_encrypted")
@@ -195,10 +194,7 @@ class SettingsRepository(private val context: Context) {
     private fun isPermanentlyInvalidated(e: Throwable): Boolean {
         var cause: Throwable? = e
         while (cause != null) {
-            if (cause is KeyPermanentlyInvalidatedException ||
-                cause is UnrecoverableKeyException ||
-                cause is InvalidKeyException
-            ) {
+            if (cause is KeyPermanentlyInvalidatedException) {
                 return true
             }
             cause = cause.cause
@@ -468,6 +464,29 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.TRAKT_USERNAME] = settings.traktUsername.trim()
         }
         decryptCache = null
+    }
+
+    /** Begin a Steam sign-in: store a one-time nonce (10 min expiry). */
+    suspend fun beginSteamAuth(): String {
+        val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        val nonce = bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        val expiry = System.currentTimeMillis() + 10 * 60 * 1000L
+        context.dataStore.edit { it[Keys.STEAM_AUTH_NONCE] = "$nonce|$expiry" }
+        return nonce
+    }
+
+    /** Consume the pending nonce; true only for the initiated attempt. */
+    suspend fun consumeSteamAuthNonce(state: String?): Boolean {
+        if (state.isNullOrBlank()) return false
+        var ok = false
+        context.dataStore.edit { prefs ->
+            val raw = prefs[Keys.STEAM_AUTH_NONCE]
+            prefs.remove(Keys.STEAM_AUTH_NONCE)
+            val parts = raw?.split("|")
+            ok = parts?.size == 2 && parts[0] == state &&
+                (parts[1].toLongOrNull() ?: 0L) >= System.currentTimeMillis()
+        }
+        return ok
     }
 
     suspend fun saveSteamId(steamId: String) {

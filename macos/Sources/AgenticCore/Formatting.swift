@@ -112,18 +112,46 @@ public enum Money {
 /// `http://your-server.local:8471/` or paste the API base
 /// `http://host:8471/api/v1`; all normalise to the server root.
 public enum ServerURL {
+    public static func isLocalHost(_ rawHost: String) -> Bool {
+        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if host == "localhost" || host.hasSuffix(".local") { return true }
+        let v4 = host.split(separator: ".").compactMap { Int($0) }
+        if v4.count == 4 && host.split(separator: ".").count == 4
+            && v4.allSatisfy({ (0...255).contains($0) }) {
+            return v4[0] == 10 || v4[0] == 127
+                || (v4[0] == 172 && (16...31).contains(v4[1]))
+                || (v4[0] == 192 && v4[1] == 168)
+                || (v4[0] == 169 && v4[1] == 254)
+        }
+        if host.contains(":") {
+            if host == "::1" { return true }
+            if let first = Int(host.split(separator: ":").first ?? "", radix: 16) {
+                return (0xfc00...0xfdff).contains(first) || (0xfe80...0xfebf).contains(first)
+            }
+        }
+        return false
+    }
+
     public static func normalize(_ raw: String) -> URL? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return nil }
         if !text.contains("://") {
-            text = "http://" + text
+            let hostPart = text.split(separator: "/").first.map(String.init) ?? text
+            let host = hostPart.hasPrefix("[")
+                ? String(hostPart.dropFirst().split(separator: "]").first ?? "")
+                : String(hostPart.split(separator: ":").first ?? "")
+            text = (isLocalHost(host) ? "http://" : "https://") + text
         }
         guard var components = URLComponents(string: text),
               let scheme = components.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              let host = components.host, !host.isEmpty
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil,
+              scheme == "https" || isLocalHost(host)
         else { return nil }
         components.scheme = scheme
+        components.user = nil
+        components.password = nil
         // Strip a pasted API base / trailing slashes down to the root,
         // keeping any genuine reverse-proxy path prefix before /api/v1.
         var path = components.path

@@ -198,7 +198,9 @@ object ImportParsers {
     }
 
     /** Steam OpenID sign-in URL; Steam returns to the app deep link. */
-    fun steamOpenIdUrl(returnTo: String = "agentic://steam-auth"): String {
+    fun steamOpenIdUrl(nonce: String): String {
+        require(nonce.matches(Regex("[0-9a-f]{64}"))) { "invalid Steam auth nonce" }
+        val returnTo = "agentic://steam-auth?state=$nonce"
         fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
         // OpenID 2.0 namespace identifiers. These are protocol
         // constants compared as strings, never fetched; the actual
@@ -325,6 +327,10 @@ class ImporterHttp(
     suspend fun verifySteamOpenId(params: Map<String, String>): String? =
         withContext(Dispatchers.IO) {
             if (params["openid.mode"] != "id_res") return@withContext null
+            val state = params["state"] ?: return@withContext null
+            if (params["openid.return_to"] != "agentic://steam-auth?state=$state") {
+                return@withContext null
+            }
             val form = FormBody.Builder().apply {
                 params.forEach { (k, v) ->
                     if (k.startsWith("openid.") && k != "openid.mode") add(k, v)

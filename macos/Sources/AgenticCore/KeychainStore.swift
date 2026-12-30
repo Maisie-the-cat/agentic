@@ -7,10 +7,10 @@ import Security
 /// or a file. Only the (non-secret) server URL is kept in defaults.
 ///
 /// The app is not sandboxed and is ad-hoc signed when built locally
-/// (see build-app.sh). The Keychain item requires user presence
-/// (Touch ID or account password) to read, is readable only while
-/// this Mac is unlocked, and never syncs or backs up to another
-/// machine.
+/// (see build-app.sh). The item is created with user-presence
+/// access control and this-device-only accessibility; enforcement
+/// depends on the signing/entitlements of the build, so this is not
+/// claimed as a Touch ID guarantee for ad-hoc builds. It never syncs.
 public struct KeychainStore {
     public var service: String
     public var account: String

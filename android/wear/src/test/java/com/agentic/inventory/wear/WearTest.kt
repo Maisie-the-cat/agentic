@@ -56,6 +56,9 @@ class WearUrlTest {
     @Test
     fun `plain http is local only and bare public host defaults to https`() {
         assertNull(normaliseWearBaseUrl("http://inventory.example.com:8471"))
+        assertNull(normaliseWearBaseUrl("http://fda.example.com:8471"))
+        assertNull(normaliseWearBaseUrl("http://fe80.example.com:8471"))
+        assertEquals("http://[fd00::1]:8471/api/v1/", normaliseWearBaseUrl("http://[fd00::1]:8471"))
         assertEquals(
             "https://inventory.example.com/api/v1/",
             normaliseWearBaseUrl("inventory.example.com"),

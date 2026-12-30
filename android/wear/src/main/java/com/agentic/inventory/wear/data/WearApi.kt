@@ -105,9 +105,10 @@ fun isWearLocalHost(host: String): Boolean {
     }
     // IPv6 loopback / unique-local / link-local.
     val v6 = h.substringBefore('%')
-    return v6 == "::1" || v6.startsWith("fc") || v6.startsWith("fd") ||
-        v6.startsWith("fe8") || v6.startsWith("fe9") ||
-        v6.startsWith("fea") || v6.startsWith("feb")
+    if (!v6.contains(':')) return false
+    if (v6 == "::1") return true
+    val first = v6.substringBefore(':').toIntOrNull(16) ?: return false
+    return first in 0xfc00..0xfdff || first in 0xfe80..0xfebf
 }
 
 /**
