@@ -32,6 +32,10 @@ if [ -n "${AGENTIC_VERSION:-}" ]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $V" "$APP/Contents/Info.plist"
 fi
 cp Support/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+# Licence notice travels with the bundle (implemented metadata
+# GPL-3.0-only; only-vs-or-later open, see README "Licence").
+[ -f ../LICENSE ] && cp ../LICENSE "$APP/Contents/Resources/LICENSE" || true
+[ -f ../README.md ] && cp ../README.md "$APP/Contents/Resources/README.md" || true
 
 # Verify we really produced the architecture we claim.
 file "$APP/Contents/MacOS/AgenticMac"
