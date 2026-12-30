@@ -419,3 +419,14 @@ func TestCrashReportGetPrunesExpired(t *testing.T) {
 		t.Fatalf("expired report still stored: n=%d err=%v", n, err)
 	}
 }
+
+func TestScrubCrashSteamKey(t *testing.T) {
+	in := "GET https://api.steampowered.com/?key=0123456789abcdef0123456789abcdef&steamid=76561198000000000 monkey=banana"
+	out := scrubCrashText(in)
+	if strings.Contains(out, "0123456789abcdef") || strings.Contains(out, "76561198000000000") {
+		t.Fatalf("steam key/id survived scrubbing: %s", out)
+	}
+	if !strings.Contains(out, "monkey=banana") {
+		t.Fatalf("monkey= over-redacted: %s", out)
+	}
+}

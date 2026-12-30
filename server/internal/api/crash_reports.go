@@ -171,8 +171,8 @@ var (
 	// include camelCase/compound forms (authToken, userPassword,
 	// myDbPassword) and multiword forms ("user password"): a bare
 	// \btoken\b would miss every one of those.
-	crashQuotedSecretRe       = regexp.MustCompile(`(?i)("(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)"\s*:\s*")[^"]*(")`)
-	crashSingleQuotedSecretRe = regexp.MustCompile(`(?i)('(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)'\s*:\s*')[^']*(')`)
+	crashQuotedSecretRe       = regexp.MustCompile(`(?i)("(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|key|steamid|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)"\s*:\s*")[^"]*(")`)
+	crashSingleQuotedSecretRe = regexp.MustCompile(`(?i)('(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|key|steamid|private[_-]?key|session(?:[_-]?id)?|cookie|auth|[a-z][a-z0-9_-]*?(?:token|password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|user password|api key|private key|client secret|access token|refresh token|session id)'\s*:\s*')[^']*(')`)
 	// Password/secret fields, whose unquoted values may be a
 	// multiword passphrase (password: correct horse battery
 	// staple): the value runs over following plain words, stopping
@@ -184,7 +184,7 @@ var (
 	// ?api_key=value&... The value is a single token and stops at
 	// whitespace or a delimiter so surrounding text and later
 	// query parameters survive.
-	crashKVSecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_token|auth_token|token|client_secret|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|api key|private key|access token|refresh token|session id)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+)`)
+	crashKVSecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_token|auth_token|token|client_secret|api[_-]?key|key|steamid|private[_-]?key|session(?:[_-]?id)?|cookie|set-cookie|auth|[a-z][a-z0-9_-]*?(?:token|api[_-]?key|private[_-]?key|session(?:[_-]?id)?|cookie|auth)|auth token|api key|private key|access token|refresh token|session id)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]]+)`)
 	// /home/<user>/..., /Users/<user>/..., C:\Users\<user>\...
 	crashHomePathRe    = regexp.MustCompile(`(?i)(/(?:home|Users)/)[^/\s:'"]+`)
 	crashWinHomePathRe = regexp.MustCompile(`(?i)([a-z]:\\Users\\)[^\\\s:'"]+`)
@@ -192,11 +192,11 @@ var (
 	crashSharedStorageRe = regexp.MustCompile(`(?i)(/storage/emulated/\d+/|/sdcard/)[^\s:'"]*`)
 	crashEmailRe         = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
 	// JWTs and long hex strings (the agentic token is 48 hex
-	// chars; a bare one in a trace is a leaked credential, not
-	// diagnostics). 40+ also catches a git SHA in a message —
+	// chars, a Steam Web API key is 32; a bare one in a trace is a leaked credential, not
+	// diagnostics). 32+ also catches a git SHA/MD5 in a message —
 	// an acceptable loss for a crash report.
 	crashJWTRe     = regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b`)
-	crashLongHexRe = regexp.MustCompile(`\b[0-9a-fA-F]{40,}\b`)
+	crashLongHexRe = regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`)
 )
 
 // scrubPhraseSecrets redacts password/secret fields, whose values
