@@ -57,16 +57,17 @@ public struct KeychainStore {
         guard let access = SecAccessControlCreateWithFlags(
             nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             .userPresence, &accessError) else { return false }
-        let attributes: [String: Any] = [
+        // Replace any existing item so the access control always
+        // applies, including to items saved by older builds.
+        SecItemDelete(query as CFDictionary)
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
             kSecValueData as String: data,
             kSecAttrLabel as String: "agentic API token",
             kSecAttrAccessControl as String: access,
         ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecSuccess { return true }
-        if updateStatus != errSecItemNotFound { return false }
-        var addQuery = query
-        for (key, value) in attributes { addQuery[key] = value }
         return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
         #else
         return false
