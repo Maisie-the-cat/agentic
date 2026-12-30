@@ -65,6 +65,25 @@ func (p principal) visibleItemSQL() (string, []any) {
 		AND (v.owner_id IS NULL OR v.owner_id<>?))`, []any{p.ID}
 }
 
+// Literal visibility predicates with bound parameters only, so
+// callers can embed them in constant SQL text: (?=1 OR NOT EXISTS
+// private-owned-by-someone-else). Args are (adminFlag, principalID).
+const visibleItemPredicate = `(?=1 OR NOT EXISTS (SELECT 1 FROM item_visibility v
+	WHERE v.item_id=items.id AND v.visibility='private'
+	AND (v.owner_id IS NULL OR v.owner_id<>?)))`
+
+const visibleLocationPredicate = `(?=1 OR NOT EXISTS (SELECT 1 FROM location_visibility v
+	WHERE v.location_id=locations.id AND v.visibility='private'
+	AND (v.owner_id IS NULL OR v.owner_id<>?)))`
+
+func (p principal) visibleArgs() []any {
+	admin := 0
+	if p.Admin {
+		admin = 1
+	}
+	return []any{admin, p.ID}
+}
+
 func (p principal) visibleLocationSQL(alias string) (string, []any) {
 	if p.Admin {
 		return "1=1", nil

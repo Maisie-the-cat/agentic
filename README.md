@@ -228,9 +228,12 @@ shared item sitting in someone else's private location shows no
 location. Read-only users cannot write at all. Deleting a user
 never publishes their private data: it becomes admin-only private.
 
-Open `http://<server>:8471/ui` in a browser for the read-only web
-UI (sign in with any token; 12-hour HttpOnly session cookie, same
-visibility rules, no write actions).
+Open the read-only web UI at `/ui` in a browser (sign in with any
+token; 12-hour HttpOnly, Secure, SameSite=Strict session cookie, same
+visibility rules, no write actions). Sign-in requires HTTPS (for
+example behind a TLS-terminating reverse proxy) or localhost:
+plain-HTTP network login is refused so tokens and sessions are never
+sent in cleartext.
 
 ## Data, export and backup
 

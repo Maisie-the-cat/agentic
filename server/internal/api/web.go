@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -242,7 +243,27 @@ func (s *Server) webLoginPage(w http.ResponseWriter, r *http.Request) {
 	s.webRender(w, 200, "login", webPage{Title: "Sign in"})
 }
 
+// webLoginAllowed: session cookies are Secure, so login only works
+// over HTTPS (e.g. TLS-terminating proxy) or on localhost, where
+// browsers treat the origin as trustworthy. Plain-HTTP LAN login is
+// refused rather than sending tokens/sessions in cleartext.
+func webLoginAllowed(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
 func (s *Server) webLogin(w http.ResponseWriter, r *http.Request) {
+	if !webLoginAllowed(r) {
+		s.webRender(w, 403, "login", webPage{Title: "Sign in", Error: "Web UI sign-in requires HTTPS or localhost; plain-HTTP network login is refused."})
+		return
+	}
 	// Login-CSRF guard: browsers that send Sec-Fetch-Site must be
 	// same-origin (or a direct navigation, "none").
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
@@ -298,7 +319,7 @@ func (s *Server) webLogin(w http.ResponseWriter, r *http.Request) {
 		Name: webSessionCookie, Value: session, Path: "/",
 		HttpOnly: true, SameSite: http.SameSiteStrictMode,
 		MaxAge: int(webSessionTTL.Seconds()),
-		Secure: r.TLS != nil,
+		Secure: true,
 	})
 	http.Redirect(w, r, "/ui", http.StatusSeeOther)
 }
@@ -309,7 +330,7 @@ func (s *Server) webLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: webSessionCookie, Value: "", Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, MaxAge: -1,
+		SameSite: http.SameSiteStrictMode, MaxAge: -1, Secure: true,
 	})
 	http.Redirect(w, r, "/ui/login", http.StatusSeeOther)
 }
@@ -417,11 +438,10 @@ func (s *Server) webLoans(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	frag, fragArgs := p.visibleItemSQL()
 	rows, err := s.DB.QueryContext(r.Context(), `SELECT loans.id,loans.item_id,items.title,loans.borrower,
 		loans.loaned_at,loans.due_at,loans.returned_at,loans.notes
-		FROM loans JOIN items ON items.id=loans.item_id WHERE `+frag+`
-		ORDER BY loans.returned_at IS NOT NULL, loans.loaned_at DESC, loans.id DESC LIMIT 500`, fragArgs...)
+		FROM loans JOIN items ON items.id=loans.item_id WHERE `+visibleItemPredicate+`
+		ORDER BY loans.returned_at IS NOT NULL, loans.loaned_at DESC, loans.id DESC LIMIT 500`, p.visibleArgs()...)
 	if err != nil {
 		s.webRender(w, 500, "login", webPage{Title: "Error", Error: "Server error."})
 		return
