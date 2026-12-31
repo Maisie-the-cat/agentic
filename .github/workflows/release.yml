@@ -377,8 +377,14 @@ jobs:
     # succeeded or was cancelled (runner never assigned). A failed
     # Mac build, or cancelling the whole workflow, still blocks
     # publishing.
+    # always(), not !cancelled(): cancelled() is also true when a
+    # needed job was cancelled, which is exactly the Mac-runner
+    # case this job must still run for (v0.2.0 first attempt:
+    # macOS job cancelled, release job skipped, nothing published).
+    # The result checks below still block publishing when any
+    # core job did not succeed, including a whole-workflow cancel.
     if: >-
-      ${{ !cancelled()
+      ${{ always()
       && needs.meta.result == 'success'
       && needs.server.result == 'success'
       && needs.android.result == 'success'
