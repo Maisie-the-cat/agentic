@@ -369,7 +369,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # JDK 17 + SDK platform 35, shared with codeql.yml (no caches).
+      # JDK 17 + SDK platform 37, shared with codeql.yml (no caches).
       - uses: ./.github/actions/setup-android
       # One Gradle invocation for everything unsigned: unit tests,
       # lint (lintDebug fails the build on lint errors — intentional),

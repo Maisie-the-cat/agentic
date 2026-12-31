@@ -17,24 +17,33 @@ is recorded here instead.
 
 | Piece | Pinned | Where |
 |---|---|---|
-| Gradle wrapper | 8.9 (distribution SHA-256 pinned) | `android/gradle/wrapper/gradle-wrapper.properties` |
-| Android Gradle Plugin | 8.7.3 | `android/gradle/libs.versions.toml` |
-| Kotlin / KSP | 2.0.21 / 2.0.21-1.0.28 | `android/gradle/libs.versions.toml` |
+| Gradle wrapper | 9.9.4 (distribution SHA-256 pinned) | `android/gradle/wrapper/gradle-wrapper.properties` |
+| Android Gradle Plugin | 9.4.1 (built-in Kotlin) | `android/gradle/libs.versions.toml` |
+| Kotlin / KSP | 2.4.21 / 2.3.16 | `android/gradle/libs.versions.toml` |
 | Compose BOM | 2024.12.01 | `android/gradle/libs.versions.toml` |
-| compile/target SDK | 35 | `android/app/build.gradle.kts`, CI SDK step |
+| compile/target SDK | 37 / 35 | `android/app/build.gradle.kts`, CI SDK step |
 | OkHttp / Retrofit | 4.12.0 / 2.11.0 | `android/gradle/libs.versions.toml` |
 | JDK | 17 | `.github/actions/setup-android/action.yml` |
 
-Full catalog pins (all in `android/gradle/libs.versions.toml`,
-a December 2024 known-compatible set): core-ktx 1.15.0,
-activity-compose 1.9.3, lifecycle 2.8.7, navigation-compose
-2.8.5, Room 2.6.1, DataStore 1.1.1, biometric 1.1.0 (current
-stable; the 1.2 line was alpha when pinned), appcompat 1.6.1,
-kotlinx-serialization 1.7.3, retrofit serialization converter
-1.0.0, Coil 2.7.0, CameraX 1.4.1, ML Kit barcode 17.3.0,
-coroutines 1.9.0, JUnit 4.13.2; Wear: compose 1.4.0, tiles
-1.4.0, protolayout 1.2.0, complications 1.2.1, WorkManager
-2.10.0, play-services-wearable 18.2.0. Target versions are
+Full catalog pins (all in `android/gradle/libs.versions.toml`):
+core-ktx 1.20.0, activity-compose 1.9.3, lifecycle 2.8.7,
+navigation-compose 2.10.2, Room 2.8.5, DataStore 1.1.1,
+biometric 1.4.0, appcompat 1.8.0, kotlinx-serialization 1.13.0,
+retrofit serialization converter 1.0.0, Coil 2.7.0, CameraX 1.4.1,
+ML Kit barcode 17.3.0, coroutines 1.11.0, JUnit 4.13.2; Wear:
+compose 1.4.0, tiles 1.6.2, protolayout 1.4.2, complications 1.3.0,
+WorkManager 2.12.0, play-services-wearable 20.0.1. The AGP 9 /
+compileSdk 37 move landed with the grouped Dependabot bump because
+core-ktx 1.20 and navigation 2.10 require compileSdk 37 and
+AGP 9.1+, Kotlin 2.5 requires AGP 8.8.2+ and KSP 2.3.16 requires
+AGP 8.12+ — the previous AGP 8.7.3 / SDK 35 stack could not build
+that group at all. Kotlin itself is held at 2.4.21, not the
+group's 2.5.0: CodeQL's java-kotlin extractor supports only
+Kotlin below 2.4.30, and keeping Kotlin CodeQL coverage matters
+more than the newer compiler. Dependabot ignores Kotlin
+>= 2.4.30 until a CodeQL bundle supports it; remove that ignore
+and bump Kotlin in the same PR when it does. Compose BOM, activity/lifecycle, DataStore,
+Coil, CameraX and ML Kit remain on their older pins. Target versions are
 deliberately not listed here: they move, and Dependabot's PRs
 (with a 7-day cooldown, security updates exempt) are the source
 of what is current when each bump is attempted.

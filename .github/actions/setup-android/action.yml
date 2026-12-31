@@ -7,7 +7,7 @@ description: >-
 runs:
   using: composite
   steps:
-    # AGP 8.7.3 (android/gradle/libs.versions.toml) requires JDK 17;
+    # AGP 9.4.1 (android/gradle/libs.versions.toml) requires JDK 17;
     # the app also compiles to JVM 17 bytecode.
     - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
       with:
@@ -22,18 +22,19 @@ runs:
     # The pinned Ubuntu runner ships an Android SDK (ANDROID_HOME) with licences
     # accepted, but the exact platforms/build-tools vary by image, and
     # sdkmanager is NOT on PATH (calling it bare exits 127). Resolve it
-    # from ANDROID_HOME/ANDROID_SDK_ROOT. compileSdk/targetSdk are 35.
+    # from ANDROID_HOME/ANDROID_SDK_ROOT. compileSdk is 37, targetSdk 35.
     # Only invoke sdkmanager when something is actually missing: on
-    # images that already carry platform 35 + build-tools 35.0.0 this
+    # images that already carry platform 37 + build-tools 36.0.0 this
     # step is a directory check, not a download.
-    - name: Ensure Android SDK platform 35
+    - name: Ensure Android SDK platform 37
       shell: bash
       run: |
         SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
         echo "SDK_ROOT=$SDK_ROOT"
-        if [ -d "$SDK_ROOT/platforms/android-35" ] && \
-           [ -d "$SDK_ROOT/build-tools/35.0.0" ]; then
-          echo "platform 35 + build-tools 35.0.0 already installed"
+        if { [ -d "$SDK_ROOT/platforms/android-37.0" ] || \
+             [ -d "$SDK_ROOT/platforms/android-37" ]; } && \
+           [ -d "$SDK_ROOT/build-tools/36.0.0" ]; then
+          echo "platform 37 + build-tools 36.0.0 already installed"
           exit 0
         fi
         SDKMANAGER="$(command -v sdkmanager || true)"
@@ -42,4 +43,4 @@ runs:
         fi
         test -x "$SDKMANAGER"
         yes | "$SDKMANAGER" --licenses > /dev/null || true
-        "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+        "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0"
