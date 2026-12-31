@@ -64,6 +64,21 @@ class CheckDocsTests(unittest.TestCase):
         # outside ci/release.
         self.assertEqual(len(problems), 5, problems)
 
+    def test_release_download_artifact_needs_pattern(self):
+        sha = "a" * 40
+        root = self.make({
+            ".github/workflows/release.yml":
+                "jobs:\n  a:\n    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                f"      - uses: actions/download-artifact@{sha}\n"
+                "        with:\n"
+                "          path: dist\n"
+                "          merge-multiple: true\n",
+        })
+        problems = check_docs.check_ci_pinning(root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("without a pattern", problems[0])
+
     def test_fenced_heading_is_not_an_anchor(self):
         root = self.make({
             "README.md": "[go](docs/a.md#example)\n",
