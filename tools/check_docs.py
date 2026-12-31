@@ -164,6 +164,20 @@ def check_ci_pinning(root=ROOT):
                 f"{rel}: workflow_dispatch on the release workflow "
                 "reintroduces the dispatch-supplied-tag "
                 "cache-poisoning vector (see release.yml header)")
+        if workflow.name == "release.yml":
+            # download-artifact without a pattern fetches every
+            # artifact in the run, including gate-CI artifacts
+            # built at default versions (v0.2.0 shipped stray
+            # agentic-linux_0.1.0_* files that way).
+            lines = text.splitlines()
+            for i, line in enumerate(lines):
+                if "actions/download-artifact@" in line and not any(
+                        "pattern:" in later
+                        for later in lines[i:i + 8]):
+                    problems.append(
+                        f"{rel}: download-artifact without a "
+                        "pattern would fetch gate-CI artifacts "
+                        "into the release")
         if workflow.name not in ("ci.yml", "release.yml") \
                 and "secrets.ANDROID_" in text:
             problems.append(
