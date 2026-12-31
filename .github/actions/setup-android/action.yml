@@ -7,7 +7,7 @@ description: >-
 runs:
   using: composite
   steps:
-    # AGP 9.4.1 (android/gradle/libs.versions.toml) requires JDK 17;
+    # AGP 9.5.3 (android/gradle/libs.versions.toml) requires JDK 17;
     # the app also compiles to JVM 17 bytecode.
     - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
       with:

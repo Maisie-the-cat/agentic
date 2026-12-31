@@ -65,6 +65,13 @@ updates:
     ignore:
       - dependency-name: "org.jetbrains.kotlin:*"
         versions: [">= 2.4.30"]
+      # The Compose/serialization plugins are proposed under
+      # their plugin ids, which the group pattern above does
+      # not match (that is how Kotlin 2.5.0 reached PR #44).
+      - dependency-name: "org.jetbrains.kotlin.plugin.compose"
+        versions: [">= 2.4.30"]
+      - dependency-name: "org.jetbrains.kotlin.plugin.serialization"
+        versions: [">= 2.4.30"]
 
   # GitHub Actions (pinned to SHAs in the workflows; Dependabot updates
   # the SHA and its version comment together).
