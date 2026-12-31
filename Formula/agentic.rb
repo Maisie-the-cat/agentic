@@ -54,7 +54,8 @@ class Agentic < Formula
   depends_on "go" => :build
 
   def install
-    go_version = Utils.safe_popen_read("go", "version")[/go(\d+\.\d+\.\d+)/, 1]
+    # `go version` may report go1.26 without a patch component.
+    go_version = Utils.safe_popen_read("go", "version")[/go(\d+\.\d+(?:\.\d+)?)/, 1]
     if go_version && Version.new(go_version) < Version.new("1.26.12")
       odie "agentic requires Go >= 1.26.12 (server/go.mod); found #{go_version}. " \
            "Upgrade Homebrew's go formula: brew upgrade go"
@@ -92,6 +93,13 @@ class Agentic < Formula
 
   def caveats
     <<~EOS
+      VERSION WARNING: the stable stanza is v0.1.0, which predates
+      household users, delta sync, automatic backups and much else
+      on main. If you installed without --HEAD you have that old
+      release; the current code is:
+        brew install --HEAD Maisie-the-cat/agentic/agentic
+      Stable will move when a new release tag is cut from main.
+
       Data is stored in:
         ~/Library/Application Support/agentic
       (override with --data-dir).

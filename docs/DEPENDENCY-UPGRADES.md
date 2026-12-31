@@ -5,8 +5,13 @@ not the latest of everything. Dependabot opens weekly PRs
 (`.github/dependabot.yml`); minor/patch bumps are grouped, majors
 arrive individually. **Do not merge major Android stack bumps
 blindly or together** — each one below needs its own PR, a green CI
-run, and ideally an on-device check, because nothing in this app
-has run on a physical phone yet (see README, "Status and honesty").
+run, and ideally an on-device check (the phone client has run on
+Samuel's device, 2026-12-30; the Wear client has not run on watch
+hardware — see README, "Status and honesty"). No Android version
+was bumped in Chunk P: without a JDK/Android SDK in the build VM
+a bump could not be proven locally, and a blind bump that CI
+happens to pass is still unproven on device, so the exact backlog
+is recorded here instead.
 
 ## Android stack (as pinned today)
 
@@ -19,6 +24,20 @@ has run on a physical phone yet (see README, "Status and honesty").
 | compile/target SDK | 35 | `android/app/build.gradle.kts`, CI SDK step |
 | OkHttp / Retrofit | 4.12.0 / 2.11.0 | `android/gradle/libs.versions.toml` |
 | JDK | 17 | `.github/actions/setup-android/action.yml` |
+
+Full catalog pins (all in `android/gradle/libs.versions.toml`,
+a December 2024 known-compatible set): core-ktx 1.15.0,
+activity-compose 1.9.3, lifecycle 2.8.7, navigation-compose
+2.8.5, Room 2.6.1, DataStore 1.1.1, biometric 1.1.0 (current
+stable; the 1.2 line was alpha when pinned), appcompat 1.6.1,
+kotlinx-serialization 1.7.3, retrofit serialization converter
+1.0.0, Coil 2.7.0, CameraX 1.4.1, ML Kit barcode 17.3.0,
+coroutines 1.9.0, JUnit 4.13.2; Wear: compose 1.4.0, tiles
+1.4.0, protolayout 1.2.0, complications 1.2.1, WorkManager
+2.10.0, play-services-wearable 18.2.0. Target versions are
+deliberately not listed here: they move, and Dependabot's PRs
+(with a 7-day cooldown, security updates exempt) are the source
+of what is current when each bump is attempted.
 
 Suggested order, one PR each, checking the AGP/Gradle/Kotlin
 compatibility matrix before starting:
@@ -64,15 +83,29 @@ cd android
 ./gradlew clean assembleDebug assembleRelease testDebugUnitTest lintDebug  # enforced re-check
 ```
 
-Attempted 2026-12-30 in the build VM (JDK 17 + Android SDK 35
-present): the Gradle daemon dies on startup there ("first result
-from the daemon was empty"), the same VM limitation that stops
-`testDebugUnitTest` forked executors connecting back, so the files
-could not be generated or verified in that environment and were
-not faked. Run the commands above on a real machine or in CI,
-review the generated checksums (every artifact's checksum is being
-trusted from that moment), and commit the result. Until then this
-is a known gap, recorded here rather than papered over.
+Attempted 2026-12-30 in the build VM: the Gradle daemon dies on
+startup there ("first result from the daemon was empty"), and the
+Chunk P environment had no JDK at all, so the files could not be
+generated or verified locally and were not faked.
+
+Generation route now in tree: `.github/workflows/gradle-locks.yml`
+(manual `workflow_dispatch`, no signing secrets, no caches) runs
+exactly the commands above on a GitHub runner, clean-rebuilds
+under the generated files, and uploads the lockfiles +
+`verification-metadata.xml` as a 14-day artifact. It does not
+commit: download the artifact, review the diff (every checksum
+is trusted from the moment it lands, so auto-committing would
+make a compromised dependency self-certifying), and land it in a
+normal PR. The workflow is unverified until its first run after
+merge (dispatch workflows only exist on the default branch).
+Until that PR lands, this remains a known gap.
+
+The release SBOM (`tools/generate_sbom.py`) now lists the
+transitive artifacts from these lockfiles with their exact
+versions and configurations, so its Android coverage is exactly
+as good -- and only as good -- as the locks: debug
+configurations, licences NOASSERTION (the lockfiles carry no
+licence metadata).
 
 ## Pinning: what is pinned and what still floats
 
@@ -89,9 +122,13 @@ drops them; `--no-install-recommends` limits the surface), the
 Homebrew `go` dependency in the formula (no minimum-version pin is
 supported there, so the formula checks the version at install), the
 Temurin JDK 17 patch level from setup-java, and Gradle transitive
-artifacts (verification metadata missing, above). The release SBOM
-(`tools/generate_sbom.py`) lists declared dependencies only and
-states these limits in the file.
+artifacts (verification metadata missing, above). Dependabot
+proposals carry a 7-day cooldown (security updates exempt).
+Release provenance is cryptographic as of Chunk P: the release
+job runs `actions/attest` (Sigstore-signed SLSA provenance + SBOM
+attestation over the exact uploaded bytes; verify with
+`gh attestation verify <file> --repo Maisie-the-cat/agentic`),
+unverified until the first real tag runs it.
 
 ## Go
 

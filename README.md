@@ -407,7 +407,9 @@ govulncheck and `go test -race` for the server; Android unit tests +
 lint + `assembleDebug` and instrumented-test compilation
 (`compileDebugAndroidTestKotlin`; no `androidTest` sources exist yet,
 so nothing runs on an emulator) in one Gradle invocation, plus the
-release/R8 build (`assembleRelease`); a macOS app job that runs
+release/R8 build (`assembleRelease`); a Linux arm64 job that
+unit-tests, smoke-tests under Xvfb and packages the `.deb`; a
+macOS app job that runs
 `swift test` and builds the SwiftUI app for arm64 (bundling and
 ad-hoc signing `Agentic.app`); and a macOS job that runs the
 server tests on macOS, taps the checkout, `brew install --HEAD`s the
@@ -416,8 +418,9 @@ requests only the jobs whose inputs changed run (server changes run
 every client job too, since they are API-contract changes; docs-only
 changes run a Markdown link check), and the release build is
 **unsigned**: the signing keystore secrets are only exposed
-on pushes to `main` and manual runs, never to
-unreviewed PR code. On those trusted events the release APK is
+on pushes to `main` (and, in the release workflow, on a version
+tag), never to unreviewed PR code; there is no manual CI trigger.
+On those trusted events the release APK is
 signed (when the secrets are configured), verified with `apksigner`
 and uploaded as a workflow artifact (30-day retention — an artifact,
 not a release channel). CodeQL (`.github/workflows/codeql.yml`,
@@ -437,7 +440,12 @@ macOS job is deliberately not `continue-on-error` and should not be
 a required branch-protection check until it has a track record —
 GitHub macOS runners have been cancelled for this account before.
 Pending dependency upgrades (AGP/Kotlin/Gradle/OkHttp and friends)
-are tracked in [`docs/DEPENDENCY-UPGRADES.md`](docs/DEPENDENCY-UPGRADES.md).
+are tracked in [`docs/DEPENDENCY-UPGRADES.md`](docs/DEPENDENCY-UPGRADES.md);
+Dependabot proposals carry a 7-day cooldown (security updates
+exempt), and `.github/workflows/gradle-locks.yml` is a manual,
+artifact-only workflow that generates full Gradle locks +
+verification metadata on a runner for human review and commit
+(it never commits generated checksums itself).
 
 **Releases** (`.github/workflows/release.yml`): pushing a version
 tag `vMAJOR.MINOR.PATCH` (optional `-prerelease` suffix) first runs
@@ -455,9 +463,15 @@ Linux arm64 `.deb` and the macOS `Agentic.app` zip (ad-hoc signed,
 not notarised; if the macOS runner is cancelled before assignment
 the release still publishes without the Mac zip and the release
 notes say so — a real Mac build failure still blocks it), writes a CycloneDX
-SBOM and a plain provenance record (declared dependencies and asset
-hashes; limits stated in the files, neither is a cryptographic
-attestation), `SHA256SUMS`, and creates or updates the
+SBOM (Go modules direct+indirect and the Android artifacts from
+the committed Gradle lockfiles — debug configurations only,
+licences `NOASSERTION`, limits stated in the file) and a plain
+provenance record, `SHA256SUMS`, and Sigstore-signed GitHub
+attestations (`actions/attest`: SLSA build provenance + SBOM
+attestation over the exact uploaded bytes; verify with
+`gh attestation verify <file> --repo Maisie-the-cat/agentic`;
+attestation failure blocks publishing, and the path is unverified
+until the first real tag runs it), and creates or updates the
 GitHub Release for the tag. Only the highest stable tag is marked
 `--latest`, so re-running an old tag cannot move that pointer
 backwards; releases are serialised across tags. There is no manual

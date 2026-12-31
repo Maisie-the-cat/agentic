@@ -9,6 +9,18 @@ name: Release
 # Signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
 # ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are required: unlike CI,
 # a release build fails rather than shipping an unsigned APK.
+#
+# Cryptographic provenance: the release job runs actions/attest
+# (Sigstore-signed SLSA build provenance + an SBOM attestation,
+# stored in GitHub's attestations API; verify with
+# `gh attestation verify <file> --repo Maisie-the-cat/agentic`).
+# The attestation is minted in the release job over the exact
+# downloaded asset bytes that are then uploaded, in the same
+# workflow run that built them; the per-job builds themselves are
+# not individually attested, and the plain provenance JSON stays
+# as the human-readable record. If attestation fails, the release
+# does not publish -- provenance is a gate, not decoration. This
+# path is unverified until the first real tag runs it.
 # There is deliberately no workflow_dispatch trigger: a dispatch
 # input naming a tag would flow into the gate workflows' checkouts,
 # which CodeQL flags as cache poisoning, and the gate must analyse
@@ -84,6 +96,12 @@ jobs:
           esac
           version_code=$(((major * 100 + minor) * 100 + patch))
           version_code=$((version_code * 10 + suffix))
+          # Android versionCode ceiling is 2100000000; fail here
+          # with a clear message rather than at APK packaging.
+          if [ "$version_code" -gt 2100000000 ]; then
+            echo "::error::versionCode $version_code exceeds the Android maximum 2100000000"
+            exit 1
+          fi
           {
             echo "tag=$tag"
             echo "version=$version"
@@ -179,7 +197,14 @@ jobs:
             cp README.md LICENSE "$stage/$name/"
             mkdir -p "$stage/$name/docs"
             cp docs/API.md "$stage/$name/docs/"
-            tar -czf "dist/${name}.tar.gz" -C "$stage" "$name"
+            # Reproducible archive: sorted entries, fixed owner,
+            # mtime from the tagged commit, gzip without a stored
+            # name/timestamp. (The Go binary inside is -trimpath
+            # but not claimed bit-reproducible across toolchains.)
+            epoch="$(git log -1 --format=%ct)"
+            tar --sort=name --owner=0 --group=0 --numeric-owner \
+              --mtime="@$epoch" -cf - -C "$stage" "$name" \
+              | gzip -n > "dist/${name}.tar.gz"
             rm -rf "$stage"
           done
           ls -l dist
@@ -235,10 +260,15 @@ jobs:
           trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
           export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
           ./gradlew --no-daemon assembleRelease
-          APK="$(find app/build/outputs/apk/release -name '*.apk' | head -1)"
-          WEAR_APK="$(find wear/build/outputs/apk/release -name '*.apk' | head -1)"
-          test -n "$APK"
-          test -n "$WEAR_APK"
+          # Exactly one APK per module: head -1 would silently
+          # pick an arbitrary file if a split/flavour ever added
+          # a second one.
+          mapfile -t apks < <(find app/build/outputs/apk/release -name '*.apk')
+          mapfile -t wear_apks < <(find wear/build/outputs/apk/release -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          test "${#wear_apks[@]}" -eq 1
+          APK="${apks[0]}"
+          WEAR_APK="${wear_apks[0]}"
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)"
           "$APKSIGNER" verify --verbose --print-certs "$APK"
           "$APKSIGNER" verify --verbose --print-certs "$WEAR_APK"
@@ -282,7 +312,9 @@ jobs:
         run: |
           set -euo pipefail
           AGENTIC_VERSION="$VERSION" ./packaging/package.sh
-          deb="$(ls dist/*.deb)"
+          mapfile -t debs < <(ls dist/*.deb)
+          test "${#debs[@]}" -eq 1
+          deb="${debs[0]}"
           test "$(dpkg-deb -f "$deb" Architecture)" = "arm64"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp "$deb" "$GITHUB_WORKSPACE/dist/agentic-${TAG}-linux-arm64.deb"
@@ -357,6 +389,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      # actions/attest: OIDC token for the Sigstore signing
+      # certificate, attestations API storage, artifact metadata
+      # record. Scoped to this job only -- the build jobs (and
+      # the signing-secret job in particular) get none of these.
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -389,16 +428,24 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          # CycloneDX SBOM (declared Go/Android dependencies; limits
-          # stated inside the file) and a plain provenance record
-          # with asset hashes. Neither is a cryptographic
-          # attestation -- no signing identity is configured.
+          # CycloneDX SBOM (Go modules + Android lockfile
+          # artifacts; limits stated inside the file) and a plain
+          # provenance record with asset hashes. The cryptographic
+          # attestation is the actions/attest steps below.
+          asset_args=()
+          for f in dist/agentic-*; do asset_args+=(--asset "$f"); done
           python3 tools/generate_sbom.py --version "$TAG" \
             --commit "$GITHUB_SHA" \
             --output "dist/agentic-${TAG}-sbom.cdx.json" \
             --provenance-output "dist/agentic-${TAG}-provenance.json" \
             --builder "github-actions:${GITHUB_WORKFLOW}:${GITHUB_RUN_ID}" \
-            $(for f in dist/agentic-*; do printf -- '--asset %s ' "$f"; done)
+            "${asset_args[@]}"
+          # Both files must be in dist/, or they would miss
+          # SHA256SUMS and the release upload (a basename-only
+          # output path did exactly that before Chunk P).
+          test -f "dist/agentic-${TAG}-sbom.cdx.json"
+          test -f "dist/agentic-${TAG}-provenance.json"
+          python3 -m json.tool "dist/agentic-${TAG}-sbom.cdx.json" > /dev/null
           ls -l dist
       - name: Checksums
         working-directory: dist
@@ -408,6 +455,33 @@ jobs:
           sha256sum agentic-* > SHA256SUMS
           cat SHA256SUMS
           sha256sum -c SHA256SUMS
+      # Sigstore-signed SLSA provenance over every release file
+      # (assets + SBOM + provenance record + SHA256SUMS), then an
+      # SBOM attestation binding that SBOM to the same subjects.
+      # Pinned to the v4.2.2 commit; Dependabot bumps it.
+      - name: Attest build provenance (Sigstore/SLSA)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: "dist/*"
+      # SBOM subjects are the built artifacts only (not the SBOM
+      # or provenance record themselves, and not SHA256SUMS):
+      # filter the checksums file rather than globbing, so the
+      # optional Mac zip needs no special case.
+      - name: SBOM attestation subjects
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          grep -v -F -e "agentic-${TAG}-sbom.cdx.json" \
+                  -e "agentic-${TAG}-provenance.json" \
+            dist/SHA256SUMS > "$RUNNER_TEMP/sbom-subjects.sha256"
+          cat "$RUNNER_TEMP/sbom-subjects.sha256"
+          test -s "$RUNNER_TEMP/sbom-subjects.sha256"
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: "${{ runner.temp }}/sbom-subjects.sha256"
+          sbom-path: "dist/agentic-${{ needs.meta.outputs.tag }}-sbom.cdx.json"
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -429,7 +503,7 @@ jobs:
               echo "- **macOS client**: not included in this release -- the macOS CI runner was cancelled before assignment, so no Agentic.app zip was built. The other assets are unaffected."
             fi
             echo "- **Checksums**: verify downloads with \`sha256sum -c SHA256SUMS\`."
-            echo "- **SBOM/provenance**: \`agentic-${TAG}-sbom.cdx.json\` (CycloneDX, declared dependencies; limits stated in the file) and \`agentic-${TAG}-provenance.json\` (plain build record with asset hashes, not a cryptographic attestation)."
+            echo "- **SBOM/provenance**: \`agentic-${TAG}-sbom.cdx.json\` (CycloneDX; Go modules + Android lockfile artifacts, limits stated in the file) and \`agentic-${TAG}-provenance.json\` (plain build record with asset hashes). Every file also carries a Sigstore-signed GitHub attestation (SLSA provenance + SBOM): verify with \`gh attestation verify <file> --repo Maisie-the-cat/agentic\`."
             echo
             echo "Back up your data directory before upgrading; the server migrates its database on first start."
           } > "$notes"

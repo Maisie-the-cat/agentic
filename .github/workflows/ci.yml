@@ -97,7 +97,10 @@ jobs:
               assets/*|tools/*) server=true; android=true; macapp=true; linux=true; docs=true ;;
               docs/*|*.md|LICENSE) docs=true ;;
               .github/workflows/ci.yml|.github/workflows/release.yml|.github/actions/*) server=true; macos=true; android=true; macapp=true; linux=true; docs=true ;;
-              .github/workflows/codeql.yml) server=true; android=true; macapp=true; docs=true ;;
+              .github/workflows/codeql.yml|.github/codeql/*) server=true; android=true; macapp=true; docs=true ;;
+              # Manual locks workflow: prove the Android build it
+              # would run still works, plus the docs invariants.
+              .github/workflows/gradle-locks.yml) android=true; docs=true ;;
               .github/go-tools/*) server=true ;;
               .github/dependabot.yml) docs=true ;;
               # Unknown paths fail closed: run everything rather
@@ -496,6 +499,17 @@ jobs:
         run: |
           python3 -m unittest discover -s tools -p 'test_*.py'
           python3 tools/check_docs.py
+          # Exercise the exact release shape: SBOM + provenance
+          # into a subdirectory, with an asset. A basename-only
+          # output path once dropped both from the release.
+          mkdir -p dist
+          echo ci-smoke > dist/agentic-ci-smoke.bin
           python3 tools/generate_sbom.py --version ci-smoke \
-            --commit "$GITHUB_SHA" --output sbom.json
-          python3 -m json.tool sbom.json > /dev/null
+            --commit "$GITHUB_SHA" \
+            --output dist/agentic-ci-smoke-sbom.cdx.json \
+            --provenance-output dist/agentic-ci-smoke-provenance.json \
+            --asset dist/agentic-ci-smoke.bin
+          test -f dist/agentic-ci-smoke-sbom.cdx.json
+          test -f dist/agentic-ci-smoke-provenance.json
+          python3 -m json.tool dist/agentic-ci-smoke-sbom.cdx.json > /dev/null
+          python3 -m json.tool dist/agentic-ci-smoke-provenance.json > /dev/null

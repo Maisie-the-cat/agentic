@@ -45,5 +45,32 @@ class CheckDocsTests(unittest.TestCase):
         self.assertEqual(len(check_docs.check_ci_pinning(root)), 2)
 
 
+    def test_release_gate_invariants(self):
+        root = self.make({
+            ".github/workflows/release.yml":
+                "on:\n  workflow_dispatch:\n"
+                "jobs:\n  a:\n    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - uses: actions/attest@"
+                + "a" * 40 + "\n",
+            ".github/workflows/other.yaml":
+                "jobs:\n  a:\n    runs-on: 'ubuntu-latest'\n"
+                "    env:\n"
+                "      X: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}\n",
+        })
+        problems = check_docs.check_ci_pinning(root)
+        # dispatch trigger, both missing attest permissions,
+        # quoted floating runner in a .yaml file, signing secret
+        # outside ci/release.
+        self.assertEqual(len(problems), 5, problems)
+
+    def test_fenced_heading_is_not_an_anchor(self):
+        root = self.make({
+            "README.md": "[go](docs/a.md#example)\n",
+            "docs/a.md": "# Real\n\n```\n# Example\n```\n",
+        })
+        self.assertEqual(len(check_docs.check_markdown(root)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
