@@ -238,7 +238,7 @@ dependencies weekly. None of that substitutes for running on a device.
 
 ### Versions
 
-AGP 9.4.1 (built-in Kotlin; no `org.jetbrains.kotlin.android` plugin) ·
+AGP 9.5.3 (built-in Kotlin; no `org.jetbrains.kotlin.android` plugin) ·
 Gradle 9.9.4 · Kotlin 2.4.21 (Compose compiler plugin; held below 2.4.30
 because CodeQL rejects Kotlin 2.5.0) · KSP 2.3.16 ·
 Compose BOM 2024.12.01 (Material 3 1.3.x) · Room 2.8.5 · Retrofit 2.11 +

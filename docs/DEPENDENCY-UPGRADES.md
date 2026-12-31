@@ -18,7 +18,7 @@ is recorded here instead.
 | Piece | Pinned | Where |
 |---|---|---|
 | Gradle wrapper | 9.9.4 (distribution SHA-256 pinned) | `android/gradle/wrapper/gradle-wrapper.properties` |
-| Android Gradle Plugin | 9.4.1 (built-in Kotlin) | `android/gradle/libs.versions.toml` |
+| Android Gradle Plugin | 9.5.3 (built-in Kotlin) | `android/gradle/libs.versions.toml` |
 | Kotlin / KSP | 2.4.21 / 2.3.16 | `android/gradle/libs.versions.toml` |
 | Compose BOM | 2024.12.01 | `android/gradle/libs.versions.toml` |
 | compile/target SDK | 37 / 35 | `android/app/build.gradle.kts`, CI SDK step |
