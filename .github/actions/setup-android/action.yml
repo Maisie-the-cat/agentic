@@ -31,7 +31,8 @@ runs:
       run: |
         SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
         echo "SDK_ROOT=$SDK_ROOT"
-        if [ -d "$SDK_ROOT/platforms/android-37" ] && \
+        if { [ -d "$SDK_ROOT/platforms/android-37.0" ] || \
+             [ -d "$SDK_ROOT/platforms/android-37" ]; } && \
            [ -d "$SDK_ROOT/build-tools/36.0.0" ]; then
           echo "platform 37 + build-tools 36.0.0 already installed"
           exit 0
@@ -42,4 +43,4 @@ runs:
         fi
         test -x "$SDKMANAGER"
         yes | "$SDKMANAGER" --licenses > /dev/null || true
-        "$SDKMANAGER" "platforms;android-37" "build-tools;36.0.0"
+        "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0"
