@@ -432,7 +432,7 @@ Gradle, GitHub Actions, pip for the Linux build backend) cover
 security/dependency updates. The docs job also checks Markdown
 anchors and that every workflow action/runner stays pinned
 (`tools/check_docs.py`); external-link liveness is not checked. Gradle
-8.9 / JDK 17, matching `android/gradle/libs.versions.toml`, with the
+9.9.4 / JDK 17, matching `android/gradle/libs.versions.toml`, with the
 wrapper distribution checksum pinned in
 `gradle-wrapper.properties`; Go version read from `server/go.mod`
 (currently 1.26.12). Actions are pinned to full commit SHAs. The

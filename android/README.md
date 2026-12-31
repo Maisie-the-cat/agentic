@@ -227,8 +227,9 @@ since been checked against `docs/API.md` and the server source:
 ./gradlew :app:installDebug         # install on a connected device
 ```
 
-Requires JDK 17 and Android SDK platform 35 (build-tools 35.0.0). The
-Gradle wrapper (8.9) is included, so CI can use `./gradlew` directly.
+Requires JDK 17 and Android SDK platform 37.0 (build-tools 36.0.0);
+compileSdk is 37, targetSdk stays 35. The
+Gradle wrapper (9.9.4) is included, so CI can use `./gradlew` directly.
 CI (`.github/workflows/ci.yml`) runs unit tests, lint, `assembleDebug`,
 `assembleRelease` (R8, unsigned) and `compileDebugAndroidTestKotlin`;
 CodeQL analyses the Kotlin via a manual-build job
@@ -237,14 +238,16 @@ dependencies weekly. None of that substitutes for running on a device.
 
 ### Versions
 
-AGP 8.7.3 · Gradle 8.9 · Kotlin 2.0.21 (Compose compiler plugin) ·
-Compose BOM 2024.12.01 (Material 3 1.3.x) · Room 2.6.1 · Retrofit 2.11 +
-OkHttp 4.12 + kotlinx.serialization 1.7.3 · Coil 2.7 · CameraX 1.4.1 ·
-androidx.biometric 1.1.0 (current stable; app lock) ·
+AGP 9.4.1 (built-in Kotlin; no `org.jetbrains.kotlin.android` plugin) ·
+Gradle 9.9.4 · Kotlin 2.5.0 (Compose compiler plugin) · KSP 2.3.16 ·
+Compose BOM 2024.12.01 (Material 3 1.3.x) · Room 2.8.5 · Retrofit 2.11 +
+OkHttp 4.12 + kotlinx.serialization 1.13.0 · Coil 2.7 · CameraX 1.4.1 ·
+androidx.biometric 1.4.0 (app lock) ·
 ML Kit barcode-scanning 17.3.0 (bundled model). All pinned in
-`gradle/libs.versions.toml`. Lint notes newer versions exist (including
-AGP 9.x); the pinned combo is the verified one — upgrading is a separate,
-deliberate change.
+`gradle/libs.versions.toml`, with lockfiles regenerated for this stack.
+compileSdk 37 is required by core-ktx 1.20 / navigation-compose 2.10;
+targetSdk stays 35, so runtime behaviour on devices is unchanged by
+the compileSdk bump alone. Not yet verified on a real device.
 
 Retrofit was chosen over Ktor: its interface style maps 1:1 onto the REST
 contract, and the kotlinx-serialization converter shares one `Json` config
