@@ -319,7 +319,7 @@ func userCmd(args []string) error {
 		if len(positional) != 0 {
 			return fmt.Errorf("usage: agentic user list [--data-dir DIR]")
 		}
-		rows, err := conn.Query(`SELECT id,name,role,created_at,revoked_at FROM household_users ORDER BY name_fold`)
+		rows, err := conn.Query(`SELECT id,name,role,created_at,revoked_at FROM household_users ORDER BY name_fold LIMIT ?`, api.MaxHouseholdUsers+1)
 		if err != nil {
 			return err
 		}
@@ -335,9 +335,14 @@ func userCmd(args []string) error {
 			if revoked != "" {
 				state = "revoked " + revoked
 			}
+			if n == api.MaxHouseholdUsers {
+				fmt.Fprintf(os.Stderr, "... truncated at %d users (over the household user limit; remove users to get back under it)\n", api.MaxHouseholdUsers)
+				break
+			}
 			fmt.Printf("%d\t%s\t%s\t%s\t%s\n", id, name, userRole, created, state)
 			n++
 		}
+		rows.Close()
 		if err := rows.Err(); err != nil {
 			return err
 		}
@@ -361,11 +366,29 @@ func userCmd(args []string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := conn.Exec(`INSERT INTO household_users(name,name_fold,token_hash,role,created_at) VALUES(?,?,?,?,?)`,
+		// Same household cap as the API, count-and-insert in one
+		// immediate transaction so the CLI cannot bypass or race it.
+		tx, err := conn.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var userCount int
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM (SELECT 1 FROM household_users LIMIT ?)`, api.MaxHouseholdUsers).Scan(&userCount); err != nil {
+			return err
+		}
+		if userCount >= api.MaxHouseholdUsers {
+			return fmt.Errorf("household user limit reached (%d); remove a user before adding another", api.MaxHouseholdUsers)
+		}
+		if _, err := tx.Exec(`INSERT INTO household_users(name,name_fold,token_hash,role,created_at) VALUES(?,?,?,?,?)`,
 			name, db.FoldName(name), auth.Hash(token), userRole, time.Now().UTC().Format(time.RFC3339)); err != nil {
 			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 				return fmt.Errorf("a household user named %q already exists", name)
 			}
+			return err
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 		fmt.Println(token)

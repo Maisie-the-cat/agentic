@@ -27,6 +27,11 @@ import (
 	"github.com/Maisie-the-cat/agentic/server/internal/db"
 )
 
+// MaxHouseholdUsers caps household accounts. Exported so the
+// `agentic user add` CLI enforces the same limit as the API
+// instead of bypassing it.
+const MaxHouseholdUsers = 1000
+
 type principal struct {
 	ID    int64 // 0 = admin (legacy/env token)
 	Name  string
@@ -398,22 +403,32 @@ func (s *Server) createHouseholdUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "validation", msg)
 		return
 	}
-	var userCount int
-	if err := s.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM household_users`).Scan(&userCount); err != nil {
-		s.fail(w, err)
-		return
-	}
-	if userCount >= 1000 {
-		writeErr(w, http.StatusInsufficientStorage, "quota_exceeded", "household user limit reached")
-		return
-	}
 	token, err := auth.Generate()
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
+	// Count-and-insert in one immediate transaction: checking the
+	// quota outside it let concurrent creates race past the cap.
+	// The token is only returned after a successful commit.
+	tx, err := s.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer tx.Rollback()
+	var userCount int
+	if err := tx.QueryRowContext(r.Context(),
+		`SELECT COUNT(*) FROM (SELECT 1 FROM household_users LIMIT ?)`, MaxHouseholdUsers).Scan(&userCount); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if userCount >= MaxHouseholdUsers {
+		writeErr(w, http.StatusInsufficientStorage, "quota_exceeded", "household user limit reached")
+		return
+	}
 	ts := now()
-	res, err := s.DB.ExecContext(r.Context(),
+	res, err := tx.ExecContext(r.Context(),
 		`INSERT INTO household_users(name,name_fold,token_hash,role,created_at) VALUES(?,?,?,?,?)`,
 		in.Name, db.FoldName(in.Name), auth.Hash(token), in.Role, ts)
 	if err != nil {
@@ -425,6 +440,10 @@ func (s *Server) createHouseholdUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := res.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		s.fail(w, err)
+		return
+	}
 	// The token is returned exactly once; only its hash is stored.
 	writeJSON(w, 201, map[string]any{
 		"id": id, "name": in.Name, "role": in.Role, "created_at": ts, "token": token,

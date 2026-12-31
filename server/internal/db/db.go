@@ -334,6 +334,7 @@ var auxObjects = []struct {
   expires_at TEXT NOT NULL
 )`},
 	{"index", "idx_web_sessions_expires", `CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions(expires_at)`},
+	{"index", "idx_web_sessions_user", `CREATE INDEX IF NOT EXISTS idx_web_sessions_user ON web_sessions(user_id, created_at)`},
 	{"trigger", "sync_items_ai", `CREATE TRIGGER IF NOT EXISTS sync_items_ai AFTER INSERT ON items BEGIN
   INSERT INTO sync_changes(entity,entity_id,action,changed_at) VALUES('item',new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%SZ','now'));
 END`},

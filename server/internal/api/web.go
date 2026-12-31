@@ -32,6 +32,12 @@ import (
 const webSessionCookie = "agentic_session"
 const webSessionTTL = 12 * time.Hour
 
+// maxWebSessionsPerUser bounds stored sessions per principal
+// (admin is user 0): repeated logins previously created a row each
+// with only the 12h expiry to bound growth. The newest sessions
+// are kept; logging in beyond the cap signs out the oldest.
+const maxWebSessionsPerUser = 20
+
 var webTemplates = template.Must(template.New("web").Funcs(template.FuncMap{
 	"price": func(cents *int64) string {
 		if cents == nil {
@@ -334,11 +340,40 @@ func (s *Server) webLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowT := time.Now().UTC()
-	// Opportunistic expiry sweep.
-	_, _ = s.DB.ExecContext(r.Context(), `DELETE FROM web_sessions WHERE expires_at<?`, nowT.Format(time.RFC3339))
-	if _, err := s.DB.ExecContext(r.Context(),
+	// Expiry sweep, insert and per-user cap prune in one immediate
+	// transaction so concurrent logins cannot race past the cap.
+	// rowid breaks created_at ties (second resolution) in favour
+	// of the most recently inserted sessions.
+	tx, err := s.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		s.logger().Error("web session create", "err", err)
+		s.webRender(w, 500, "login", webPage{Title: "Sign in", Error: "Server error."})
+		return
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(r.Context(),
+		`DELETE FROM web_sessions WHERE expires_at<?`, nowT.Format(time.RFC3339)); err != nil {
+		s.logger().Error("web session expiry sweep", "err", err)
+		s.webRender(w, 500, "login", webPage{Title: "Sign in", Error: "Server error."})
+		return
+	}
+	if _, err := tx.ExecContext(r.Context(),
 		`INSERT INTO web_sessions(token_hash,user_id,token_fingerprint,created_at,expires_at) VALUES(?,?,?,?,?)`,
 		auth.Hash(session), p.ID, auth.Hash(token), nowT.Format(time.RFC3339), nowT.Add(webSessionTTL).Format(time.RFC3339)); err != nil {
+		s.logger().Error("web session create", "err", err)
+		s.webRender(w, 500, "login", webPage{Title: "Sign in", Error: "Server error."})
+		return
+	}
+	if _, err := tx.ExecContext(r.Context(),
+		`DELETE FROM web_sessions WHERE user_id=? AND rowid NOT IN
+		 (SELECT rowid FROM web_sessions WHERE user_id=?
+		  ORDER BY created_at DESC, rowid DESC LIMIT ?)`,
+		p.ID, p.ID, maxWebSessionsPerUser); err != nil {
+		s.logger().Error("web session cap prune", "err", err)
+		s.webRender(w, 500, "login", webPage{Title: "Sign in", Error: "Server error."})
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		s.logger().Error("web session create", "err", err)
 		s.webRender(w, 500, "login", webPage{Title: "Sign in", Error: "Server error."})
 		return
@@ -372,6 +407,11 @@ func (s *Server) webHome(w http.ResponseWriter, r *http.Request) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	if len([]rune(query)) > 500 {
 		query = string([]rune(query)[:500])
+	}
+	// Same 32-term bound as the API search: 500 characters could
+	// otherwise be ~250 one-letter FTS terms in one query.
+	if terms := strings.Fields(query); len(terms) > 32 {
+		query = strings.Join(terms[:32], " ")
 	}
 	page := 0
 	if v := r.URL.Query().Get("page"); v != "" {
