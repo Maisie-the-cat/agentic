@@ -1,0 +1,36 @@
+name: PR40 regenerate Gradle locks (temporary)
+on:
+  push:
+    branches: [dependabot/gradle/android/gradle-minor-patch-7d5ede24e8]
+permissions:
+  contents: write
+jobs:
+  locks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-android
+      - name: Regenerate locks and build
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon --write-locks testDebugUnitTest lintDebug assembleDebug assembleRelease compileDebugAndroidTestKotlin 2>&1 | tee /tmp/gradle-locks.log
+      - name: Surface failure
+        if: failure()
+        run: |
+          tail -80 /tmp/gradle-locks.log | while IFS= read -r line; do
+            esc="${line//%/%25}"; esc="${esc//$'\r'/%0D}"; esc="${esc//$'\n'/%0A}"
+            echo "::error::$esc"
+          done
+      - name: Commit locks
+        working-directory: .
+        run: |
+          git config user.name 'Samuel Thornhill'
+          git config user.email 'samuelthornhill@gmail.com'
+          git add android/app/gradle.lockfile android/wear/gradle.lockfile android/settings-gradle.lockfile
+          git diff --cached --stat
+          git commit -m 'build(android): regenerate Gradle lockfiles for AGP 9 stack' || echo 'no lock changes'
+          git push
