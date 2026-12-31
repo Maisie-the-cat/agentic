@@ -25,29 +25,86 @@ import androidx.wear.watchface.complications.datasource.ComplicationRequest
 import com.agentic.inventory.wear.GlanceSnapshot
 import com.agentic.inventory.wear.MainActivity
 import com.agentic.inventory.wear.data.SnapshotStore
+import com.agentic.inventory.wear.data.WearSettingsStore
+import com.agentic.inventory.wear.displaySnapshot
 import com.agentic.inventory.wear.dueLabel
 import com.agentic.inventory.wear.data.LoanDto
 import com.google.common.util.concurrent.ListenableFuture
 import java.time.LocalDate
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Already-completed [ListenableFuture] for tile requests, which
- * are answered synchronously from the snapshot. (Guava's Futures
- * helper is not on this module's compile classpath, and a whole
- * Guava dependency for one call is not worth it on a watch.)
+ * Minimal settable [ListenableFuture] for tile requests. (Guava's
+ * Futures helper is not on this module's compile classpath, and a
+ * whole Guava dependency for one call is not worth it on a watch.)
+ * Tile requests complete asynchronously: the snapshot must be
+ * gated on the *current* settings identity (see
+ * [resolveGlanceSnapshot]), and reading those settings suspends.
  */
-private class ImmediateFuture<T>(private val value: T) : ListenableFuture<T> {
-    override fun addListener(listener: Runnable, executor: Executor) {
-        executor.execute(listener)
+private class SettableFuture<T> : ListenableFuture<T> {
+    private val lock = Any()
+    private var value: T? = null
+    private var done = false
+    private val listeners = mutableListOf<Pair<Runnable, Executor>>()
+
+    fun complete(newValue: T) {
+        val toRun: List<Pair<Runnable, Executor>>
+        synchronized(lock) {
+            if (done) return
+            value = newValue
+            done = true
+            toRun = listeners.toList()
+            listeners.clear()
+            (lock as Object).notifyAll()
+        }
+        toRun.forEach { (listener, executor) -> executor.execute(listener) }
     }
+
+    override fun addListener(listener: Runnable, executor: Executor) {
+        val runNow = synchronized(lock) {
+            if (done) true else {
+                listeners += listener to executor
+                false
+            }
+        }
+        if (runNow) executor.execute(listener)
+    }
+
     override fun cancel(mayInterruptIfRunning: Boolean): Boolean = false
     override fun isCancelled(): Boolean = false
-    override fun isDone(): Boolean = true
-    override fun get(): T = value
-    override fun get(timeout: Long, unit: TimeUnit): T = value
+    override fun isDone(): Boolean = synchronized(lock) { done }
+
+    override fun get(): T = synchronized(lock) {
+        while (!done) (lock as Object).wait()
+        @Suppress("UNCHECKED_CAST")
+        value as T
+    }
+
+    override fun get(timeout: Long, unit: TimeUnit): T = synchronized(lock) {
+        val deadline = System.nanoTime() + unit.toNanos(timeout)
+        while (!done) {
+            val remainingMs =
+                TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (remainingMs <= 0) {
+                throw java.util.concurrent.TimeoutException()
+            }
+            (lock as Object).wait(remainingMs)
+        }
+        @Suppress("UNCHECKED_CAST")
+        value as T
+    }
 }
+
+/** Already-completed future, for the synchronous resources request. */
+private fun <T> immediateFuture(value: T): ListenableFuture<T> =
+    SettableFuture<T>().apply { complete(value) }
 
 /**
  * Glance surfaces: a Tile and a watch-face complication, both fed
@@ -56,8 +113,43 @@ private class ImmediateFuture<T>(private val value: T) : ListenableFuture<T> {
  * tile/complication requests must return fast, and the server may
  * be unreachable from the watch's current network anyway. Staleness
  * is bounded by the hourly update period plus an explicit refresh
- * request after every fetch.
+ * request after every fetch and every settings identity change.
+ *
+ * Identity gating: a snapshot is shown only if it belongs to the
+ * identity of the settings as they are *now* ([resolveGlanceSnapshot]
+ * reads them on every request), not merely the identity pinned when
+ * it was written. The pin alone goes stale when settings are emptied
+ * without a save/clear — DataStore corruption, Keystore key loss —
+ * and a pre-identity snapshot has no provable owner; both must read
+ * as set-up/refresh, never as the previous household's counts and
+ * next-due title. The system may still show its last rendered tile
+ * until it re-renders despite a refresh request (best-effort on
+ * Wear OS); every identity-change path requests that refresh
+ * immediately to keep the window as short as the platform allows.
  */
+
+/** Local settings read budget; on expiry fail closed (set-up). */
+private const val RESOLVE_TIMEOUT_MILLIS = 3_000L
+
+/**
+ * The snapshot this surface may show right now. Any failure or
+ * timeout fails closed to unconfigured rather than risking a
+ * previous server's snapshot.
+ */
+private suspend fun resolveGlanceSnapshot(context: Context): GlanceSnapshot =
+    try {
+        withTimeoutOrNull(RESOLVE_TIMEOUT_MILLIS) {
+            val settings = WearSettingsStore(context).current()
+            displaySnapshot(
+                SnapshotStore.loadFor(context, settings.identityHash()),
+                settings.isConfigured,
+            )
+        } ?: GlanceSnapshot()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        GlanceSnapshot()
+    }
 
 private const val RESOURCES_VERSION = "1"
 private const val TILE_FRESHNESS_MILLIS = 60L * 60 * 1000
@@ -81,23 +173,32 @@ class AgenticTileService : TileService() {
     override fun onTileRequest(
         requestParams: RequestBuilders.TileRequest,
     ): ListenableFuture<TileBuilders.Tile> {
-        val snapshot = SnapshotStore.load(this)
-        val tile = TileBuilders.Tile.Builder()
-            .setResourcesVersion(RESOURCES_VERSION)
-            .setFreshnessIntervalMillis(TILE_FRESHNESS_MILLIS)
-            .setTileTimeline(
-                TimelineBuilders.Timeline.fromLayoutElement(
-                    tileLayout(snapshot, LocalDate.now())
-                )
+        val future = SettableFuture<TileBuilders.Tile>()
+        // Not lifecycle-bound: the system is waiting on this
+        // future, so the read must finish even if the service
+        // instance is torn down meanwhile. Bounded by the resolve
+        // timeout, which fails closed to the set-up tile.
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val snapshot = resolveGlanceSnapshot(applicationContext)
+            future.complete(
+                TileBuilders.Tile.Builder()
+                    .setResourcesVersion(RESOURCES_VERSION)
+                    .setFreshnessIntervalMillis(TILE_FRESHNESS_MILLIS)
+                    .setTileTimeline(
+                        TimelineBuilders.Timeline.fromLayoutElement(
+                            tileLayout(snapshot, LocalDate.now())
+                        )
+                    )
+                    .build()
             )
-            .build()
-        return ImmediateFuture(tile)
+        }
+        return future
     }
 
     override fun onTileResourcesRequest(
         requestParams: RequestBuilders.ResourcesRequest,
     ): ListenableFuture<ResourceBuilders.Resources> =
-        ImmediateFuture(
+        immediateFuture(
             ResourceBuilders.Resources.Builder()
                 .setVersion(RESOURCES_VERSION)
                 .build()
@@ -108,7 +209,11 @@ class AgenticTileService : TileService() {
         today: LocalDate,
     ): LayoutElementBuilders.LayoutElement {
         val lines = mutableListOf<Pair<String, Int>>()
-        if (!snapshot.configured) {
+        if (snapshot.awaitingRefresh) {
+            lines += "Agentic" to 20
+            lines += "Tap to refresh" to 14
+            lines += "loans" to 14
+        } else if (!snapshot.configured) {
             lines += "Agentic" to 20
             lines += "Tap to set up" to 14
             lines += "your server" to 14
@@ -199,13 +304,19 @@ class LoansComplicationService : ComplicationDataSourceService() {
         request: ComplicationRequest,
         listener: ComplicationRequestListener,
     ) {
-        listener.onComplicationData(
-            complicationData(
-                request.complicationType,
-                SnapshotStore.load(this),
-                LocalDate.now(),
+        // As the tile: identity-gated on current settings, async
+        // so the DataStore/Keystore read never blocks the caller,
+        // and the listener is always called exactly once
+        // (resolveGlanceSnapshot fails closed, never throws).
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            listener.onComplicationData(
+                complicationData(
+                    request.complicationType,
+                    resolveGlanceSnapshot(applicationContext),
+                    LocalDate.now(),
+                )
             )
-        )
+        }
     }
 
     override fun getPreviewData(type: ComplicationType): ComplicationData =

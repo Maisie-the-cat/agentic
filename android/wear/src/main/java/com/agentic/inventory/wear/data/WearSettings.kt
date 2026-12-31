@@ -11,6 +11,8 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.agentic.inventory.wear.GlanceSnapshot
+import com.agentic.inventory.wear.canSaveSnapshot
+import com.agentic.inventory.wear.snapshotIdentityMatches
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -249,16 +251,16 @@ object SnapshotStore {
     ): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val storedIdentity = prefs.getString("identity", null)
-        if (storedIdentity != null && storedIdentity != identityHash) {
-            // Includes identityHash == null (unconfigured fetch)
-            // against a pinned identity, and any fetch against the
-            // explicit unconfigured pin "".
+        if (!canSaveSnapshot(storedIdentity, identityHash)) {
+            // Unconfigured fetch, any fetch against the explicit
+            // unconfigured pin "", or a fetch from a previous
+            // server finishing after the settings changed.
             return false
         }
         // storedIdentity == null: pre-identity install; adopt this
         // fetch's identity (settings saves pin it from then on).
         prefs.edit()
-            .putString("identity", identityHash ?: storedIdentity)
+            .putString("identity", identityHash)
             .putBoolean("configured", snapshot.configured)
             .putLong("total_items", snapshot.totalItems)
             .putLong("active_loans", snapshot.activeLoans)
@@ -293,11 +295,10 @@ object SnapshotStore {
             .commit()
     }
 
-    fun identity(context: Context): String? =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString("identity", null)
-
-    fun load(context: Context): GlanceSnapshot = synchronized(lock) {
+    // Private on purpose: every reader must go through loadFor
+    // with the current settings identity, so no surface can show
+    // a snapshot without proving it belongs to that identity.
+    private fun load(context: Context): GlanceSnapshot = synchronized(lock) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         return GlanceSnapshot(
             configured = prefs.getBoolean("configured", false),
@@ -314,16 +315,21 @@ object SnapshotStore {
 
     /**
      * Snapshot only if it belongs to [identityHash]; a mismatch
-     * (settings changed, pin not yet applied after process death)
-     * reads as unconfigured rather than showing the previous
-     * server's numbers.
+     * (settings changed, pin not yet applied after process death,
+     * settings emptied by corruption/Keystore key loss, or a
+     * pre-identity snapshot whose owner is unknown) reads as
+     * unconfigured rather than showing the previous server's
+     * numbers. Display-only: a mismatch never rewrites the pin,
+     * because a settings save pins the new identity before its
+     * DataStore edit lands and a reader racing that save must not
+     * undo the pin.
      */
     fun loadFor(context: Context, identityHash: String?): GlanceSnapshot =
         synchronized(lock) {
             val stored = context
                 .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getString("identity", null)
-            if (stored != null && stored != (identityHash ?: "")) {
+            if (!snapshotIdentityMatches(stored, identityHash)) {
                 GlanceSnapshot()
             } else {
                 load(context)
@@ -334,18 +340,6 @@ object SnapshotStore {
         synchronized(lock) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().clear().putString("identity", "").commit()
-        }
-    }
-
-    /** Last reminder signature notified (see WearLogic.reminderSignature). */
-    fun lastReminderSignature(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString("last_reminder", "") ?: ""
-
-    fun saveReminderSignature(context: Context, signature: String) {
-        synchronized(lock) {
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putString("last_reminder", signature).commit()
         }
     }
 
@@ -362,7 +356,12 @@ object SnapshotStore {
     ): Boolean = synchronized(lock) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val stored = prefs.getString("identity", null)
-        if (stored != null && stored != (identityHash ?: "")) {
+        // Strict, like loadFor: the worker saves (and so pins) its
+        // snapshot before claiming, so a missing/mismatched pin
+        // here means the identity moved under this run.
+        if (identityHash == null ||
+            !snapshotIdentityMatches(stored, identityHash)
+        ) {
             return@synchronized false
         }
         if (prefs.getString("last_reminder", "") == signature) {

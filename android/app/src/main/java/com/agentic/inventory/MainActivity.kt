@@ -66,6 +66,7 @@ import com.agentic.inventory.data.repository.SettingsRepository
 import com.agentic.inventory.security.AppLockAuth
 import com.agentic.inventory.security.AppLockAvailability
 import com.agentic.inventory.security.AppLockScreen
+import com.agentic.inventory.security.AppLockSession
 import com.agentic.inventory.security.AppLockSettings
 import com.agentic.inventory.ui.screens.CategoriesScreen
 import com.agentic.inventory.ui.screens.ItemDetailScreen
@@ -93,6 +94,7 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -286,6 +288,15 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val app = application as InventoryApplication
+        // FLAG_SECURE from the first frame when app lock is on
+        // (synchronous mirror), so no recents thumbnail/screenshot
+        // can capture even the loading/lock screen before the
+        // persisted setting loads; AppLockGate then keeps the flag
+        // in step with the setting itself. Inventory is never
+        // composed before that setting loads either way.
+        if (app.container.settingsRepository.appLockEnabledCached()) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         handleSteamCallback(intent?.data)
         setContent {
             val settings by app.container.settingsRepository.settings
@@ -315,6 +326,33 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * Split-screen focus tracking for the app lock (see the
+     * decision note in AppLock.kt): a visible-but-unfocused pane
+     * counts against the lock timeout. Rotation/config-change
+     * focus flicker must not start that clock.
+     */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus && isChangingConfigurations) return
+        val app = application as InventoryApplication
+        app.container.appLockSession.onWindowFocusChanged(
+            hasFocus = hasFocus,
+            inMultiWindow = isInMultiWindowMode,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+        )
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode)
+        val app = application as InventoryApplication
+        app.container.appLockSession.onWindowFocusChanged(
+            hasFocus = hasWindowFocus(),
+            inMultiWindow = isInMultiWindowMode,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+        )
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -369,7 +407,32 @@ private fun AppLockGate(
     val session = container.appLockSession
     val unlocked by session.unlocked.collectAsStateWithLifecycle()
     val lockError by session.error.collectAsStateWithLifecycle()
+    val visibleUnfocusedSince by session
+        .visibleUnfocusedSinceElapsedMs.collectAsStateWithLifecycle()
     val locked = lockSettings.enabled && !unlocked
+
+    // Split-screen: lock proactively once the pane has been
+    // visible-but-unfocused for the chosen timeout, instead of
+    // leaving the inventory readable in the unfocused pane until
+    // it is tapped (the ON_STOP background timeout never fires
+    // there). Regaining focus clears the clock and cancels this.
+    LaunchedEffect(lockSettings, locked, visibleUnfocusedSince) {
+        val since = visibleUnfocusedSince ?: return@LaunchedEffect
+        if (locked || !lockSettings.enabled) return@LaunchedEffect
+        val remainingMs = lockSettings.timeout.seconds * 1_000L -
+            (SystemClock.elapsedRealtime() - since)
+        if (remainingMs > 0) delay(remainingMs)
+        if (session.visibleUnfocusedSinceElapsedMs.value == since &&
+            AppLockSession.shouldLockAfterVisibleUnfocused(
+                settings = lockSettings,
+                unlocked = session.unlocked.value,
+                visibleUnfocusedSinceElapsedMs = since,
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+            )
+        ) {
+            session.lockNow()
+        }
+    }
 
     // Availability is re-checked, not sampled once when the lock
     // engages: enrolment can be removed (or added) while the lock
@@ -421,7 +484,30 @@ private fun AppLockGate(
                     )
                     refreshAvailability()
                 }
-                Lifecycle.Event.ON_RESUME -> refreshAvailability()
+                Lifecycle.Event.ON_PAUSE ->
+                    // Backup for the focus callback: entering
+                    // split-screen unfocused pauses this pane on
+                    // devices without multi-resume.
+                    if (activity.isInMultiWindowMode &&
+                        !activity.hasWindowFocus() &&
+                        !activity.isChangingConfigurations
+                    ) {
+                        session.onWindowFocusChanged(
+                            hasFocus = false,
+                            inMultiWindow = true,
+                            nowElapsedMs = SystemClock.elapsedRealtime(),
+                        )
+                    }
+                Lifecycle.Event.ON_RESUME -> {
+                    refreshAvailability()
+                    if (activity.hasWindowFocus()) {
+                        session.onWindowFocusChanged(
+                            hasFocus = true,
+                            inMultiWindow = activity.isInMultiWindowMode,
+                            nowElapsedMs = SystemClock.elapsedRealtime(),
+                        )
+                    }
+                }
                 else -> Unit
             }
         }
@@ -480,9 +566,15 @@ private fun AppLockGate(
 
     // Prompt once automatically when the lock engages; if the user
     // cancels or it errors, stay locked with an Unlock button rather
-    // than re-prompting in a loop.
-    LaunchedEffect(locked, availability) {
-        if (locked && availability == AppLockAvailability.AVAILABLE) {
+    // than re-prompting in a loop. Not while visible-but-unfocused
+    // in split-screen: a lock that engaged there must not throw a
+    // biometric prompt over the app the user is actually using;
+    // tapping this pane regains focus, clears the unfocused clock
+    // and re-runs this effect, which then prompts.
+    LaunchedEffect(locked, availability, visibleUnfocusedSince) {
+        if (locked && availability == AppLockAvailability.AVAILABLE &&
+            visibleUnfocusedSince == null
+        ) {
             prompt()
         }
     }

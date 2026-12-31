@@ -73,9 +73,18 @@ data class GlanceSnapshot(
     val nextDueDate: String = "",
     val nextDueBorrower: String = "",
     val updatedAtMillis: Long = 0,
+    /**
+     * A server is configured but no snapshot for *this* server has
+     * been fetched yet (just changed server/token, or the stored
+     * snapshot belonged to a previous identity). Distinct from
+     * unconfigured ("Set up") and from a real empty library
+     * ("Nothing out"): the counts are unknown, not zero.
+     */
+    val awaitingRefresh: Boolean = false,
 ) {
     /** Short complication text, e.g. "3 out · 1 overdue" / "Nothing out". */
     fun complicationShortText(): String = when {
+        awaitingRefresh -> "Refresh"
         !configured -> "Set up"
         activeLoans == 0L -> "Nothing out"
         overdueCount > 0 -> "$activeLoans out · $overdueCount overdue"
@@ -83,6 +92,7 @@ data class GlanceSnapshot(
     }
 
     fun complicationLongText(today: LocalDate): String = when {
+        awaitingRefresh -> "Agentic: open the app to refresh loans"
         !configured -> "Agentic: open the app to set up your server"
         activeLoans == 0L -> "Agentic: $totalItems items, nothing on loan"
         nextDueTitle.isNotBlank() -> {
@@ -120,6 +130,50 @@ fun snapshotFrom(
         updatedAtMillis = nowMillis,
     )
 }
+
+/**
+ * The snapshot a glance surface may display, given the identity-
+ * gated [stored] snapshot and whether a server is currently
+ * configured. Unconfigured always reads as set-up (never a previous
+ * server's numbers, e.g. after settings corruption or Keystore key
+ * loss emptied the settings without a save/clear passing through
+ * the identity pin); configured with no snapshot for this identity
+ * reads as awaiting-refresh, not as an empty library.
+ */
+fun displaySnapshot(
+    stored: GlanceSnapshot,
+    settingsConfigured: Boolean,
+): GlanceSnapshot = when {
+    !settingsConfigured -> GlanceSnapshot()
+    stored.configured -> stored
+    else -> GlanceSnapshot(configured = true, awaitingRefresh = true)
+}
+
+/**
+ * Whether a stored snapshot pinned to [storedIdentity] belongs to
+ * the current [identityHash]. Strict: a missing pin (null, a
+ * pre-identity install) has an unknown owner and matches nothing —
+ * it may predate a server change made before pinning existed, so
+ * showing it could show the previous household. The explicit
+ * unconfigured pin is "".
+ */
+fun snapshotIdentityMatches(
+    storedIdentity: String?,
+    identityHash: String?,
+): Boolean = storedIdentity != null && storedIdentity == (identityHash ?: "")
+
+/**
+ * Whether a fetch that ran under [identityHash] may store its
+ * snapshot over a pin of [storedIdentity]. An unconfigured fetch
+ * (null identity) never stores; a missing pin is adopted because
+ * the data was just fetched from this identity; any other mismatch
+ * is a fetch that started under a previous server.
+ */
+fun canSaveSnapshot(
+    storedIdentity: String?,
+    identityHash: String?,
+): Boolean = identityHash != null &&
+    (storedIdentity == null || storedIdentity == identityHash)
 
 /** Cents -> locale currency (the API contract carries no currency). */
 fun formatMoney(cents: Long): String =
