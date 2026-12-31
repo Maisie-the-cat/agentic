@@ -58,6 +58,13 @@ updates:
     groups:
       gradle-minor-patch:
         update-types: [minor, patch]
+    # CodeQL's java-kotlin extractor rejects Kotlin >= 2.4.30
+    # (2.5.0 fails analysis), so hold the Kotlin plugins below
+    # that until a CodeQL bundle supports them. Remove this
+    # ignore and bump Kotlin together when that lands.
+    ignore:
+      - dependency-name: "org.jetbrains.kotlin:*"
+        versions: [">= 2.4.30"]
 
   # GitHub Actions (pinned to SHAs in the workflows; Dependabot updates
   # the SHA and its version comment together).

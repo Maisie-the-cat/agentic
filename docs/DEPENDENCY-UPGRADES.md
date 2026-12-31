@@ -19,7 +19,7 @@ is recorded here instead.
 |---|---|---|
 | Gradle wrapper | 9.9.4 (distribution SHA-256 pinned) | `android/gradle/wrapper/gradle-wrapper.properties` |
 | Android Gradle Plugin | 9.4.1 (built-in Kotlin) | `android/gradle/libs.versions.toml` |
-| Kotlin / KSP | 2.5.0 / 2.3.16 | `android/gradle/libs.versions.toml` |
+| Kotlin / KSP | 2.4.21 / 2.3.16 | `android/gradle/libs.versions.toml` |
 | Compose BOM | 2024.12.01 | `android/gradle/libs.versions.toml` |
 | compile/target SDK | 37 / 35 | `android/app/build.gradle.kts`, CI SDK step |
 | OkHttp / Retrofit | 4.12.0 / 2.11.0 | `android/gradle/libs.versions.toml` |
@@ -37,7 +37,12 @@ compileSdk 37 move landed with the grouped Dependabot bump because
 core-ktx 1.20 and navigation 2.10 require compileSdk 37 and
 AGP 9.1+, Kotlin 2.5 requires AGP 8.8.2+ and KSP 2.3.16 requires
 AGP 8.12+ — the previous AGP 8.7.3 / SDK 35 stack could not build
-that group at all. Compose BOM, activity/lifecycle, DataStore,
+that group at all. Kotlin itself is held at 2.4.21, not the
+group's 2.5.0: CodeQL's java-kotlin extractor supports only
+Kotlin below 2.4.30, and keeping Kotlin CodeQL coverage matters
+more than the newer compiler. Dependabot ignores Kotlin
+>= 2.4.30 until a CodeQL bundle supports it; remove that ignore
+and bump Kotlin in the same PR when it does. Compose BOM, activity/lifecycle, DataStore,
 Coil, CameraX and ML Kit remain on their older pins. Target versions are
 deliberately not listed here: they move, and Dependabot's PRs
 (with a 7-day cooldown, security updates exempt) are the source

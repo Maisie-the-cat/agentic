@@ -1,11 +1,16 @@
-# Version catalog. AGP 9.4.1 + Gradle 9.9.4 + Kotlin 2.5.0 +
+# Version catalog. AGP 9.4.1 + Gradle 9.9.4 + Kotlin 2.4.21 +
 # KSP 2.3.16, Compose BOM 2024.12.01 (Material 3 1.3.x),
 # compileSdk 37 (required by core-ktx 1.20 / navigation 2.10),
 # targetSdk stays 35. AGP 9 has built-in Kotlin: there is no
 # org.jetbrains.kotlin.android plugin any more.
 [versions]
 agp = "9.4.1"
-kotlin = "2.5.0"
+# Kotlin is held below 2.4.30: CodeQL's java-kotlin extractor
+# rejects Kotlin 2.5.0 ("supports versions below 2.4.30"), and
+# losing Kotlin CodeQL coverage is worse than the older compiler.
+# Dependabot ignores Kotlin >= 2.4.30 until CodeQL catches up
+# (see .github/dependabot.yml).
+kotlin = "2.4.21"
 ksp = "2.3.16"
 composeBom = "2024.12.01"
 coreKtx = "1.20.0"
